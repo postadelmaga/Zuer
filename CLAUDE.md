@@ -1,20 +1,40 @@
 # CLAUDE.md — Zuer (Zig 0.17)
 
-## Regole
+Visualizzatore di file: GUI (`zuer-gui`) e TUI (`zuer`) sopra decoder a plugin.
+Com'è fatto: [docs/architettura.md](docs/architettura.md). Compilare, impacchettare,
+variabili d'ambiente: [docs/sviluppo.md](docs/sviluppo.md). Stato e prossimi passi:
+[docs/roadmap.md](docs/roadmap.md).
 
-- **Compila**: `zig build` deve passare prima di chiudere una modifica (`zig build test` per i test).
-- **Formatta**: `zig fmt <file>` sui file toccati.
-- **Stile**: convenzioni standard di Zig — funzioni `camelCase`, tipi `PascalCase`, variabili `snake_case`, costanti `snake_case` o `MAIUSCOLE`.
-- **Errori**: sempre gestiti in modo esplicito (`try`, `catch`, `if (x) |v| … else |err| …`).
+## Prima di chiudere una modifica
 
-Com'è fatto il progetto: [docs/architettura.md](docs/architettura.md). Come si compila e si impacchetta: [docs/sviluppo.md](docs/sviluppo.md).
+- `zig build` (Debug) e `zig build test` passano.
+- Toccati `player.zig`, `mpv_video.zig` o altro codice che usa librerie aperte a
+  runtime: compila anche in ReleaseSafe (`zig build gui -Doptimize=ReleaseSafe`). I due
+  backend sbagliano in modo diverso, e `install.sh` usa solo il secondo.
+- `zig fmt` sui file toccati.
+- Un file nuovo con dei `test` va aggiunto alle radici di `zig build test` in
+  `build.zig`, altrimenti i suoi test non girano.
+- Una modifica a Zicro di cui Zuer ha bisogno va committata in Zicro, e
+  `.github/zicro.ref` aggiornato: la CI compila Zicro a quel commit.
 
-## Delega a Gemini (MCP `agy-bridge`)
+## Stile
 
-| Quando | Strumento |
-|---|---|
-| Dubbi su API di `std` o di librerie esterne (Zig cambia in fretta: non indovinare) | `web_lookup` |
-| Log di build o sorgenti oltre 800 righe da ispezionare | `analyze_files` |
-| Prima di chiudere patch complesse o che toccano l'allocazione di memoria | `adversarial_review` sul diff git |
+- Convenzioni di Zig: funzioni `camelCase`, tipi `PascalCase`, variabili e costanti
+  `snake_case` (le costanti anche `MAIUSCOLE`).
+- Errori sempre gestiti in modo esplicito (`try`, `catch`, `if (x) |v| … else |err| …`).
+- Commenti e documenti in italiano.
 
-Se `web_lookup` fallisce (il print mode di agy può bloccarsi sulla ricerca web) o l'MCP non è in sessione, usa WebSearch e i subagenti di Claude invece di riprovare.
+## Regole del codice
+
+- Mai riferire un `extern fn` di una libreria aperta con dlopen (libav, libmpv),
+  nemmeno dentro `@TypeOf`: il backend Debug non trova il simbolo al link.
+- Un plugin mette in `.err` solo stringhe di `decoder.pluginError`, mai letterali:
+  l'host le libera.
+- L'allineamento di un buffer sta nel tipo (`[]align(4) u8`), non solo nell'alloc:
+  `free` lo verifica.
+- Scorciatoie: l'elenco è `src/help_popup.zig` più la tabella del README, da tenere
+  allineati a `input.zig`. Mai Ctrl/Cmd+Z (è l'Annulla).
+- Dubbi sulle API di `std` (Zig cambia in fretta): leggere i sorgenti in
+  `/usr/lib/zig/std`, non indovinare. Se in sessione c'è l'MCP `agy-bridge` (Gemini),
+  `web_lookup` serve per le librerie esterne e `adversarial_review` per le patch che
+  toccano l'allocazione; altrimenti WebSearch e subagenti.

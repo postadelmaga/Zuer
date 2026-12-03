@@ -1,6 +1,6 @@
 # Zuer 0.4.0 — note di rilascio
 
-Tag `v0.4.0`, dopo la 0.3.0 ([RELEASE-0.3.0.md](RELEASE-0.3.0.md)). Zicro al commit di
+Tag `v0.4.0`, dopo la 0.3.0 ([docs/rilasci/RELEASE-0.3.0.md](docs/rilasci/RELEASE-0.3.0.md)). Zicro al commit di
 `.github/zicro.ref`. Stesse parole per come è stato verificato: **verificato** (questa
 macchina Linux, su un sway di prova senza schermo con tastiera e puntatore virtuali),
 **CI** (runner GitHub: per macOS sono Mac veri), **non verificato**.
@@ -128,7 +128,7 @@ i modelli 3D non si vedono, con il motivo a schermo.
 `THIRD-PARTY-NOTICES.txt` (libwebp, nanosvg, TinySoundFont, stb, i font Hack e Liberation Sans);
 su Windows PDFium con `PDFium-LICENSE.txt`; su macOS MoltenVK (Apache-2.0) con
 `MoltenVK-LICENSE.txt`. Il sorgente di Zuer è il tag `v0.4.0`, quello di Zicro il commit
-in `.github/zicro.ref`. La procedura per una nuova versione è in RELEASE-1.0.0.md,
+in `.github/zicro.ref`. La procedura per una nuova versione è in [docs/rilasci/RELEASE-1.0.0.md](docs/rilasci/RELEASE-1.0.0.md),
 "Fare una nuova versione".
 
 ## Licenze dei componenti compilati nei binari

@@ -13,7 +13,7 @@ Ogni affermazione dice come è stata verificata, con le stesse parole di RELEASE
 - **non verificato**: non provato su quel sistema; può funzionare, nessuna garanzia.
 
 Nessuna funzione è stata provata su un PC Windows o un Mac **fisico**: le prove per farlo
-sono in [docs/prove-hardware.md](docs/prove-hardware.md), con il kit scaricabile da ogni
+sono in [docs/prove-hardware.md](../prove-hardware.md), con il kit scaricabile da ogni
 run della CI.
 
 ## Cosa cambia rispetto a 1.0.0
@@ -247,7 +247,7 @@ nanosvg, dav1d). Nessun servizio cloud.
 ## Prove non eseguibili qui, e perché
 
 - **Qualsiasi cosa su un PC Windows o un Mac fisico**: nessuna macchina disponibile.
-  Procedura ripetibile: [docs/prove-hardware.md](docs/prove-hardware.md).
+  Procedura ripetibile: [docs/prove-hardware.md](../prove-hardware.md).
 - **D3D11VA vero**: il runner Windows non ha GPU; sotto Wine D3D11VA non c'è e Zuer
   ripiega sul software (provato). Il codice condivide sonda e ripiego con VideoToolbox,
   provato davvero sul runner macOS.
