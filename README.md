@@ -59,8 +59,9 @@ zuer tabella.csv         # nel terminale (solo Linux)
 | tasto destro tenuto premuto | sposta la finestra |
 
 Su Windows e macOS Zuer compare in "Apri con" senza cambiare le app predefinite. Su
-Linux `install.sh` lo rende l'app predefinita per immagini, testo, CSV, Markdown,
-modelli 3D e ZIP.
+Linux `install.sh`, alla prima installazione, lo rende l'app predefinita per immagini,
+testo, CSV, Markdown, modelli 3D e ZIP; gli aggiornamenti lasciano le associazioni
+come sono.
 
 ## Compilare su Linux
 

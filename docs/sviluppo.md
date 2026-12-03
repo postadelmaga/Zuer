@@ -26,8 +26,9 @@ zig build -Doptimize=ReleaseFast   # zig-out/bin/{zuer, zuer-gui} + plugin in zi
 zuer --version            # (anche zuer-gui --version)
 ```
 
-`install.sh` rende Zuer l'applicazione **predefinita** per immagini, testo, csv,
-markdown, obj/glb e zip (`xdg-mime default`) e su KDE registra Meta+Z e la voce
+`install.sh` alla prima installazione rende Zuer l'applicazione **predefinita** per
+immagini, testo, csv, markdown, obj/glb e zip (`xdg-mime default`); le volte dopo non
+tocca le associazioni, così restano quelle scelte a mano. Su KDE registra Meta+Z e la voce
 "Anteprima rapida" di Dolphin. I plugin si cercano solo accanto all'eseguibile
 (`<exe>/decoders`, `<exe>`, `<exe>/../lib`), mai nella cartella corrente.
 

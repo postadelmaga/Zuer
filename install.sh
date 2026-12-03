@@ -105,6 +105,10 @@ done
 install -Dm644 icons/zuer.svg "$ICON_DIR/scalable/apps/zuer.svg"
 command -v gtk-update-icon-cache &> /dev/null && gtk-update-icon-cache -q -t "$ICON_DIR" 2> /dev/null || true
 
+# Prima installazione o aggiornamento: lo dice il lanciatore già presente.
+FIRST_INSTALL=0
+[ -f "$APP_DIR/zuer-gui.desktop" ] || FIRST_INSTALL=1
+
 # Create/Overwrite desktop entry for zuer-gui
 echo "Creating desktop entry for zuer-gui..."
 # UN solo lanciatore per Zuer. Lo "Sfoglia" (home nel file explorer) è
@@ -123,20 +127,23 @@ Terminal=false
 StartupWMClass=it.zuer.gui
 Categories=Graphics;Viewer;
 Actions=browse;
-MimeType=image/png;image/jpeg;image/gif;image/bmp;image/svg+xml;model/obj;model/gltf-binary;application/zip;text/plain;text/csv;text/markdown;audio/mpeg;audio/flac;audio/ogg;audio/x-wav;video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;
+MimeType=image/png;image/jpeg;image/gif;image/bmp;image/svg+xml;application/pdf;model/obj;model/gltf-binary;application/zip;text/plain;text/csv;text/markdown;audio/mpeg;audio/flac;audio/ogg;audio/x-wav;video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;
 
 [Desktop Action browse]
 Name=Sfoglia la home
 Exec=$INSTALL_DIR/zuer-gui $HOME
 EOF
 
-# Clean up previous mime associations to zuer-gui
-echo "Cleaning previous associations for zuer-gui..."
-clean_mime_associations
-
-# Set new associations to zuer-gui
-echo "Setting new file associations..."
-xdg-mime default zuer-gui.desktop image/png image/jpeg image/gif image/bmp image/svg+xml model/obj model/gltf-binary application/zip text/plain text/csv text/markdown
+# Associazioni dei file: solo alla prima installazione. Un aggiornamento non le
+# tocca, così restano quelle scelte a mano (Apri con → Ricorda, Impostazioni di
+# sistema): prima qui si cancellavano tutte quelle a Zuer e se ne rimetteva un
+# elenco fisso, e si perdevano per esempio i PDF. Le toglie solo --uninstall.
+if [ "$FIRST_INSTALL" = 1 ]; then
+  echo "Setting file associations (prima installazione)..."
+  xdg-mime default zuer-gui.desktop image/png image/jpeg image/gif image/bmp image/svg+xml model/obj model/gltf-binary application/zip text/plain text/csv text/markdown
+else
+  echo "Associazioni dei file lasciate come sono (aggiornamento)."
+fi
 
 # Update desktop database
 echo "Updating desktop database..."
