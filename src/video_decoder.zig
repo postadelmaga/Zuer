@@ -184,6 +184,8 @@ pub const VideoDecoder = struct {
     /// può ancora arrivare (o restare) la fine della posizione VECCHIA.
     eof_gen: std.atomic.Value(u32) = .init(0),
     pause_req: std.atomic.Value(bool) = .init(false),
+    /// Tonalità chiesta per l'audio dentro il motore (mpv), in semitoni.
+    pitch_req: std.atomic.Value(i8) = .init(0),
 
     // --- solo mpv ---
     engine: if (mpv_enabled) ?*MpvEngine else void = if (mpv_enabled) null else {},
@@ -235,6 +237,10 @@ pub const VideoDecoder = struct {
         /// La sessione resta in pausa dopo il primo frame finché `setPlaying(true)`:
         /// chi chiude prima un altro audio non lo sente sovrapporsi (tasto v).
         paused: bool = false,
+        /// Tonalità dell'audio (semitoni) già all'apertura: mpv in pausa precarica
+        /// l'audio nel buffer d'uscita, e un filtro messo dopo non tocca quel pezzo
+        /// (misurato: ~0,2 s alla tonalità vecchia con PipeWire, 1,4 s con `ao=pcm`).
+        pitch: i8 = 0,
     };
 
     /// Apre la sessione su `path_z` e ne restituisce il poster. mpv se c'è;
@@ -315,6 +321,7 @@ pub const VideoDecoder = struct {
             .start_s = opts.start_s,
             .presenter = presenter_global,
             .pause_req = .init(opts.paused),
+            .pitch_req = .init(opts.pitch),
         };
         var attached = false;
         defer if (!attached) self.freeMemory();
@@ -409,6 +416,14 @@ pub const VideoDecoder = struct {
     /// lo ritaglia: lo fa mpv_video sul buffer, scalato alla taglia di render.
     pub fn setCornerRadius(self: *VideoDecoder, px: f32) void {
         self.corner_bits.store(@bitCast(px), .monotonic);
+    }
+
+    /// Tonalità dell'audio dentro il motore (mpv), in semitoni: vedi `MpvVideo.setPitch`.
+    /// Col motore FFmpeg l'audio è di un `AudioPlayer`, che ha la sua.
+    pub fn setPitch(self: *VideoDecoder, semis: i8) void {
+        if (self.pitch_req.load(.monotonic) == semis) return;
+        self.pitch_req.store(semis, .monotonic);
+        self.cmd_wake.notify();
     }
 
     pub fn setPlaying(self: *VideoDecoder, playing: bool) void {
@@ -706,6 +721,8 @@ pub const VideoDecoder = struct {
                 awaiting_restart = true;
                 last_seek_ns = monotonicNs();
             }
+            // La tonalità prima della ripresa: un cambio arrivato con lei vale già.
+            m.setPitch(self.pitch_req.load(.monotonic));
             const want_pause = self.pause_req.load(.monotonic);
             if (want_pause != applied_pause) {
                 m.setPaused(want_pause);
@@ -1171,6 +1188,8 @@ const MpvEngine = if (mpv_enabled) struct {
     /// Una sessione dall'apertura alla fine; poi la lascia e scarica la sorgente.
     fn serve(eng: *MpvEngine, m: *mpv_video.MpvVideo, s: *VideoDecoder, seq: u64, scratch: *std.ArrayList(u8)) void {
         m.audio_url = s.audio_url_owned;
+        // Prima di caricare: l'audio che mpv precarica passa già dal filtro giusto.
+        m.setPitch(s.pitch_req.load(.monotonic));
         if (!m.loadFile(s.path_owned, s.want_audio, s.start_s)) {
             // mpv ha rifiutato il comando: nessun evento in arrivo, si ripiega subito.
             std.log.warn("zuer video: mpv ha rifiutato loadfile", .{});

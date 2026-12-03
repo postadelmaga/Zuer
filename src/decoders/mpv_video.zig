@@ -531,6 +531,12 @@ pub const MpvVideo = struct {
     avsync_max: f64 = 0,
     /// Massimo |scarto A/V| dall'ultima lettura di `takeAvsyncWindow` (diagnostica a tempo).
     avsync_win: f64 = 0,
+    /// Tonalità in vigore nella catena `af`, in semitoni (vedi `setPitch`). Il motore
+    /// passa da una sessione all'altra: la catena resta, e con lei questo valore.
+    pitch: i8 = 0,
+    /// mpv ha il filtro rubberband (cambi di tonalità al volo e di qualità);
+    /// altrimenti si usa una catena lavfi.
+    rubberband: bool = false,
 
     /// Come la sessione usa mpv. `audio`: false solo per chi vuole il video muto
     /// (la riaccensione del video col 'v' mentre l'audio gira altrove).
@@ -653,6 +659,10 @@ pub const MpvVideo = struct {
         _ = api.mpv_set_option_string(mpv, "terminal", "no");
         _ = api.mpv_set_option_string(mpv, "msg-level", "all=warn");
         _ = api.mpv_set_option_string(mpv, "vo", "libmpv");
+        // Il filtro della tonalità (`setPitch`): mpv rifiuta subito un `af` con un
+        // filtro che non ha, quindi lo si prova qui, prima che parta.
+        const rubberband = api.mpv_set_option_string(mpv, "af", "rubberband") >= 0;
+        _ = api.mpv_set_option_string(mpv, "af", "");
         applyUserOptions(mpv);
         trace("mpv opzioni");
         if (api.mpv_initialize(mpv) < 0) return error.MpvInitializeFailed;
@@ -686,6 +696,7 @@ pub const MpvVideo = struct {
             .audio_url = opts.audio_url,
             .owner = std.Thread.getCurrentId(),
             .reset_status = reset_status,
+            .rubberband = rubberband,
         };
     }
 
@@ -840,6 +851,35 @@ pub const MpvVideo = struct {
         var flag: c_int = if (paused) 1 else 0;
         _ = api.mpv_set_property_async(self.mpv, 0, "pause", c.MPV_FORMAT_FLAG, &flag);
     }
+
+    /// Alza o abbassa l'audio di `semis` semitoni a durata invariata (0 = originale:
+    /// il filtro si toglie). Fra due tonalità diverse da 0 rubberband cambia al volo
+    /// con `af-command`, senza ricostruire la catena (niente buco nell'audio).
+    /// Senza rubberband: ricampionamento (`asetrate`) e tempo riportato con `atempo`.
+    pub fn setPitch(self: *MpvVideo, semis: i8) void {
+        if (semis == self.pitch) return;
+        const scale = std.math.pow(f64, 2.0, @as(f64, @floatFromInt(semis)) / 12.0);
+        var buf: [160]u8 = undefined;
+        if (self.rubberband and self.pitch != 0 and semis != 0) {
+            const v = std.mem.printSentinel(&buf, "{d:.6}", .{scale}, 0) catch return;
+            self.commandAsync(&.{ "af-command", pitch_label, "set-pitch", v, null });
+        } else {
+            const af: [:0]const u8 = if (semis == 0)
+                ""
+            else if (self.rubberband)
+                std.mem.printSentinel(&buf, "@" ++ pitch_label ++ ":rubberband=pitch-scale={d:.6}", .{scale}, 0) catch return
+            else blk: {
+                // `asetrate` vuole un intero: `atempo` compensa quello, non `scale`.
+                const r: u32 = @intFromFloat(@round(48_000.0 * scale));
+                const tempo = 48_000.0 / @as(f64, @floatFromInt(r));
+                break :blk std.mem.printSentinel(&buf, "@" ++ pitch_label ++ ":lavfi=[aresample=48000,asetrate={d},aresample=48000,atempo={d:.6}]", .{ r, tempo }, 0) catch return;
+            };
+            _ = api.mpv_set_property_async(self.mpv, 0, "af", c.MPV_FORMAT_STRING, @ptrCast(@constCast(&@as([*:0]const u8, af.ptr))));
+        }
+        self.pitch = semis;
+    }
+
+    const pitch_label = "zpitch";
 
     pub const prop_time_pos: u64 = 1;
     pub const prop_duration: u64 = 2;

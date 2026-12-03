@@ -1,6 +1,9 @@
-//! Guida dei tasti: popup aperto e chiuso da `h` (o F1, `?`), chiuso anche da Esc
+//! Guida dei tasti: popup aperto e chiuso da `h`, chiuso anche da Esc
 //! (`Shared.help`). L'elenco è scritto a mano: va aggiornato insieme a `input.zig`,
-//! `yt_search.zig` e `file_explorer.zig` quando cambia un tasto.
+//! `yt_search.zig` e `file_explorer.zig` quando cambia un tasto (e con lui la tabella
+//! del README). Non elenca le convenzioni di sistema che valgono comunque: F11,
+//! Ctrl+W e Ctrl+Q (⌘ su macOS), il doppio click (come `0`), i tasti di modifica
+//! nel campo di ricerca.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -16,50 +19,41 @@ const Section = struct { title: []const u8, entries: []const Entry };
 const mod = if (builtin.os.tag == .macos) "⌘" else "Ctrl+";
 
 pub const sections = [_]Section{
-    .{ .title = "Generale", .entries = &.{
+    .{ .title = "Ovunque", .entries = &.{
         .{ .k = "↑ ↓", .d = "file precedente / successivo" },
-        .{ .k = "Home  Fine", .d = "primo / ultimo file" },
+        .{ .k = "← →", .d = "file (nei PDF: pagina)" },
+        .{ .k = "Home  Fine", .d = "inizio / fine" },
         .{ .k = "+ -  rotella", .d = "zoom" },
-        .{ .k = "0   1", .d = "adatta / pixel reali" },
-        .{ .k = "R  Maiusc+R", .d = "ruota" },
-        .{ .k = "F", .d = "schermo intero" },
-        .{ .k = "i", .d = "informazioni sul file" },
-        .{ .k = mod ++ "C", .d = "copia il percorso" },
-        .{ .k = mod ++ "P", .d = "stampa (o l'icona in alto)" },
-        .{ .k = "e", .d = "esplora file" },
-        .{ .k = "y", .d = "cerca su YouTube" },
-        .{ .k = "h  ?", .d = "questa guida" },
+        .{ .k = "0", .d = "adatta / pixel reali" },
+        .{ .k = "r   f", .d = "ruota / schermo intero" },
+        .{ .k = "i   h", .d = "informazioni / questa guida" },
+        .{ .k = "e   y", .d = "esplora file / cerca su YouTube" },
+        .{ .k = mod ++ "C  " ++ mod ++ "P", .d = "copia / stampa" },
         .{ .k = "Esc", .d = "chiudi" },
     } },
     .{ .title = "Video e audio", .entries = &.{
         .{ .k = "Spazio", .d = "play / pausa" },
-        .{ .k = "← →", .d = "indietro / avanti 5 s" },
-        .{ .k = "Maiusc+← →", .d = "indietro / avanti 30 s" },
-        .{ .k = "Home", .d = "dall'inizio" },
+        .{ .k = "← →", .d = "∓5 s (con Maiusc ∓30 s)" },
+        .{ .k = "+ -", .d = "tonalità ± 1 semitono" },
+        .{ .k = "0", .d = "tonalità originale" },
         .{ .k = "v", .d = "solo audio / video" },
         .{ .k = "c  n  o", .d = "YouTube: sottotitoli, coda, web" },
     } },
     .{ .title = "Testo, PDF, 3D", .entries = &.{
         .{ .k = "PagSu PagGiù", .d = "scorri / pagina" },
-        .{ .k = "← →", .d = "pagina (PDF)" },
-        .{ .k = "Home  Fine", .d = "inizio / fine" },
-        .{ .k = mod ++ "A  " ++ mod ++ "C", .d = "seleziona tutto / copia" },
+        .{ .k = mod ++ "A", .d = "seleziona tutto il testo" },
         .{ .k = "v", .d = "voxel (modelli 3D)" },
         .{ .k = "Invio  Esc", .d = "archivi: apri voce / elenco" },
     } },
     .{ .title = "Ricerca YouTube", .entries = &.{
         .{ .k = "frecce  PagSu PagGiù", .d = "scegli il video (↑: al campo)" },
-        .{ .k = "← →  Home Fine", .d = "cursore nel campo" },
         .{ .k = "Invio", .d = "cerca / apri" },
         .{ .k = mod ++ "Invio  destro", .d = "aggiungi / togli dalla coda" },
-        .{ .k = mod ++ "A C X V", .d = "seleziona/copia/taglia/incolla" },
         .{ .k = mod ++ "O", .d = "apri nel browser" },
-        .{ .k = "Esc", .d = "chiudi" },
     } },
     .{ .title = "Esplora file", .entries = &.{
         .{ .k = "frecce  Invio", .d = "scegli / apri" },
         .{ .k = "Backspace", .d = "cartella superiore" },
-        .{ .k = "e  Esc", .d = "chiudi" },
     } },
 };
 

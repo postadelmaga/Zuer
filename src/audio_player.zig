@@ -18,6 +18,7 @@ const c = player.c;
 const av = player.av;
 const zicro = @import("zicro");
 const DeviceOut = zicro.audio_device.DeviceOut;
+const PitchShifter = @import("pitch_shift.zig").PitchShifter;
 
 extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
 
@@ -77,6 +78,8 @@ pub const AudioPlayer = struct {
     loop: std.atomic.Value(bool) = .init(true),
     seek_ms: std.atomic.Value(i64) = .init(-1), // richiesta di seek (ms), -1 = nessuna
     clock_ms: std.atomic.Value(i64) = .init(0), // posizione riprodotta stimata (ms)
+    /// Tonalità chiesta, in semitoni (vedi `setPitch`).
+    pitch: std.atomic.Value(i8) = .init(0),
     // Soglia post-seek in secondi (-1 = nessuna): av_seek_frame(BACKWARD) riparte
     // dal keyframe PRECEDENTE la posizione chiesta, quindi i primi frame decodificati
     // sono pre-seek. Vanno scartati finché pts < soglia, altrimenti si suonano
@@ -231,6 +234,12 @@ pub const AudioPlayer = struct {
         self.playing.store(on, .monotonic);
     }
 
+    /// Alza o abbassa l'audio di `semis` semitoni a durata invariata (0 = originale),
+    /// dal prossimo blocco. Vedi `pitch_shift.zig`.
+    pub fn setPitch(self: *AudioPlayer, semis: i8) void {
+        self.pitch.store(semis, .monotonic);
+    }
+
     /// Capacità del ring dell'oscilloscopio e cadenza di uscita: servono al
     /// visualizzatore per ancorare la testina di lettura entro i campioni validi.
     pub const scope_capacity: usize = scope_len;
@@ -285,6 +294,16 @@ pub const AudioPlayer = struct {
         // Buffer di conversione riusato (cresce al bisogno).
         var out: std.ArrayListUnmanaged(f32) = .empty;
         defer out.deinit(self.gpa);
+        // Cambio di tonalità. Entra in gioco alla prima tonalità diversa da 0 e da lì
+        // resta (a 0 l'uscita è l'ingresso, e tornarci non fa saltare nulla) fino al
+        // seek o al riavvolgimento successivo, che lo svuotano comunque.
+        var shifter: PitchShifter = .{};
+        defer shifter.deinit(self.gpa);
+        var shifting = false;
+        var shifted: std.ArrayListUnmanaged(f32) = .empty;
+        defer shifted.deinit(self.gpa);
+        // Coda già spinta fuori a fine file (vedi sotto): una volta per giro.
+        var drained = false;
 
         while (!self.stop.load(.monotonic)) {
             const sk = self.seek_ms.swap(-1, .monotonic);
@@ -298,6 +317,9 @@ pub const AudioPlayer = struct {
                 self.skip_until_s = @as(f64, @floatFromInt(sk)) / 1000.0;
                 submitted = @divTrunc(sk * OUT_RATE, 1000);
                 self.clock_ms.store(sk, .monotonic);
+                shifter.reset();
+                shifting = false;
+                drained = false;
             }
             if (!self.playing.load(.monotonic)) {
                 sleepMs(10);
@@ -310,6 +332,14 @@ pub const AudioPlayer = struct {
                 continue;
             };
             if (!got) {
+                // Fine file: ciò che è ancora dentro il cambio di tonalità (~100 ms)
+                // esce adesso, prima del riavvolgimento o dell'attesa.
+                if (shifting and !drained) {
+                    drained = true;
+                    shifted.clearRetainingCapacity();
+                    shifter.drain(self.gpa, &shifted) catch {};
+                    if (shifted.items.len > 0) submitted = self.play(shifted.items, submitted);
+                }
                 // Clock master di un video (loop=false): NON riavvolgere da soli —
                 // tieni il clock all'ultimo valore e attendi il seek(0) coordinato
                 // dal present. Altrimenti il video si pianta (vedi campo `loop`).
@@ -328,6 +358,9 @@ pub const AudioPlayer = struct {
                 // dopo il riavvolgimento (0 provvisorio), non assumere pts 0.
                 submitted = 0;
                 self.skip_until_s = 0;
+                shifter.reset();
+                shifting = false;
+                drained = false;
                 continue;
             }
             self.produced = true;
@@ -348,34 +381,62 @@ pub const AudioPlayer = struct {
             }
             const n = self.convert(&out) catch continue;
             if (n == 0) continue;
-            // Tap oscilloscopio: downmix mono di questo blocco nel ring PRIMA del
-            // play bloccante, così il visualizzatore vede i campioni appena decodificati.
-            {
-                var w = self.scope_w.load(.monotonic);
-                var si: usize = 0;
-                while (si < n) : (si += 1) {
-                    const l = out.items[si * @as(usize, OUT_CH)];
-                    const r = out.items[si * @as(usize, OUT_CH) + 1];
-                    self.scope[w & (scope_len - 1)] = (l + r) * 0.5;
-                    w += 1;
-                }
-                self.scope_w.store(w, .monotonic);
+            var block = out.items[0 .. n * @as(usize, OUT_CH)];
+            const semis = self.pitch.load(.monotonic);
+            if (semis != 0 and !shifting) {
+                shifter.reset();
+                shifting = true;
             }
-
-            // Sottomissione diretta dal buffer di conversione: bloccante → pacing
-            // real-time (backpressure), senza alloc+copy di un blocco per giro.
-            self.dev.playRaw(out.items[0 .. n * @as(usize, OUT_CH)]);
-
-            submitted += @intCast(n);
-            // Latenza reale dal backend quando disponibile (letta DOPO il play,
-            // quindi già comprensiva del blocco appena accodato), stima altrimenti.
-            const lat_frames: i64 = if (self.dev.latencyFrames()) |lf|
-                @intCast(lf)
-            else
-                @intFromFloat(LATENCY_S * @as(f64, @floatFromInt(OUT_RATE)));
-            const played_ms = @divTrunc((submitted - lat_frames) * 1000, OUT_RATE);
-            self.clock_ms.store(@max(0, played_ms), .monotonic);
+            if (shifting) {
+                shifter.setSemitones(semis);
+                shifted.clearRetainingCapacity();
+                if (shifter.process(self.gpa, block, &shifted)) {
+                    block = shifted.items;
+                } else |_| {
+                    // Memoria finita: si suona il blocco così com'è e si riparte da capo.
+                    shifter.reset();
+                    shifting = false;
+                }
+                if (block.len == 0) continue; // il cambio di tonalità sta ancora accumulando
+            }
+            submitted = self.play(block, submitted);
         }
+    }
+
+    /// Suona `block` (frame stereo interleaved, già alla tonalità voluta), lo passa
+    /// all'oscilloscopio e aggiorna il clock. Ritorna `submitted` più i frame suonati.
+    fn play(self: *AudioPlayer, block: []const f32, submitted_before: i64) i64 {
+        const n = block.len / @as(usize, OUT_CH);
+        // Tap oscilloscopio: downmix mono di questo blocco nel ring PRIMA del play
+        // bloccante, così il visualizzatore vede i campioni appena decodificati.
+        {
+            var w = self.scope_w.load(.monotonic);
+            var si: usize = 0;
+            while (si < n) : (si += 1) {
+                const l = block[si * @as(usize, OUT_CH)];
+                const r = block[si * @as(usize, OUT_CH) + 1];
+                self.scope[w & (scope_len - 1)] = (l + r) * 0.5;
+                w += 1;
+            }
+            self.scope_w.store(w, .monotonic);
+        }
+
+        // Sottomissione diretta dal buffer: bloccante → pacing real-time
+        // (backpressure), senza alloc+copy di un blocco per giro.
+        self.dev.playRaw(block);
+
+        // Un frame suonato vale un frame del brano anche col cambio di tonalità
+        // (durata invariata): il conto resta in tempo del brano.
+        const submitted = submitted_before + @as(i64, @intCast(n));
+        // Latenza reale dal backend quando disponibile (letta DOPO il play,
+        // quindi già comprensiva del blocco appena accodato), stima altrimenti.
+        const lat_frames: i64 = if (self.dev.latencyFrames()) |lf|
+            @intCast(lf)
+        else
+            @intFromFloat(LATENCY_S * @as(f64, @floatFromInt(OUT_RATE)));
+        const played_ms = @divTrunc((submitted - lat_frames) * 1000, OUT_RATE);
+        self.clock_ms.store(@max(0, played_ms), .monotonic);
+        return submitted;
     }
 
     /// Pts del frame corrente in secondi, -1 se il container non lo fornisce

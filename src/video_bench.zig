@@ -18,6 +18,10 @@
 //! * `wait S`   — aspetta S secondi senza presentare (con `detach`: suona solo l'audio).
 //! * `open-at S` — apre una seconda sessione da S secondi (come la riaccensione del
 //!                video col tasto `v`) e la chiude: tempo ed esito.
+//! * `pitch N`  — tonalità a N semitoni da qui in poi, come `+`/`-`/`0` (vale nelle
+//!                fasi `play`; `ZUER_BENCH_PITCH=N` la mette già prima dell'apertura).
+//!                L'audio di mpv si cattura con `ZUER_MPV_OPTS=ao=pcm,ao-pcm-file=<wav>`,
+//!                senza suonarlo.
 //!
 //! Serve una connessione Wayland (mpv crea il suo contesto EGL su di essa): lanciarlo
 //! dentro una sessione, anche headless. Righe di risultato con prefisso `bench:`.
@@ -92,6 +96,8 @@ const Sink = struct {
 var last_close_ms: f64 = 0;
 /// Tempo passato in buffering (rete) durante le fasi `play`, azzerato da `report`.
 var buffering_ns: i64 = 0;
+/// Tonalità in semitoni (fase `pitch`), portata alla sessione a ogni present.
+var bench_pitch: i8 = 0;
 
 const Session = struct {
     vs: video.VideoState = .{},
@@ -129,6 +135,7 @@ const Session = struct {
             const t = nowNs();
             const dt: f32 = @floatCast(@as(f64, @floatFromInt(t - last)) / 1e9);
             last = t;
+            video.applyPitch(&s.vs, bench_pitch);
             if (video.advanceVideo(s.sink.frameSink(s.gpa), &s.vs, dt)) presented += 1;
             if (s.vs.decoder) |d| if (d.isBuffering()) {
                 buffering_ns += period;
@@ -167,6 +174,13 @@ pub fn main(init: std.process.Init) !void {
     const th0 = countDir("/proc/self/task");
     std.debug.print("bench: start fds={d} threads={d}\n", .{ fd0, th0 });
 
+    // ZUER_BENCH_PITCH: tonalità già prima dell'apertura, come un file aperto dopo `+`.
+    if (std.c.getenv("ZUER_BENCH_PITCH")) |v| {
+        bench_pitch = std.fmt.parseInt(i8, std.mem.span(v), 10) catch 0;
+        var none: video.VideoState = .{};
+        video.applyPitch(&none, bench_pitch); // le sessioni aperte da qui partono con questa
+    }
+
     const t_open = nowNs();
     var s = Session.open(gpa, path) catch |e| {
         // Sorgente che non si apre (rete giù, server muto): conta quanto ci mette
@@ -190,6 +204,9 @@ pub fn main(init: std.process.Init) !void {
             const ua = usage();
             const frames = s.run(secs);
             report(cmd, secs, ua, usage(), frames);
+        } else if (std.mem.eql(u8, cmd, "pitch")) {
+            bench_pitch = try std.fmt.parseInt(i8, args.next() orelse "0", 10);
+            std.debug.print("bench: pitch {d}\n", .{bench_pitch});
         } else if (std.mem.eql(u8, cmd, "detach")) {
             // Come il tasto `v`: il video si spegne, l'audio passa all'AudioPlayer
             // (FFmpeg, uscita audio di Zicro) sulla stessa sorgente.

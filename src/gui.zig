@@ -634,6 +634,7 @@ fn renderWorker(
                     dec.setCornerRadius(if (fills) win.contentCornerPx() else 0);
                 }
             }
+            videomod.applyPitch(vs, state.shared.audio_pitch);
             const new_frame = if (audio_only) blk: {
                 const nf = videomod.advanceAudio(vs, frame_dt);
                 state.shared.static_w = cur_w;

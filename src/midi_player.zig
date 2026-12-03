@@ -22,6 +22,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zicro = @import("zicro");
 const DeviceOut = zicro.audio_device.DeviceOut;
+const NoteMap = @import("pitch_shift.zig").NoteMap;
 
 // Tradotto dallo step translate-c di `addTsf` (vedi src/c/midi.h): Zig 0.17 ha
 // rimosso `@cImport`, gli header arrivano come modulo.
@@ -136,6 +137,10 @@ pub const MidiPlayer = struct {
     loop: std.atomic.Value(bool) = .init(true),
     seek_ms: std.atomic.Value(i64) = .init(-1), // richiesta di seek (ms), -1 = nessuna
     clock_ms: std.atomic.Value(i64) = .init(0), // posizione riprodotta stimata (ms)
+    /// Trasposizione chiesta, in semitoni (vedi `setPitch`).
+    pitch: std.atomic.Value(i8) = .init(0),
+    /// Le note accese e a quale altezza (solo thread audio).
+    notes: NoteMap = .{},
     // Tempo del brano raggiunto dal render (ms, frazionario). Solo thread audio:
     // le richieste esterne passano dagli atomici qui sopra.
     song_ms: f64 = 0,
@@ -224,6 +229,12 @@ pub const MidiPlayer = struct {
     /// pausa da solo: per farlo ripartire fare `seek(0)` + `setPlaying(true)`.
     pub fn setPlaying(self: *MidiPlayer, on: bool) void {
         self.playing.store(on, .monotonic);
+    }
+
+    /// Traspone di `semis` semitoni le note che partono da qui in poi (0 = originale;
+    /// le percussioni restano). Quelle già accese finiscono alla loro altezza.
+    pub fn setPitch(self: *MidiPlayer, semis: i8) void {
+        self.pitch.store(semis, .monotonic);
     }
 
     /// Stato di riproduzione corrente. Serve alla GUI per il toggle con spazio:
@@ -331,8 +342,14 @@ pub const MidiPlayer = struct {
         const ch: c_int = m.channel;
         switch (m.type) {
             c.TML_PROGRAM_CHANGE => _ = c.tsf_channel_set_presetnumber(self.synth, ch, m.param.program, @intFromBool(ch == 9)),
-            c.TML_NOTE_ON => _ = c.tsf_channel_note_on(self.synth, ch, m.param.note.key, @as(f32, @floatFromInt(m.param.note.velocity)) / 127.0),
-            c.TML_NOTE_OFF => c.tsf_channel_note_off(self.synth, ch, m.param.note.key),
+            // Un note-on a velocity 0 è un note-off (MIDI 1.0): tml non lo converte.
+            c.TML_NOTE_ON => if (m.param.note.velocity == 0) {
+                c.tsf_channel_note_off(self.synth, ch, self.notes.noteOff(m.channel, m.param.note.key));
+            } else {
+                const key = self.notes.noteOn(m.channel, m.param.note.key, self.pitch.load(.monotonic));
+                _ = c.tsf_channel_note_on(self.synth, ch, key, @as(f32, @floatFromInt(m.param.note.velocity)) / 127.0);
+            },
+            c.TML_NOTE_OFF => c.tsf_channel_note_off(self.synth, ch, self.notes.noteOff(m.channel, m.param.note.key)),
             c.TML_PITCH_BEND => _ = c.tsf_channel_set_pitchwheel(self.synth, ch, m.param.pitch_bend),
             c.TML_CONTROL_CHANGE => _ = c.tsf_channel_midi_control(self.synth, ch, m.param.cc.control, m.param.cc.value),
             else => {},
@@ -348,6 +365,7 @@ pub const MidiPlayer = struct {
         const t = @min(target_ms, self.duration_ms);
         c.tsf_reset(self.synth);
         initChannels(self.synth);
+        self.notes.clear();
         var cur: ?*Msg = self.head;
         while (cur) |m| {
             if (@as(u64, m.time) >= t) break;

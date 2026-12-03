@@ -92,6 +92,9 @@ pub const VideoState = struct {
     // tracciato scorre in continuo tra un blocco audio e l'altro; si riaggancia se
     // esce dai campioni validi (pausa, seek, underrun).
     scope_head: f64 = 0,
+    /// Tonalità dell'audio in semitoni, copiata a ogni giro da `applyPitch`: la
+    /// mostrano i controlli.
+    pitch: i8 = 0,
 
     pub fn isActive(self: *const VideoState) bool {
         return self.decoder != null or self.audio_only;
@@ -154,7 +157,7 @@ pub fn setupVideo(vs: *VideoState, path: []const u8, gpa: std.mem.Allocator) !Vi
     const path_z = try gpa.dupeSentinel(u8, clean, 0);
     defer gpa.free(path_z);
 
-    const r = try VideoDecoder.start(path_z.ptr, gpa, video_max_dim, .{ .paused = true });
+    const r = try VideoDecoder.start(path_z.ptr, gpa, video_max_dim, .{ .paused = true, .pitch = pitch_now.load(.monotonic) });
     errdefer r.dec.stopAndDestroy();
 
     vs.dur_s = r.dec.durationSeconds();
@@ -256,6 +259,7 @@ pub fn installDetached(vs: *VideoState, opened: ?DetachedAudio) bool {
     };
     if (opened) |d| {
         d.player.seek(dec.clockSeconds());
+        d.player.setPitch(vs.pitch);
         d.player.setPlaying(vs.playing);
         vs.audio = d.player;
         if (vs.detached_audio_src) |old| std.heap.smp_allocator.free(old);
@@ -285,6 +289,7 @@ pub fn openVideoOnly(path: []const u8, audio_src: ?[]const u8, start_s: f64, gpa
             .audio_url = audio_src,
             .start_s = start_s,
             .paused = true,
+            .pitch = pitch_now.load(.monotonic),
         });
         return .{ .dec = r.dec, .rgba = r.rgba, .w = r.w, .h = r.h };
     }
@@ -311,7 +316,7 @@ pub fn setupStream(vs: *VideoState, video_url: []const u8, audio_url: []const u8
 
     // mpv apre entrambe le tracce in una sessione sola (l'audio con
     // `audio-add`): due connessioni, il minimo per un DASH, un solo clock.
-    const r = try VideoDecoder.start(vurl_z.ptr, gpa, video_max_dim, .{ .audio_url = audio_url, .start_s = start_s, .paused = true });
+    const r = try VideoDecoder.start(vurl_z.ptr, gpa, video_max_dim, .{ .audio_url = audio_url, .start_s = start_s, .paused = true, .pitch = pitch_now.load(.monotonic) });
     errdefer r.dec.stopAndDestroy();
 
     vs.dur_s = r.dec.durationSeconds();
@@ -534,6 +539,29 @@ pub fn setupMidi(vs: *VideoState, path: []const u8, gpa: std.mem.Allocator) !Vid
     vs.pos_s = 0;
     vs.playing = true;
     return .{ .rgba = rgba, .w = w, .h = h };
+}
+
+/// L'ultima tonalità portata da `applyPitch`: le sessioni mpv aperte dopo partono
+/// già con quella (vedi `VideoDecoder.StartOptions.pitch`). Le scrive il render
+/// worker, le leggono i thread che aprono.
+var pitch_now = std.atomic.Value(i8).init(0);
+
+/// Porta la tonalità `semis` (semitoni, 0 = originale) al player che suona adesso:
+/// `AudioPlayer`, synth MIDI o motore mpv. Dal render worker a ogni giro, prima di
+/// `advanceVideo`/`advanceAudio`, così vale anche per un player appena sostituito
+/// (la tonalità resta da un file all'altro). Quando cambia, anche perché si è
+/// aperto un file con la tonalità già spostata, rimostra i controlli, che la dicono.
+pub fn applyPitch(vs: *VideoState, semis: i8) void {
+    pitch_now.store(semis, .monotonic);
+    if (vs.pitch != semis) {
+        vs.pitch = semis;
+        vs.idle_s = 0;
+    }
+    if (vs.midi) |m| m.setPitch(semis);
+    if (comptime @import("build_options").video) {
+        if (vs.audio) |a| a.setPitch(semis);
+        if (vs.decoder) |d| d.setPitch(semis);
+    }
 }
 
 /// Modalità audio-only: aggiorna la temporizzazione (posizione, seek, play/pausa)
@@ -914,7 +942,21 @@ pub fn drawVideoControls(buf: []u8, W: u32, H: u32, vs: *VideoState, raster: ?*g
         var du_buf: [16]u8 = undefined;
         drawText(buf, W, H, r, @intFromFloat(L.el_x), baseline, formatTime(vs.pos_s, &el_buf), a);
         if (vs.dur_s > 0) drawText(buf, W, H, r, @intFromFloat(L.dur_x), baseline, formatTime(vs.dur_s, &du_buf), a);
+        // Tonalità spostata: sopra la durata, allineata a destra.
+        if (vs.pitch != 0) {
+            var p_buf: [24]u8 = undefined;
+            const label = pitchLabel(vs.pitch, &p_buf);
+            const x = @as(i32, @intFromFloat(@as(f32, @floatFromInt(W)) - 18.0)) - @as(i32, @intCast(cpCount(label))) * r.advance;
+            drawText(buf, W, H, r, x, baseline - 2 * (r.ascent - r.descent), label, a);
+        }
     }
+}
+
+/// «+2 semitoni», «−1 semitono».
+fn pitchLabel(semis: i8, out: []u8) []const u8 {
+    const n = @abs(semis);
+    const sign = if (semis > 0) "+" else "−";
+    return std.fmt.bufPrint(out, "{s}{d} {s}", .{ sign, n, if (n == 1) "semitono" else "semitoni" }) catch out[0..0];
 }
 
 /// Codepoint di una stringa UTF-8 (colonne, essendo il raster monospazio).

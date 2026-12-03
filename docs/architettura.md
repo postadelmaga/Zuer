@@ -126,6 +126,13 @@ produce solo la scheda (poster, durata, tag), e la riproduzione è una **session
   I MIDI suonano con il synth incluso (TinySoundFont).
 - **YouTube**: `yt_search.zig` risolve gli URL con `yt-dlp` e li passa alla sessione;
   video e audio DASH separati li unisce mpv.
+- **Tonalità** (`+`/`-`/`0` durante la riproduzione): un valore solo,
+  `Shared.audio_pitch`, che resta da un file all'altro; il render worker lo porta a
+  ogni giro al player del momento (`video.applyPitch`). `AudioPlayer` lo applica con
+  `pitch_shift.zig` (ricampionamento + WSOLA in Zig, su ogni sistema: la FFmpeg di
+  Windows e macOS non ha filtri; a 0 semitoni l'uscita è l'ingresso); mpv con il
+  filtro `rubberband`, cambiato al volo con `af-command`, o se manca con una catena
+  lavfi `asetrate` + `atempo`; il synth MIDI traspone le note (non le percussioni).
 
 ## Concorrenza
 

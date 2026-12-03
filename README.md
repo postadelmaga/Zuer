@@ -47,9 +47,12 @@ zuer tabella.csv         # nel terminale (solo Linux)
 | `↑` `↓` | file precedente o successivo della cartella |
 | `←` `→` | pagina nei PDF, ±5 secondi nei video, altrove cambia file |
 | `Home` `Fine` | inizio e fine del documento, altrove primo e ultimo file |
-| `+` `-` `0` `1` | zoom, vista adattata, pixel reali |
+| `+` `-` `0` | zoom; `0` alterna vista adattata e pixel reali |
+| `Spazio` | play e pausa di video e audio |
+| `+` `-` `0` durante video e audio | tonalità un semitono su, giù, originale (anche su YouTube) |
 | `i` | informazioni sul file |
 | `Ctrl+P` (`⌘P` su macOS) o l'icona in alto | stampa PDF, immagini, testi e markdown (come li mostra) |
+| `e` `y` | esplora i file, cerca su YouTube |
 | `h` | tutti i tasti |
 | `Esc` | chiude il popup aperto, esce dallo schermo intero, poi chiude |
 | rotellina, PagSu/PagGiù | scorre il testo |

@@ -118,6 +118,10 @@ pub const GuiAppState = struct {
         help: bool = false,
         /// Scheda informazioni sul file visibile (`i`, Esc la chiude).
         info: bool = false,
+        /// Tonalità dell'audio in semitoni (`+`/`-`/`0` durante la riproduzione).
+        /// Resta da un file all'altro finché la finestra è aperta: il render worker
+        /// la porta al player del momento (`video.applyPitch`).
+        audio_pitch: i8 = 0,
         /// Contenuto della scheda: il render worker la ricostruisce quando cambia
         /// il contenuto (`info_card.seq != load_seq`).
         info_card: info_popup.Card = .{},

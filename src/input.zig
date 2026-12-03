@@ -16,6 +16,7 @@ const nav = @import("nav.zig");
 const yt_search = @import("yt_search.zig");
 const file_explorer = @import("file_explorer.zig");
 const print_mod = @import("print.zig");
+const pitch_shift = @import("pitch_shift.zig");
 const gui_state_mod = @import("gui_state.zig");
 const decoder_mod = @import("decoder.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
@@ -36,7 +37,6 @@ const KEY_LEFT: u32 = 105;
 const KEY_RIGHT: u32 = 106;
 const KEY_PGUP: u32 = 104;
 const KEY_PGDOWN: u32 = 109;
-const KEY_1: u32 = 2;
 const KEY_C: u32 = 46;
 const KEY_V: u32 = 47;
 const KEY_F: u32 = 33;
@@ -58,7 +58,6 @@ const KEY_I: u32 = 23;
 const KEY_W: u32 = 17;
 const KEY_HOME: u32 = 102;
 const KEY_END: u32 = 107;
-const KEY_F1: u32 = 59;
 const KEY_P: u32 = 25;
 
 // Stato per il rilevamento del doppio-click sinistro (solo thread finestra).
@@ -212,19 +211,19 @@ fn resetView(app_state: *GuiAppState) void {
     app_state.shared.file_changed = true;
 }
 
-/// Tasto R: ruota la vista di immagini e pagine PDF di un quarto di giro (orario;
-/// antiorario con Shift). Ruota fisicamente `static_rgba` (lossless, dimensioni
+/// Tasto R: ruota la vista di immagini e pagine PDF di un quarto di giro in senso
+/// orario (quattro volte = di nuovo dritta). Ruota fisicamente `static_rgba` (lossless, dimensioni
 /// scambiate) così compose/fit/pan/doppio-click restano invariati; la rotazione
 /// accumulata vive in `shared.rotation` e `applyDecoded` la riapplica al cambio
 /// pagina. No-op su testo/tabelle, mesh e video (lì il buffer è ridisegnato).
-fn rotateView(app_state: *GuiAppState, clockwise: bool) void {
+fn rotateView(app_state: *GuiAppState) void {
     app_state.shared.mutex.lockUncancelable(app_state.io);
     defer app_state.shared.mutex.unlock(app_state.io);
     const sh = &app_state.shared;
     if (sh.decoded != .image or sh.is_text or sh.is_mesh or sh.loading) return;
     if (app_state.video.isActive()) return;
     if (sh.static_w == 0 or sh.static_h == 0) return;
-    const turns: u2 = if (clockwise) 1 else 3;
+    const turns: u2 = 1;
     const rot = compose.rotateRgba(app_state.gpa, sh.static_rgba, sh.static_w, sh.static_h, turns) catch return;
     app_state.gpa.free(sh.static_rgba);
     sh.static_serial +%= 1;
@@ -734,17 +733,17 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
         return;
     }
 
-    // Popup: `h`/F1 la guida, `i` le informazioni sul file (uno alla volta; il
-    // `?` arriva da `textCallback`, che conosce il layout). Esc chiude quello aperto.
-    if (!ctrl and (key == KEY_H or key == KEY_F1 or key == KEY_I)) {
+    // Popup: `h` la guida, `i` le informazioni sul file (uno alla volta). Esc
+    // chiude quello aperto.
+    if (!ctrl and (key == KEY_H or key == KEY_I)) {
         togglePopup(app_state, if (key == KEY_I) .info else .help);
         return;
     }
     if (key == KEY_ESC and closePopup(app_state)) return;
 
-    // Chiusura: Esc (dopo popup, schermo intero e archivi), Q, Ctrl+Q, Ctrl+W
-    // (Cmd su macOS, come ogni app).
-    if (key == KEY_Q or (ctrl and key == KEY_W)) {
+    // Chiusura: Esc (dopo popup, schermo intero e archivi), e Ctrl+Q / Ctrl+W
+    // (Cmd su macOS) come in ogni app.
+    if (ctrl and (key == KEY_Q or key == KEY_W)) {
         win.close();
         return;
     }
@@ -760,7 +759,8 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     app_state.shared.mutex.unlock(app_state.io);
 
     // Video e audio: Spazio = play/pausa, ←/→ = ∓5 s (Maiusc: ∓30 s), Home =
-    // dall'inizio. Il resto cade sui tasti comuni (frecce su/giù, Esc, F…).
+    // dall'inizio, 0 = tonalità originale (`+`/`-` la spostano: `handleSymbol`).
+    // Il resto cade sui tasti comuni (frecce su/giù, Esc, F…).
     if (app_state.video.isActive() and !ctrl) {
         const vid = &app_state.video;
         switch (key) {
@@ -783,6 +783,10 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
                 return;
             },
             KEY_END => return,
+            KEY_0 => {
+                if (!shift) stepPitch(app_state, 0);
+                return;
+            },
             // Video ↔ solo audio (oscilloscopio): l'audio non si ferma.
             KEY_V => {
                 nav.toggleVideoTrack(app_state);
@@ -875,32 +879,51 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
                 nav.navigateEdge(app_state, last);
             }
         },
-        // Con Maiusc lo 0 è un `=` (tastiera italiana): lo zoom lo fa `handleSymbol`.
-        KEY_0 => if (!shift) resetView(app_state),
-        // 1: pixel reali (1:1) ↔ adattata, come il doppio click.
-        KEY_1 => if (!shift and !is_text and !is_mesh) {
-            const cpx = win.contentPx();
-            toggleFitActual(app_state, @as(f32, @floatFromInt(cpx.w)) / 2.0, @as(f32, @floatFromInt(cpx.h)) / 2.0, cpx.w, cpx.h);
+        // 0: immagini e PDF fra adattata e pixel reali (come il doppio click);
+        // testo e 3D tornano alla vista iniziale. Con Maiusc lo 0 è un `=`
+        // (tastiera italiana): lo zoom lo fa `handleSymbol`.
+        KEY_0 => if (!shift) {
+            if (is_text or is_mesh) {
+                resetView(app_state);
+            } else {
+                const cpx = win.contentPx();
+                toggleFitActual(app_state, @as(f32, @floatFromInt(cpx.w)) / 2.0, @as(f32, @floatFromInt(cpx.h)) / 2.0, cpx.w, cpx.h);
+            }
         },
-        KEY_R => rotateView(app_state, !shift),
+        KEY_R => rotateView(app_state),
         KEY_V => if (is_mesh) toggleVoxel(app_state),
         else => {},
     }
 }
 
-/// Le scorciatoie fatte di un simbolo (`+`, `-`, `?`) arrivano col carattere che il
+/// Le scorciatoie fatte di un simbolo (`+`, `-`) arrivano col carattere che il
 /// layout produce, non con la posizione del tasto: sulla tastiera italiana il `+`
-/// e il `-` non stanno dove li mette quella americana. Thread finestra.
+/// e il `-` non stanno dove li mette quella americana (dove `+` è Maiusc+`=`, e
+/// per questo vale anche `=`). Zoom, o durante la riproduzione tonalità di un
+/// semitono su o giù. Thread finestra.
 fn handleSymbol(app_state: *GuiAppState, win: *zrame.Window, ch: u8) void {
     switch (ch) {
         '+', '=', '-' => {
+            const up = ch != '-';
+            if (app_state.video.isActive()) return stepPitch(app_state, if (up) 1 else -1);
             const cpx = win.contentPx();
-            const f: f32 = if (ch == '-') 1.0 / 1.1 else 1.1;
+            const f: f32 = if (up) 1.1 else 1.0 / 1.1;
             zoomView(app_state, win, f, @as(f32, @floatFromInt(cpx.w)) / 2.0, @as(f32, @floatFromInt(cpx.h)) / 2.0);
         },
-        '?' => togglePopup(app_state, .help),
         else => {},
     }
+}
+
+/// Tonalità dell'audio: `delta` semitoni in più o in meno, 0 = quella originale.
+/// Vale per ciò che suona e per i file aperti dopo (vedi `Shared.audio_pitch`).
+fn stepPitch(app_state: *GuiAppState, delta: i8) void {
+    app_state.shared.mutex.lockUncancelable(app_state.io);
+    defer app_state.shared.mutex.unlock(app_state.io);
+    const max = pitch_shift.max_semitones;
+    const cur = app_state.shared.audio_pitch;
+    app_state.shared.audio_pitch = if (delta == 0) 0 else std.math.clamp(cur + delta, -max, max);
+    // I controlli la mostrano: ricomporli anche se sono già a schermo.
+    app_state.shared.file_changed = true;
 }
 
 const Popup = enum { help, info };
