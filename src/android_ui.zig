@@ -1179,10 +1179,60 @@ pub const Ui = struct {
         canvas.drawText(self.font, @intFromFloat(x + 20 * self.scale), @intFromFloat(y + bh / 2 + 16 * self.scale), sub, .{ .size = ss, .color = c_sub });
     }
 
+    /// Un messaggio al centro, a capo sulle parole e sui `\n`: gli errori dei decoder sono
+    /// frasi intere («Questo formato d'archivio lo elenca bsdtar…»), con percorsi dentro,
+    /// e su una riga sola uscivano dallo schermo da entrambi i lati.
     fn centerMsg(self: *Ui, canvas: *paint.Canvas, w: f32, h: f32, msg: []const u8) void {
         const size: u16 = @intFromFloat(15 * self.scale);
-        const tw: f32 = @floatFromInt(self.font.measure(size, .regular, msg));
-        canvas.drawText(self.font, @intFromFloat((w - tw) / 2), @intFromFloat(h / 2), msg, .{ .size = size, .color = fg_dim });
+        const max_w = @max(w - 48 * self.scale, 1);
+        const line_h = @as(f32, @floatFromInt(size)) * 1.5;
+        var lines: usize = 0;
+        var count = msg;
+        while (count.len > 0) : (lines += 1) _ = self.nextLine(&count, size, max_w);
+        var y = h / 2 - @as(f32, @floatFromInt(lines -| 1)) * line_h / 2;
+        var rest = msg;
+        while (rest.len > 0) : (y += line_h) {
+            const line = self.nextLine(&rest, size, max_w);
+            const tw: f32 = @floatFromInt(self.font.measure(size, .regular, line));
+            canvas.drawText(self.font, @intFromFloat((w - tw) / 2), @intFromFloat(y), line, .{ .size = size, .color = fg_dim });
+        }
+    }
+
+    /// La prossima riga di `rest.*` larga al più `max_w`: si va a capo all'ultimo spazio che
+    /// ci sta, o a metà parola se nemmeno la prima ci sta (un percorso lungo). Toglie da
+    /// `rest.*` la riga e lo spazio o il `\n` che la chiude.
+    fn nextLine(self: *Ui, rest: *[]const u8, size: u16, max_w: f32) []const u8 {
+        const src = rest.*;
+        const para_end = std.mem.indexOfScalar(u8, src, '\n') orelse src.len;
+        const fits = struct {
+            fn f(ui: *Ui, t: []const u8, sz: u16, mw: f32) bool {
+                return @as(f32, @floatFromInt(ui.font.measure(sz, .regular, t))) <= mw;
+            }
+        }.f;
+        var end: usize = 0;
+        var i: usize = 0;
+        while (i < para_end) {
+            const sp = std.mem.indexOfScalarPos(u8, src[0..para_end], i, ' ') orelse para_end;
+            if (!fits(self, src[0..sp], size, max_w)) break;
+            end = sp;
+            i = sp + 1;
+        }
+        if (end == 0 and para_end > 0 and !fits(self, src[0..para_end], size, max_w)) {
+            // Nemmeno la prima parola ci sta: si taglia al carattere.
+            // Byte per byte di sequenza UTF-8; un byte non valido conta da solo.
+            while (end < para_end) {
+                const len = std.unicode.utf8ByteSequenceLength(src[end]) catch 1;
+                const next = @min(end + len, para_end);
+                if (end > 0 and !fits(self, src[0..next], size, max_w)) break;
+                end = next;
+            }
+            rest.* = src[end..];
+            return src[0..end];
+        }
+        if (end == 0) end = para_end;
+        const skip: usize = if (end < src.len and (src[end] == ' ' or src[end] == '\n')) 1 else 0;
+        rest.* = src[end + skip ..];
+        return src[0..end];
     }
 
     /// Scheda "serve il permesso": su Android 11+ un file manager senza "accesso a tutti i
