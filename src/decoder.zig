@@ -46,6 +46,7 @@ pub const AbiVersionFn = abi.AbiVersionFn;
 pub const DecodeFn = abi.DecodeFn;
 pub const ExtensionsFn = abi.ExtensionsFn;
 pub const ContentPrefixFn = abi.ContentPrefixFn;
+pub const ReleaseCacheFn = abi.ReleaseCacheFn;
 pub const PluginRequest = abi.PluginRequest;
 pub const exportPlugin = abi.exportPlugin;
 pub const LinkedPlugin = abi.LinkedPlugin;
@@ -79,6 +80,8 @@ const LoadedPlugin = struct {
     decode_coarse_fn: ?DecodeFn = null,
     /// Byte di contenuto richiesti (vedi ContentPrefixFn); maxInt = file intero.
     content_prefix: usize = std.math.maxInt(usize),
+    /// Opzionale: rilascia le cache in-memory del plugin (es. handle PDF aperti).
+    release_cache_fn: ?ReleaseCacheFn = null,
 };
 
 var plugin_registry: std.ArrayList(LoadedPlugin) = .empty;
@@ -113,6 +116,7 @@ fn registerLinkedLocked(name: []const u8, allocator: std.mem.Allocator) void {
             .decode_fn = lp.decode_fn,
             .decode_coarse_fn = lp.decode_coarse_fn,
             .content_prefix = lp.content_prefix,
+            .release_cache_fn = lp.release_cache_fn,
         }) catch {
             allocator.free(type_name);
             for (exts) |e| allocator.free(e);
@@ -194,6 +198,16 @@ var plugin_cache_mutex: std.Io.Mutex = .init;
 /// stesso valore.
 var plugin_cache_io: ?std.Io = null;
 
+/// Rilascia le cache in-memory di lunga durata del plugin `name` (es. handle
+/// di documenti PDF aperti) se il plugin è caricato ed esporta `zuer_release_cache`.
+/// La callback viene invocata FUORI da `plugin_cache_mutex` per evitare inversioni.
+pub fn releasePluginCache(name: []const u8, io: std.Io) void {
+    plugin_cache_mutex.lockUncancelable(io);
+    const fn_ptr: ?ReleaseCacheFn = if (findPluginByName(name)) |p| p.release_cache_fn else null;
+    plugin_cache_mutex.unlock(io);
+    if (fn_ptr) |f| f();
+}
+
 /// Chiude i plugin caricati e libera il registro. Da chiamare a fine processo,
 /// dopo il join di tutti i thread che possono decodificare.
 pub fn closePluginCache(allocator: std.mem.Allocator) void {
@@ -213,6 +227,7 @@ pub fn closePluginCache(allocator: std.mem.Allocator) void {
 
 fn closePluginCacheLocked(allocator: std.mem.Allocator) void {
     for (plugin_registry.items) |*p| {
+        if (p.release_cache_fn) |f| f();
         allocator.free(p.type_name);
         for (p.extensions) |e| allocator.free(e);
         allocator.free(p.extensions);
@@ -332,6 +347,7 @@ fn registerPluginFile(dir_path: []const u8, file_name: []const u8, type_name: []
         return .rejected;
     };
     const decode_coarse_fn = lib.lookup(DecodeFn, "zuer_decode_coarse");
+    const release_cache_fn = lib.lookup(ReleaseCacheFn, "zuer_release_cache");
     if (lib.lookup(SetHostFn, "zuer_set_host")) |set_host| set_host(&host_services);
     const content_prefix: usize = if (lib.lookup(ContentPrefixFn, "zuer_content_prefix")) |f| f() else std.math.maxInt(usize);
 
@@ -355,6 +371,7 @@ fn registerPluginFile(dir_path: []const u8, file_name: []const u8, type_name: []
         .decode_fn = decode_fn,
         .decode_coarse_fn = decode_coarse_fn,
         .content_prefix = content_prefix,
+        .release_cache_fn = release_cache_fn,
     }) catch {
         allocator.free(type_name_dup);
         for (exts_owned) |e| allocator.free(e);

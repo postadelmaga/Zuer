@@ -10,6 +10,9 @@
 //! stato condiviso fra i thread del plugin, nessun handle trattenuto.
 
 const std = @import("std");
+const doc_cache_mod = @import("pdf_doc_cache.zig");
+
+pub const Stamp = doc_cache_mod.Stamp;
 
 pub const Scale = union(enum) {
     /// Punti per pollice (`-r` di pdftoppm).
@@ -111,83 +114,115 @@ const Doc = struct {
     }
 };
 
-pub fn pageCount(abs_path: []const u8) !usize {
-    const d = try Doc.open(abs_path);
-    defer d.close();
-    const n = d.a.CGPDFDocumentGetNumberOfPages(d.doc);
-    return if (n == 0) error.PdfNoPages else n;
+var doc_cache: doc_cache_mod.DocCache(Doc, Doc.close) = .{};
+
+/// Rilascia subito gli handle `CGPDFDocumentRef` in cache (es. cambio contenuto).
+pub fn releaseCache() void {
+    doc_cache.clear();
+}
+
+pub fn pageCount(abs_path: []const u8, stamp: Stamp) !usize {
+    doc_cache.lock();
+    defer doc_cache.unlock();
+    const lease = try doc_cache.acquireLocked(abs_path, stamp, Doc.open, .{abs_path});
+    const n = lease.handle.a.CGPDFDocumentGetNumberOfPages(lease.handle.doc);
+    if (n == 0) {
+        doc_cache.invalidateLeaseLocked(lease);
+        return error.PdfNoPages;
+    }
+    doc_cache.releaseLeaseLocked(lease);
+    return n;
 }
 
 /// Rende la pagina `page` (1-based). `max_bytes` e `max_side` sono i tetti di
 /// pdf.zig contro un MediaBox ostile: verificati PRIMA di allocare.
-pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, page: usize, scale: Scale, max_side: usize, max_bytes: usize) !Raster {
-    const d = try Doc.open(abs_path);
-    defer d.close();
-    const a = d.a;
-    const total = a.CGPDFDocumentGetNumberOfPages(d.doc);
-    if (page < 1 or page > total) return error.NoPagesRendered;
-    const pg = a.CGPDFDocumentGetPage(d.doc, page) orelse return error.NoPagesRendered;
+pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page: usize, scale: Scale, max_side: usize, max_bytes: usize) !Raster {
+    var w: usize = 0;
+    var h: usize = 0;
+    var rgbx: []u8 = &.{};
 
-    const box = a.CGPDFPageGetBoxRect(pg, kCGPDFCropBox);
-    const bw = box.size.width;
-    const bh = box.size.height;
-    if (!(bw > 0 and bh > 0)) return error.PdfBadPage;
-    // /Rotate: multiplo di 90, in senso orario.
-    const rot: u32 = @intCast(@mod(a.CGPDFPageGetRotationAngle(pg), 360));
-    const swap = rot == 90 or rot == 270;
-    const ow = if (swap) bh else bw; // in punti
-    const oh = if (swap) bw else bh;
+    {
+        // Il mutex della cache copre ricerca, apertura e tutto l'uso di
+        // `CGPDFDocumentRef` + `CGPDFPageRef` (CoreGraphics non garantisce
+        // thread-safety sullo stesso CGPDFDocument). La compattazione RGBX→RGB
+        // gira fuori lock.
+        doc_cache.lock();
+        defer doc_cache.unlock();
 
-    const s: f64 = switch (scale) {
-        .dpi => |dpi| @as(f64, @floatFromInt(dpi)) / 72.0,
-        .fit => |side| @as(f64, @floatFromInt(side)) / @max(ow, oh),
-    };
-    // Come pdftoppm: per eccesso, ma senza che l'errore di arrotondamento di
-    // 792 × 150/72 = 1650,000…01 aggiunga una riga (1651).
-    const wf = @ceil(ow * s - 1e-6);
-    const hf = @ceil(oh * s - 1e-6);
-    if (!(wf >= 1 and hf >= 1) or wf > @as(f64, @floatFromInt(max_side)) or hf > @as(f64, @floatFromInt(max_side)))
-        return error.PdfPageTooLarge;
-    const w: usize = @intFromFloat(wf);
-    const h: usize = @intFromFloat(hf);
-    if (w * h * 3 > max_bytes) return error.PdfPageTooLarge;
+        const lease = try doc_cache.acquireLocked(abs_path, stamp, Doc.open, .{abs_path});
+        var doc_invalid = false;
+        defer if (doc_invalid) doc_cache.invalidateLeaseLocked(lease) else doc_cache.releaseLeaseLocked(lease);
 
-    // Bitmap RGBX di lavoro, poi compattata in RGB nel buffer finale.
-    const stride = w * 4;
-    const rgbx = try gpa.alloc(u8, stride * h);
-    defer gpa.free(rgbx);
-    const cs = a.CGColorSpaceCreateDeviceRGB() orelse return error.PdfRenderFailed;
-    defer a.CGColorSpaceRelease(cs);
-    const ctx = a.CGBitmapContextCreate(rgbx.ptr, w, h, 8, stride, cs, kCGImageAlphaNoneSkipLast) orelse
-        return error.PdfRenderFailed;
-    defer a.CGContextRelease(ctx);
+        const a = lease.handle.a;
+        const total = a.CGPDFDocumentGetNumberOfPages(lease.handle.doc);
+        if (page < 1 or page > total) return error.NoPagesRendered;
+        const pg = a.CGPDFDocumentGetPage(lease.handle.doc, page) orelse return error.NoPagesRendered;
 
-    // Fondo bianco (la pagina PDF è trasparente dove non disegna nulla).
-    a.CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
-    a.CGContextFillRect(ctx, .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = wf, .height = hf } });
-    a.CGContextSetRenderingIntent(ctx, kCGRenderingIntentDefault);
+        const box = a.CGPDFPageGetBoxRect(pg, kCGPDFCropBox);
+        const bw = box.size.width;
+        const bh = box.size.height;
+        if (!(bw > 0 and bh > 0)) {
+            doc_invalid = true;
+            return error.PdfBadPage;
+        }
+        // /Rotate: multiplo di 90, in senso orario.
+        const rot: u32 = @intCast(@mod(a.CGPDFPageGetRotationAngle(pg), 360));
+        const swap = rot == 90 or rot == 270;
+        const ow = if (swap) bh else bw; // in punti
+        const oh = if (swap) bw else bh;
 
-    // Spazio pagina → pixel (CoreGraphics ha l'asse y verso l'alto e applica per
-    // prima l'ULTIMA trasformazione): origine del CropBox in (0,0), rotazione
-    // oraria di /Rotate riportata nel quadrante positivo, poi la scala.
-    a.CGContextScaleCTM(ctx, s, s);
-    switch (rot) {
-        90 => {
-            a.CGContextTranslateCTM(ctx, 0, bw);
-            a.CGContextRotateCTM(ctx, -std.math.pi / 2.0);
-        },
-        180 => {
-            a.CGContextTranslateCTM(ctx, bw, bh);
-            a.CGContextRotateCTM(ctx, -std.math.pi);
-        },
-        270 => {
-            a.CGContextTranslateCTM(ctx, bh, 0);
-            a.CGContextRotateCTM(ctx, -3.0 * std.math.pi / 2.0);
-        },
-        else => {},
+        const s: f64 = switch (scale) {
+            .dpi => |dpi| @as(f64, @floatFromInt(dpi)) / 72.0,
+            .fit => |side| @as(f64, @floatFromInt(side)) / @max(ow, oh),
+        };
+        // Come pdftoppm: per eccesso, ma senza che l'errore di arrotondamento di
+        // 792 × 150/72 = 1650,000…01 aggiunga una riga (1651).
+        const wf = @ceil(ow * s - 1e-6);
+        const hf = @ceil(oh * s - 1e-6);
+        if (!(wf >= 1 and hf >= 1) or wf > @as(f64, @floatFromInt(max_side)) or hf > @as(f64, @floatFromInt(max_side)))
+            return error.PdfPageTooLarge;
+        w = @intFromFloat(wf);
+        h = @intFromFloat(hf);
+        if (w * h * 3 > max_bytes) return error.PdfPageTooLarge;
+
+        // Bitmap RGBX di lavoro, poi compattata in RGB nel buffer finale.
+        const stride = w * 4;
+        rgbx = try gpa.alloc(u8, stride * h);
+        errdefer gpa.free(rgbx);
+        const cs = a.CGColorSpaceCreateDeviceRGB() orelse return error.PdfRenderFailed;
+        defer a.CGColorSpaceRelease(cs);
+        const ctx = a.CGBitmapContextCreate(rgbx.ptr, w, h, 8, stride, cs, kCGImageAlphaNoneSkipLast) orelse
+            return error.PdfRenderFailed;
+        defer a.CGContextRelease(ctx);
+
+        // Fondo bianco (la pagina PDF è trasparente dove non disegna nulla).
+        a.CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
+        a.CGContextFillRect(ctx, .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = wf, .height = hf } });
+        a.CGContextSetRenderingIntent(ctx, kCGRenderingIntentDefault);
+
+        // Spazio pagina → pixel (CoreGraphics ha l'asse y verso l'alto e applica per
+        // prima l'ULTIMA trasformazione): origine del CropBox in (0,0), rotazione
+        // oraria di /Rotate riportata nel quadrante positivo, poi la scala.
+        a.CGContextScaleCTM(ctx, s, s);
+        switch (rot) {
+            90 => {
+                a.CGContextTranslateCTM(ctx, 0, bw);
+                a.CGContextRotateCTM(ctx, -std.math.pi / 2.0);
+            },
+            180 => {
+                a.CGContextTranslateCTM(ctx, bw, bh);
+                a.CGContextRotateCTM(ctx, -std.math.pi);
+            },
+            270 => {
+                a.CGContextTranslateCTM(ctx, bh, 0);
+                a.CGContextRotateCTM(ctx, -3.0 * std.math.pi / 2.0);
+            },
+            else => {},
+        }
+        a.CGContextTranslateCTM(ctx, -box.origin.x, -box.origin.y);
+        a.CGContextDrawPDFPage(ctx, pg);
     }
-    a.CGContextTranslateCTM(ctx, -box.origin.x, -box.origin.y);
-    a.CGContextDrawPDFPage(ctx, pg);
+    defer gpa.free(rgbx);
 
     // La riga 0 del buffer di un bitmap context è il bordo SUPERIORE dell'immagine.
     const rgb = try gpa.alloc(u8, w * h * 3);

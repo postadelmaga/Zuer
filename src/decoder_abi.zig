@@ -899,6 +899,10 @@ pub const ExtensionsFn = *const fn () callconv(.c) SliceC;
 /// poster). Assente = l'host passa l'intero file (default storico).
 pub const ContentPrefixFn = *const fn () callconv(.c) usize;
 
+/// Opzionale: rilascia le cache in-memory di lunga durata del plugin (es. handle
+/// di documenti PDF aperti) quando l'host passa a un contenuto diverso.
+pub const ReleaseCacheFn = *const fn () callconv(.c) void;
+
 /// Ciò che un plugin riceve per un decode, già nei tipi di Zig.
 pub const PluginRequest = struct {
     /// Percorso come l'ha chiesto l'utente, frammento `#…` compreso.
@@ -937,6 +941,7 @@ pub fn exportPlugin(comptime Impl: type) void {
     @export(&G.abiVersion, .{ .name = "zuer_abi_version", .linkage = .strong });
     if (@hasDecl(Impl, "pluginDecodeCoarse")) @export(&G.decodeCoarse, .{ .name = "zuer_decode_coarse", .linkage = .strong });
     if (@hasDecl(Impl, "plugin_content_prefix")) @export(&G.contentPrefix, .{ .name = "zuer_content_prefix", .linkage = .strong });
+    if (@hasDecl(Impl, "pluginReleaseCache")) @export(&G.releaseCache, .{ .name = "zuer_release_cache", .linkage = .strong });
     @export(&G.setHost, .{ .name = "zuer_set_host", .linkage = .strong });
 }
 
@@ -952,6 +957,7 @@ pub const LinkedPlugin = struct {
     decode_coarse_fn: ?DecodeFn,
     /// Come `zuer_content_prefix`; maxInt = file intero.
     content_prefix: usize,
+    release_cache_fn: ?ReleaseCacheFn = null,
 };
 
 /// La voce di tabella del decoder `Impl` (vedi `LinkedPlugin`). Niente `pluginSetHost`:
@@ -966,6 +972,7 @@ pub fn linkedPlugin(comptime Impl: type) LinkedPlugin {
         .decode_fn = &G.decode,
         .decode_coarse_fn = if (@hasDecl(Impl, "pluginDecodeCoarse")) &G.decodeCoarse else null,
         .content_prefix = if (@hasDecl(Impl, "plugin_content_prefix")) Impl.plugin_content_prefix else std.math.maxInt(usize),
+        .release_cache_fn = if (@hasDecl(Impl, "pluginReleaseCache")) &G.releaseCache else null,
     };
 }
 
@@ -1004,6 +1011,10 @@ fn Glue(comptime Impl: type) type {
 
         fn contentPrefix() callconv(.c) usize {
             return Impl.plugin_content_prefix;
+        }
+
+        fn releaseCache() callconv(.c) void {
+            Impl.pluginReleaseCache();
         }
 
         fn setHost(services: *const HostServices) callconv(.c) void {

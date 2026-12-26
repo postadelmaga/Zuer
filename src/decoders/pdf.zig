@@ -20,6 +20,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const decoder = @import("decoder");
 const dc = decoder.diskcache;
+const doc_cache = @import("pdf_doc_cache.zig");
 const ImageData = decoder.ImageData;
 const Decoded = decoder.Decoded;
 
@@ -172,7 +173,7 @@ fn decodeInner(clean_path: []const u8, filename: []const u8, dpi: []const u8, pa
             if (page > known) page = known;
         }
         const key = pageCacheKey(fkey, "-scale-to", coarse_scale, page);
-        const p = try renderPage(allocator, abs_path, key, "-scale-to", coarse_scale, page);
+        const p = try renderPage(allocator, abs_path, stamp, key, "-scale-to", coarse_scale, page);
         errdefer allocator.free(p.pixels);
         if (!p.from_cache) cacheWrite(allocator, key, p, 0);
         const name = try std.fmt.allocPrint(allocator, "{s} (pagina {d})", .{ filename, page });
@@ -195,20 +196,20 @@ fn decodeInner(clean_path: []const u8, filename: []const u8, dpi: []const u8, pa
     // `pdftoppm` PRIMA di `pdfinfo`: il conteggio serve solo alla navigazione,
     // i pixel sono ciò che l'utente sta aspettando.
     var key = pageCacheKey(fkey, "-r", dpi, page);
-    var rendered: ?Page = renderPage(allocator, abs_path, key, "-r", dpi, page) catch |err| blk: {
+    var rendered: ?Page = renderPage(allocator, abs_path, stamp, key, "-r", dpi, page) catch |err| blk: {
         // Senza conteggio non si distingue "pagina oltre la fine" (pdftoppm esce
         // 99 su un range invalido, o non scrive nulla) da un errore vero: solo in
         // quel caso si paga `pdfinfo`, si clampa e si riprova una volta sola.
         if (total_pages != 0) return err;
         if (err != error.PdfToPpmFailed and err != error.NoPagesRendered) return err;
-        total_pages = fetchPageCount(allocator, abs_path, fkey) catch return err;
+        total_pages = fetchPageCount(allocator, abs_path, stamp, fkey) catch return err;
         if (page <= total_pages) return err; // la pagina esisteva: errore reale
         page = total_pages;
         break :blk null;
     };
     if (rendered == null) {
         key = pageCacheKey(fkey, "-r", dpi, page);
-        rendered = try renderPage(allocator, abs_path, key, "-r", dpi, page);
+        rendered = try renderPage(allocator, abs_path, stamp, key, "-r", dpi, page);
     }
     const p = rendered.?;
     errdefer allocator.free(p.pixels);
@@ -219,7 +220,7 @@ fn decodeInner(clean_path: []const u8, filename: []const u8, dpi: []const u8, pa
         total_pages = p.pages;
         pageCountStore(fkey, total_pages);
     }
-    if (total_pages == 0) total_pages = fetchPageCount(allocator, abs_path, fkey) catch 1;
+    if (total_pages == 0) total_pages = fetchPageCount(allocator, abs_path, stamp, fkey) catch 1;
     if (total_pages < page) total_pages = page;
     if (!p.from_cache) cacheWrite(allocator, key, p, total_pages);
 
@@ -236,18 +237,18 @@ fn decodeInner(clean_path: []const u8, filename: []const u8, dpi: []const u8, pa
     } };
 }
 
-/// Numero di pagine da `pdfinfo`, memoizzato. Il primo che arriva paga il
-/// subprocess; tutti i cambi pagina successivi leggono dalla memo.
-fn fetchPageCount(gpa: std.mem.Allocator, abs_path: []const u8, fkey: u64) !usize {
+/// Numero di pagine da `pdfinfo`/backend in-process, memoizzato. Il primo che
+/// arriva interroga il backend (o lancia `pdfinfo`); i cambi pagina leggono dalla memo.
+fn fetchPageCount(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, fkey: u64) !usize {
     if (pageCountLookup(fkey)) |n| return n;
     switch (engine) {
         .coregraphics, .pdfium => {
-            const n = if (engine == .pdfium) try pf.pageCount(gpa, abs_path) else try cg.pageCount(abs_path);
+            const n = if (engine == .pdfium) try pf.pageCount(gpa, abs_path, stamp) else try cg.pageCount(abs_path, stamp);
             pageCountStore(fkey, n);
             return n;
         },
         .poppler => {
-            if (pop_inproc.pageCount(gpa, abs_path)) |n| {
+            if (pop_inproc.pageCount(gpa, abs_path, stamp)) |n| {
                 pageCountStore(fkey, n);
                 return n;
             } else |e| switch (e) {
@@ -332,10 +333,10 @@ fn pageCountStore(key: u64, pages: usize) void {
 
 // ── Identità del file (per memo e cache su disco) ───────────────────────────
 
-const Stamp = struct { size: u64 = 0, mtime_ns: i128 = 0 };
+const Stamp = doc_cache.Stamp;
 
 /// mtime + dimensione via statx: se il PDF viene riscritto sotto lo stesso
-/// path, chiave diversa → memo e cache su disco si invalidano da sole.
+/// path, chiave diversa → memo, cache su disco e cache documento si invalidano.
 fn fileStamp(abs_path: []const u8) Stamp {
     if (comptime builtin.os.tag == .windows) return win_stamp.get(abs_path);
     if (comptime builtin.os.tag.isDarwin()) {
@@ -347,6 +348,7 @@ fn fileStamp(abs_path: []const u8) Stamp {
         if (std.c.stat(@ptrCast(&buf), &st) != 0) return .{};
         const mt = st.mtime();
         return .{
+            .valid = true,
             .size = if (st.size > 0) @intCast(st.size) else 0,
             .mtime_ns = @as(i128, mt.sec) * std.time.ns_per_s + mt.nsec,
         };
@@ -362,6 +364,7 @@ fn fileStamp(abs_path: []const u8) Stamp {
     if (linux.errno(rc) != .SUCCESS) return .{};
     if (!stx.mask.SIZE or !stx.mask.MTIME) return .{};
     return .{
+        .valid = true,
         .size = stx.size,
         .mtime_ns = @as(i128, stx.mtime.sec) * std.time.ns_per_s + stx.mtime.nsec,
     };
@@ -387,6 +390,7 @@ const win_stamp = if (builtin.os.tag == .windows) struct {
         var d: Data = undefined;
         if (GetFileAttributesExW(wbuf[0..n :0].ptr, 0, &d) == 0) return .{};
         return .{
+            .valid = true,
             .size = (@as(u64, d.size_high) << 32) | d.size_low,
             .mtime_ns = @as(i128, d.written) * 100,
         };
@@ -426,20 +430,24 @@ const Page = struct {
 /// Rende `page` (o la ripesca dalla cache su disco). `flag`/`value` sono
 /// SEMPRE letterali del plugin o il DPI già validato a monte: nessun argomento
 /// arbitrario può raggiungere pdftoppm.
-fn renderPage(gpa: std.mem.Allocator, abs_path: []const u8, key: u64, flag: []const u8, value: []const u8, page: usize) !Page {
-    if (cacheRead(gpa, key)) |cached| return cached;
+fn renderPage(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, key: u64, flag: []const u8, value: []const u8, page: usize) !Page {
+    // Se il file non esiste più su disco (`!stamp.valid`), svuota subito un
+    // eventuale documento cachato e non restituire la vecchia pagina da cache.
+    if (stamp.valid) {
+        if (cacheRead(gpa, key)) |cached| return cached;
+    }
     switch (engine) {
         .coregraphics, .pdfium => {
             const m = if (engine == .pdfium) pf else cg;
             const v = std.fmt.parseInt(u32, value, 10) catch return error.BadScale;
             const sc: m.Scale = if (std.mem.eql(u8, flag, "-r")) .{ .dpi = v } else .{ .fit = v };
-            const r = try m.render(gpa, abs_path, page, sc, 20000, max_page_bytes);
+            const r = try m.render(gpa, abs_path, stamp, page, sc, 20000, max_page_bytes);
             return .{ .width = r.width, .height = r.height, .pixels = r.pixels };
         },
         .poppler => {
             const v = std.fmt.parseInt(u32, value, 10) catch return error.BadScale;
             const sc: pop_inproc.Scale = if (std.mem.eql(u8, flag, "-r")) .{ .dpi = v } else .{ .fit = v };
-            if (pop_inproc.render(gpa, abs_path, page, sc, 20000, max_page_bytes)) |r| {
+            if (pop_inproc.render(gpa, abs_path, stamp, page, sc, 20000, max_page_bytes)) |r| {
                 return .{
                     .width = r.width,
                     .height = r.height,
@@ -700,6 +708,16 @@ pub fn pluginDecode(req: decoder.PluginRequest) decoder.Decoded {
 /// miniature.
 pub fn pluginDecodeCoarse(req: decoder.PluginRequest) decoder.Decoded {
     return decodeRequest(req, true);
+}
+
+/// Chiamata dall'host quando la GUI passa a un contenuto diverso: chiude subito
+/// gli handle documento tenuti aperti in cache.
+pub fn pluginReleaseCache() void {
+    switch (engine) {
+        .poppler => pop_inproc.releaseCache(),
+        .coregraphics => cg.releaseCache(),
+        .pdfium => pf.releaseCache(),
+    }
 }
 
 comptime {

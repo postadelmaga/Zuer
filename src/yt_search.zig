@@ -1309,12 +1309,14 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
     // Riaperture dello stesso video (qualità) tengono la finestra com'è: Auto
     // riapre proprio perché l'utente l'ha ingrandita.
     var same_vid = false;
+    var was_pdf = false;
     // Proporzioni della sorgente, lette sotto il lock all'install (vedi in fondo).
     var src_aspect: [2]u32 = .{ first.w, first.h };
     {
         state.shared.mutex.lockUncancelable(state.io);
         defer state.shared.mutex.unlock(state.io);
 
+        was_pdf = gui_state_mod.isPdfPath(state.shared.current_file_path);
         // Commit unico dello stream tramite `nav.commitStreamLocked` (Fase A3):
         // verifica la generazione sotto lock, rilascia tutte le risorse uscenti
         // (inclusi `decoded`, `stage_opt`, `mips` e `text_doc`) e installa player,
@@ -1356,6 +1358,7 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
             if (dec.src_w > 0 and dec.src_h > 0) src_aspect = .{ dec.src_w, dec.src_h };
         }
     }
+    if (was_pdf) decoder_mod.releasePluginCache("pdf", state.io);
 
     // La finestra si adatta alle proporzioni reali del video appena aperto
     // (stessa euristica di `nav.resizeToContent`). Fuori dal lock: `requestResize`

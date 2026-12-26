@@ -15,6 +15,14 @@
 //! proprio documento: nessun handle sopravvive al lock.
 
 const std = @import("std");
+const doc_cache_mod = @import("pdf_doc_cache.zig");
+
+pub const Stamp = doc_cache_mod.Stamp;
+
+/// Oltre 128 MiB non carichiamo il PDF in RAM per la cache: ripieghiamo su
+/// `FPDF_LoadDocument` aperto e chiuso nella singola chiamata, così il file su
+/// Windows non resta mai bloccato fra un cambio pagina e l'altro.
+const max_cached_file_bytes: usize = 128 * 1024 * 1024;
 
 pub const Scale = union(enum) {
     /// Punti per pollice (`-r` di pdftoppm).
@@ -48,6 +56,7 @@ const FPDFBitmap_BGR: c_int = 2; // 3 byte per pixel: con REVERSE_BYTE_ORDER è 
 const Api = struct {
     FPDF_InitLibraryWithConfig: *const fn (*const LibraryConfig) callconv(.c) void,
     FPDF_LoadDocument: *const fn ([*:0]const u8, ?[*:0]const u8) callconv(.c) ?FPDF_DOCUMENT,
+    FPDF_LoadMemDocument: *const fn (*const anyopaque, c_int, ?[*:0]const u8) callconv(.c) ?FPDF_DOCUMENT,
     FPDF_GetLastError: *const fn () callconv(.c) c_ulong,
     FPDF_CloseDocument: *const fn (FPDF_DOCUMENT) callconv(.c) void,
     FPDF_GetPageCount: *const fn (FPDF_DOCUMENT) callconv(.c) c_int,
@@ -61,15 +70,28 @@ const Api = struct {
     FPDF_RenderPageBitmap: *const fn (FPDF_BITMAP, FPDF_PAGE, c_int, c_int, c_int, c_int, c_int, c_int) callconv(.c) void,
 };
 
-const SRWLOCK = extern struct { ptr: ?*anyopaque = null };
-extern "kernel32" fn AcquireSRWLockExclusive(lock: *SRWLOCK) callconv(.winapi) void;
-extern "kernel32" fn ReleaseSRWLockExclusive(lock: *SRWLOCK) callconv(.winapi) void;
 extern "kernel32" fn LoadLibraryExW(name: [*:0]const u16, file: ?*anyopaque, flags: u32) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn GetProcAddress(module: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
-const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x00001000;
+extern "kernel32" fn CreateFileW(
+    name: [*:0]const u16,
+    access: u32,
+    share: u32,
+    sec: ?*anyopaque,
+    disp: u32,
+    flags: u32,
+    tmpl: ?*anyopaque,
+) callconv(.winapi) isize;
+extern "kernel32" fn GetFileSizeEx(h: isize, out_size: *i64) callconv(.winapi) c_int;
+extern "kernel32" fn ReadFile(h: isize, buf: [*]u8, to_read: u32, read_out: *u32, ov: ?*anyopaque) callconv(.winapi) c_int;
+extern "kernel32" fn CloseHandle(h: isize) callconv(.winapi) c_int;
 
-/// Serializza TUTTO l'uso di PDFium (caricamento compreso).
-var lock: SRWLOCK = .{};
+const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x00001000;
+const INVALID_HANDLE_VALUE: isize = -1;
+const GENERIC_READ: u32 = 0x80000000;
+const FILE_SHARE_ALL: u32 = 0x00000001 | 0x00000002 | 0x00000004; // READ | WRITE | DELETE
+const OPEN_EXISTING: u32 = 3;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
 var api: ?Api = null;
 var api_failed = false;
 
@@ -77,8 +99,8 @@ var api_failed = false;
 /// pacchetto senza PDFium e verifica il messaggio d'errore).
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
-/// Da chiamare col lock preso. La DLL resta caricata fino all'uscita del processo
-/// (FPDF_DestroyLibrary non serve: le risorse globali muoiono col processo).
+/// Da chiamare sotto `doc_cache.lock()`. La DLL resta caricata fino all'uscita
+/// del processo (`FPDF_DestroyLibrary` non serve: le risorse globali muoiono col processo).
 fn getApi() !*const Api {
     if (api) |*a| return a;
     if (api_failed) return error.PdfiumUnavailable;
@@ -100,12 +122,55 @@ fn getApi() !*const Api {
     return &api.?;
 }
 
+/// Legge l'intero file con condivisione READ|WRITE|DELETE e chiude subito
+/// l'HANDLE Windows: così il file su disco non resta mai bloccato finché il
+/// documento resta nella cache in memoria (`FPDF_LoadMemDocument`).
+fn readFileForCache(abs_path: []const u8) !?[]u8 {
+    var wbuf: [4096]u16 = undefined;
+    const wlen = std.unicode.utf8ToUtf16Le(wbuf[0 .. wbuf.len - 1], abs_path) catch return error.PdfOpenFailed;
+    wbuf[wlen] = 0;
+    const h = CreateFileW(wbuf[0..wlen :0].ptr, GENERIC_READ, FILE_SHARE_ALL, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+    if (h == INVALID_HANDLE_VALUE) return error.PdfOpenFailed;
+    defer _ = CloseHandle(h);
+
+    var sz64: i64 = 0;
+    if (GetFileSizeEx(h, &sz64) == 0 or sz64 <= 0) return error.PdfOpenFailed;
+    if (sz64 > max_cached_file_bytes) return null; // troppo grande per il buffer in cache
+    const sz: usize = @intCast(sz64);
+
+    // Allocato con `c_allocator` (sopravvive alla richiesta singola).
+    const buf = std.heap.c_allocator.alloc(u8, sz) catch return null;
+    errdefer std.heap.c_allocator.free(buf);
+    var off: usize = 0;
+    while (off < sz) {
+        const chunk: u32 = @intCast(@min(sz - off, 16 * 1024 * 1024));
+        var got: u32 = 0;
+        if (ReadFile(h, buf.ptr + off, chunk, &got, null) == 0 or got == 0) return error.PdfOpenFailed;
+        off += got;
+    }
+    return buf;
+}
+
 const Doc = struct {
     a: *const Api,
     doc: FPDF_DOCUMENT,
+    /// Buffer del file in RAM quando aperto via `FPDF_LoadMemDocument` (posseduto
+    /// dallo slot e liberato dopo `FPDF_CloseDocument`). `null` solo sul ripiego
+    /// non cachato `FPDF_LoadDocument` per file > 128 MiB.
+    mem: ?[]u8 = null,
 
-    /// `abs_path` in UTF-8 (l'encoding che FPDF_LoadDocument si aspetta).
-    fn open(gpa: std.mem.Allocator, abs_path: []const u8) !Doc {
+    fn openMem(abs_path: []const u8) !Doc {
+        const a = try getApi();
+        const mem = (try readFileForCache(abs_path)) orelse return error.TooLargeForMemCache;
+        errdefer std.heap.c_allocator.free(mem);
+        const doc = a.FPDF_LoadMemDocument(mem.ptr, @intCast(mem.len), null) orelse return switch (a.FPDF_GetLastError()) {
+            FPDF_ERR_PASSWORD, FPDF_ERR_SECURITY => error.PdfEncrypted,
+            else => error.PdfOpenFailed,
+        };
+        return .{ .a = a, .doc = doc, .mem = mem };
+    }
+
+    fn openDirect(gpa: std.mem.Allocator, abs_path: []const u8) !Doc {
         const a = try getApi();
         const pz = try gpa.dupeSentinel(u8, abs_path, 0);
         defer gpa.free(pz);
@@ -113,34 +178,57 @@ const Doc = struct {
             FPDF_ERR_PASSWORD, FPDF_ERR_SECURITY => error.PdfEncrypted,
             else => error.PdfOpenFailed,
         };
-        return .{ .a = a, .doc = doc };
+        return .{ .a = a, .doc = doc, .mem = null };
     }
 
     fn close(self: Doc) void {
         self.a.FPDF_CloseDocument(self.doc);
+        if (self.mem) |m| std.heap.c_allocator.free(m);
     }
 };
 
-pub fn pageCount(gpa: std.mem.Allocator, abs_path: []const u8) !usize {
-    AcquireSRWLockExclusive(&lock);
-    defer ReleaseSRWLockExclusive(&lock);
-    const d = try Doc.open(gpa, abs_path);
-    defer d.close();
-    const n = d.a.FPDF_GetPageCount(d.doc);
-    return if (n <= 0) error.PdfNoPages else @intCast(n);
+/// Un solo mutex (SRWLOCK dentro `doc_cache`) serializza TUTTO l'uso di PDFium
+/// (non thread-safe) e la cache dei documenti: nessun rischio di deadlock.
+var doc_cache: doc_cache_mod.DocCache(Doc, Doc.close) = .{};
+
+/// Rilascia subito gli handle `FPDF_DOCUMENT` e i buffer in cache.
+pub fn releaseCache() void {
+    doc_cache.clear();
+}
+
+fn acquireDocLocked(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp) !doc_cache_mod.DocCache(Doc, Doc.close).Lease {
+    return doc_cache.acquireLocked(abs_path, stamp, Doc.openMem, .{abs_path}) catch |err| switch (err) {
+        error.TooLargeForMemCache => .{ .handle = try Doc.openDirect(gpa, abs_path), .slot = null },
+        else => return err,
+    };
+}
+
+pub fn pageCount(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp) !usize {
+    doc_cache.lock();
+    defer doc_cache.unlock();
+    const lease = try acquireDocLocked(gpa, abs_path, stamp);
+    const n = lease.handle.a.FPDF_GetPageCount(lease.handle.doc);
+    if (n <= 0) {
+        doc_cache.invalidateLeaseLocked(lease);
+        return error.PdfNoPages;
+    }
+    doc_cache.releaseLeaseLocked(lease);
+    return @intCast(n);
 }
 
 /// Rende la pagina `page` (1-based). `max_bytes` e `max_side` sono i tetti di
 /// pdf.zig contro un MediaBox ostile: verificati PRIMA di allocare.
-pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, page: usize, scale: Scale, max_side: usize, max_bytes: usize) !Raster {
-    AcquireSRWLockExclusive(&lock);
-    defer ReleaseSRWLockExclusive(&lock);
-    const d = try Doc.open(gpa, abs_path);
-    defer d.close();
-    const a = d.a;
-    const total: usize = @intCast(@max(0, a.FPDF_GetPageCount(d.doc)));
+pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page: usize, scale: Scale, max_side: usize, max_bytes: usize) !Raster {
+    doc_cache.lock();
+    defer doc_cache.unlock();
+    const lease = try acquireDocLocked(gpa, abs_path, stamp);
+    var doc_invalid = false;
+    defer if (doc_invalid) doc_cache.invalidateLeaseLocked(lease) else doc_cache.releaseLeaseLocked(lease);
+
+    const a = lease.handle.a;
+    const total: usize = @intCast(@max(0, a.FPDF_GetPageCount(lease.handle.doc)));
     if (page < 1 or page > total) return error.NoPagesRendered;
-    const pg = a.FPDF_LoadPage(d.doc, @intCast(page - 1)) orelse return error.NoPagesRendered;
+    const pg = a.FPDF_LoadPage(lease.handle.doc, @intCast(page - 1)) orelse return error.NoPagesRendered;
     defer a.FPDF_ClosePage(pg);
 
     // Larghezza/altezza in punti GIÀ ruotate secondo /Rotate (CropBox ∩ MediaBox),
@@ -148,7 +236,10 @@ pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, page: usize, scale: 
     // orientamento di pdftoppm e CoreGraphics.
     const ow: f64 = a.FPDF_GetPageWidthF(pg);
     const oh: f64 = a.FPDF_GetPageHeightF(pg);
-    if (!(ow > 0 and oh > 0)) return error.PdfBadPage;
+    if (!(ow > 0 and oh > 0)) {
+        doc_invalid = true;
+        return error.PdfBadPage;
+    }
 
     const s: f64 = switch (scale) {
         .dpi => |dpi| @as(f64, @floatFromInt(dpi)) / 72.0,

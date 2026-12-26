@@ -619,6 +619,10 @@ pub fn commitStreamLocked(
 /// `gen` (se non null) è la generazione di navigazione del chiamante:
 /// viene RIVERIFICATA qui sotto `mutex` (latest-wins senza TOCTOU — vedi sotto).
 pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_in: Prepared, new_path: []const u8, gen: ?u32) !void {
+    // Se lasciamo un PDF verso un contenuto non-PDF, rilascia gli handle documento
+    // tenuti aperti nel plugin PDF — eseguito DOPO `shared.mutex.unlock` (ordine LIFO).
+    var release_pdf_cache = false;
+    defer if (release_pdf_cache) decoder_mod.releasePluginCache("pdf", state.io);
     state.shared.mutex.lockUncancelable(state.io);
     defer state.shared.mutex.unlock(state.io);
     // Ciò che non viene consumato (abort, errori, campi non usati) si libera qui.
@@ -666,6 +670,7 @@ pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_i
     // sopravvive al cambio pagina di un PDF, ma non a un file diverso.
     const same_doc = std.mem.eql(u8, stripFragment(new_path), stripFragment(state.shared.current_file_path));
     if (!same_doc) state.shared.rotation = 0;
+    if (isPdfPath(state.shared.current_file_path) and !isPdfPath(new_path)) release_pdf_cache = true;
 
     clearOutgoingContentLocked(state, new_path, true);
 
