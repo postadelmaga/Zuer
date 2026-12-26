@@ -533,8 +533,9 @@ pub fn freeTextDoc(state: *GuiAppState) void {
 /// `s` è `GuiAppState.Shared`, letto con `mutex` acquisito.
 pub fn imageAspectLocked(s: anytype) u64 {
     if (s.decoded != .image or s.is_text or s.is_mesh) return 0;
-    const w = s.static_w;
-    const h = s.static_h;
+    const dims = compose.rotatedDims(s.static_w, s.static_h, s.rotation);
+    const w = dims[0];
+    const h = dims[1];
     if (w == 0 or h == 0 or w > 4 * h or h > 4 * w) return 0;
     return @as(u64, w) << 32 | h;
 }

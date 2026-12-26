@@ -761,15 +761,10 @@ pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_i
             state.gpa.free(state.shared.decoded.image.pixels);
             state.shared.decoded.image.pixels = &.{};
         }
-        // Riapplica la rotazione corrente (nuova pagina PDF, refine progressivo).
-        if (state.shared.rotation != 0) {
-            const rot = try compose.rotateRgba(state.gpa, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.rotation);
-            state.gpa.free(state.shared.static_rgba);
-            state.shared.static_serial +%= 1;
-            state.shared.static_rgba = rot;
-            if (state.shared.rotation != 2) std.mem.swap(u32, &state.shared.static_w, &state.shared.static_h);
-        } else if (from_pre and pre.mips.n > 0 and pre.mips.src_ptr == state.shared.static_rgba.ptr) {
-            // Adotta la catena mip già calcolata fuori lock e allinea il seriale.
+        // `static_rgba` e `mips` restano nell'orientamento nativo: `composeFrame`
+        // applica `shared.rotation` in O(1), quindi la catena mip precalcolata fuori
+        // lock è sempre riutilizzabile anche cambiando pagina PDF ruotata.
+        if (from_pre and pre.mips.n > 0 and pre.mips.src_ptr == state.shared.static_rgba.ptr) {
             state.shared.mips = pre.mips;
             state.shared.mips.src_serial = state.shared.static_serial;
             pre.mips = .{};
@@ -1220,15 +1215,14 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
     }
     if (layout.winKindFromExt(old_path) == .video or layout.isMidiPath(old_path)) return false; // il player è già fermato
     if (d.* == .text and d.text.len == 0) return false;
-    // Se `decoded.image.pixels` è già stato liberato dopo l'espansione in
-    // `static_rgba`, il peso effettivo è quello dell'RGBA (+ eventuale mip).
-    const img_ready = d.* == .image and state.shared.rotation == 0 and state.shared.static_w != 0 and state.shared.static_rgba.len != 0;
+    // `static_rgba` e `mips` restano sempre nell'orientamento nativo (anche se
+    // `shared.rotation != 0`), quindi possiamo parcheggiarli nella cache in ogni caso.
+    const img_ready = d.* == .image and state.shared.static_w != 0 and state.shared.static_rgba.len != 0;
     if (d.* == .image and d.image.pixels.len == 0 and !img_ready) return false;
     const bytes = if (d.* == .image and img_ready) state.shared.static_rgba.len else decodedBytes(d);
     if (bytes > prefetchMaxBytes()) return false;
 
     var pf = Prefetched{ .decoded = d.*, .bytes = bytes };
-    // L'RGBA statica (e i suoi mip) è esattamente l'espansione dell'immagine solo se non ruotata.
     if (img_ready) {
         pf.rgba = state.shared.static_rgba;
         pf.mips = state.shared.mips;

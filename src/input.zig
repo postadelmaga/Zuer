@@ -165,8 +165,9 @@ fn resizeForZoom(app_state: *GuiAppState, win: *zrame.Window, factor: f32) bool 
             !isPdfPath(s.current_file_path) and !app_state.video.isActive();
         // Già zoomata dentro la finestra: lo zoom resta dentro finché non torna a 1.
         if (!plain_image or @abs(s.zoom - 1.0) > 0.001) return false;
-        sw = s.static_w;
-        sh = s.static_h;
+        const dims = compose.rotatedDims(s.static_w, s.static_h, s.rotation);
+        sw = dims[0];
+        sh = dims[1];
     }
     if (sw == 0 or sh == 0) return false;
     // Taglia logica dell'immagine adattata alla finestra di adesso (o a quella appena
@@ -206,8 +207,9 @@ fn toggleFitActual(app_state: *GuiAppState, cx: f32, cy: f32, W: u32, H: u32) vo
     // Snapshot sotto lock: static_w/h e zoom sono scritti dai thread loader
     // (`applyDecoded`) e dal worker — mai leggerli a nudo dal thread finestra.
     app_state.shared.mutex.lockUncancelable(app_state.io);
-    const sw = app_state.shared.static_w;
-    const sh = app_state.shared.static_h;
+    const dims = compose.rotatedDims(app_state.shared.static_w, app_state.shared.static_h, app_state.shared.rotation);
+    const sw = dims[0];
+    const sh = dims[1];
     const cur = app_state.shared.zoom;
     app_state.shared.mutex.unlock(app_state.io);
     const fit = aspect_fit.sizePx(sw, sh, W, H) orelse return;
@@ -231,10 +233,10 @@ fn resetView(app_state: *GuiAppState) void {
 }
 
 /// Tasto R: ruota la vista di immagini e pagine PDF di un quarto di giro in senso
-/// orario (quattro volte = di nuovo dritta). Ruota fisicamente `static_rgba` (lossless, dimensioni
-/// scambiate) così compose/fit/pan/doppio-click restano invariati; la rotazione
-/// accumulata vive in `shared.rotation` e `applyDecoded` la riapplica al cambio
-/// pagina. No-op su testo/tabelle, mesh e video (lì il buffer è ridisegnato).
+/// orario (quattro volte = di nuovo dritta). Operazione O(1) senza copie né
+/// ricostruzione della MipChain: `static_rgba` e `mips` restano nell'orientamento
+/// nativo e `composeFrame` / `aspect_fit` / `imageAspectLocked` / `print_pdf`
+/// applicano `shared.rotation`. No-op su testo/tabelle, mesh e video.
 fn rotateView(app_state: *GuiAppState) void {
     app_state.shared.mutex.lockUncancelable(app_state.io);
     defer app_state.shared.mutex.unlock(app_state.io);
@@ -242,13 +244,7 @@ fn rotateView(app_state: *GuiAppState) void {
     if (sh.decoded != .image or sh.is_text or sh.is_mesh or sh.loading) return;
     if (app_state.video.isActive()) return;
     if (sh.static_w == 0 or sh.static_h == 0) return;
-    const turns: u2 = 1;
-    const rot = compose.rotateRgba(app_state.gpa, sh.static_rgba, sh.static_w, sh.static_h, turns) catch return;
-    app_state.gpa.free(sh.static_rgba);
-    sh.static_serial +%= 1;
-    sh.static_rgba = rot;
-    std.mem.swap(u32, &sh.static_w, &sh.static_h);
-    sh.rotation +%= turns;
+    sh.rotation +%= 1;
     // Il pan era relativo all'orientamento precedente: ricentra (lo zoom resta).
     sh.pan_x = 0;
     sh.pan_y = 0;
@@ -287,9 +283,10 @@ fn wheelPdf(app_state: *GuiAppState, win: *zrame.Window, down: bool, amount: f32
         defer app_state.shared.mutex.unlock(app_state.io);
         const sh = &app_state.shared;
         if (sh.loading or sh.static_w == 0 or sh.static_h == 0) return;
-        const z = viewZoom(sh.zoom, win.fullscreen, cpx.w, cpx.h, sh.static_w, sh.static_h);
+        const dims = compose.rotatedDims(sh.static_w, sh.static_h, sh.rotation);
+        const z = viewZoom(sh.zoom, win.fullscreen, cpx.w, cpx.h, dims[0], dims[1]);
         const fh: f32 = @floatFromInt(cpx.h);
-        const fit_h = (aspect_fit.sizePx(sh.static_w, sh.static_h, cpx.w, cpx.h) orelse return)[1];
+        const fit_h = (aspect_fit.sizePx(dims[0], dims[1], cpx.w, cpx.h) orelse return)[1];
         const max_y = @max(0.0, (fit_h * z - fh) / 2.0);
         sh.pan_y = std.math.clamp(sh.pan_y, -max_y, max_y);
         // pan_y = +max_y: si vede la cima; −max_y: il fondo.

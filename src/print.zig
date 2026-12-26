@@ -216,16 +216,16 @@ fn prepareLocked(app_state: *GuiAppState) ?Job {
                 if (img.width == 0 or img.height == 0) break :blk false;
                 var w = img.width;
                 var h = img.height;
-                var rot = sh.rotation;
+                const rot = sh.rotation;
                 const px: []u8 = if (img.pixels.len >= w * h * 3)
                     gpa.dupe(u8, img.pixels[0 .. w * h * 3]) catch break :blk false
                 else blk_rgba: {
                     // `decoded.image.pixels` viene liberato dopo `rgbToRgba`:
-                    // estrai RGB da `static_rgba` (che è già ruotato secondo `sh.rotation`).
+                    // estrai RGB da `static_rgba` (che resta nell'orientamento nativo;
+                    // `job.rotation` viene applicato una volta sola da `print_pdf.build`).
                     if (sh.static_w == 0 or sh.static_h == 0) break :blk false;
                     w = sh.static_w;
                     h = sh.static_h;
-                    rot = 0;
                     const n_px = w * h;
                     if (sh.static_rgba.len < n_px * 4) break :blk false;
                     const out_rgb = gpa.alloc(u8, n_px * 3) catch break :blk false;
