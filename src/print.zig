@@ -214,13 +214,34 @@ fn prepareLocked(app_state: *GuiAppState) ?Job {
         switch (sh.decoded) {
             .image => |img| {
                 if (img.width == 0 or img.height == 0) break :blk false;
-                const px = gpa.dupe(u8, img.pixels[0 .. img.width * img.height * 3]) catch break :blk false;
+                var w = img.width;
+                var h = img.height;
+                var rot = sh.rotation;
+                const px: []u8 = if (img.pixels.len >= w * h * 3)
+                    gpa.dupe(u8, img.pixels[0 .. w * h * 3]) catch break :blk false
+                else blk_rgba: {
+                    // `decoded.image.pixels` viene liberato dopo `rgbToRgba`:
+                    // estrai RGB da `static_rgba` (che è già ruotato secondo `sh.rotation`).
+                    if (sh.static_w == 0 or sh.static_h == 0) break :blk false;
+                    w = sh.static_w;
+                    h = sh.static_h;
+                    rot = 0;
+                    const n_px = w * h;
+                    if (sh.static_rgba.len < n_px * 4) break :blk false;
+                    const out_rgb = gpa.alloc(u8, n_px * 3) catch break :blk false;
+                    for (0..n_px) |i| {
+                        out_rgb[i * 3 + 0] = sh.static_rgba[i * 4 + 0];
+                        out_rgb[i * 3 + 1] = sh.static_rgba[i * 4 + 1];
+                        out_rgb[i * 3 + 2] = sh.static_rgba[i * 4 + 2];
+                    }
+                    break :blk_rgba out_rgb;
+                };
                 const nm = gpa.dupe(u8, img.name) catch {
                     gpa.free(px);
                     break :blk false;
                 };
-                job.content = .{ .image = .{ .width = img.width, .height = img.height, .pixels = px, .name = nm } };
-                job.rotation = sh.rotation;
+                job.content = .{ .image = .{ .width = w, .height = h, .pixels = px, .name = nm } };
+                job.rotation = rot;
                 what = "immagine";
                 break :blk true;
             },

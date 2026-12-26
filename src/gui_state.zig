@@ -37,12 +37,15 @@ pub const Prefetched = struct {
     /// parcheggiati alla navigazione), così il cache-hit è uno swap di puntatore
     /// invece di una passata `rgbToRgba` sotto `shared.mutex`.
     rgba: ?[]align(4) u8 = null,
+    /// Catena mip dell'immagine (costruita fuori lock su `rgba`), pronta allo swap.
+    mips: compose.MipChain = .{},
     /// Byte effettivi occupati dal contenuto decodificato (per il cap di RAM
     /// della cache, `ZUER_PREFETCH_MAX_MB`): la dimensione su disco non basta,
     /// un GLB da 40 MB espande in centinaia di MB.
     bytes: usize = 0,
 
     pub fn deinit(self: *Prefetched, gpa: std.mem.Allocator) void {
+        self.mips.deinit(gpa);
         self.decoded.deinit(gpa);
         if (self.stage) |*s| s.buffer.deinit(gpa);
         if (self.rgba) |r| gpa.free(r);

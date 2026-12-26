@@ -364,22 +364,27 @@ pub const MipChain = struct {
     }
 };
 
-/// Riduzione 2× a media di blocchi 2×2 (box filter), RGBA8.
+/// Riduzione 2× a media di blocchi 2×2 (box filter), RGBA8 con SIMD a 4 canali.
 fn downsample2x(src: []const u8, sw: u32, dst: []u8, dw: u32, dh: u32) void {
     @setRuntimeSafety(false);
+    const V4 = @Vector(4, u16);
+    const two: V4 = @splat(2);
     const stride: usize = @as(usize, sw) * 4;
     var y: u32 = 0;
     while (y < dh) : (y += 1) {
         const r0 = @as(usize, y) * 2 * stride;
         const r1 = r0 + stride;
+        const doff = @as(usize, y) * dw * 4;
         var x: u32 = 0;
         while (x < dw) : (x += 1) {
             const c0 = r0 + @as(usize, x) * 8;
             const c1 = r1 + @as(usize, x) * 8;
-            const o = (@as(usize, y) * dw + x) * 4;
-            inline for (0..4) |k| {
-                dst[o + k] = @intCast((@as(u32, src[c0 + k]) + src[c0 + 4 + k] + src[c1 + k] + src[c1 + 4 + k] + 2) >> 2);
-            }
+            const p00: V4 = src[c0..][0..4].*;
+            const p01: V4 = src[c0 + 4 ..][0..4].*;
+            const p10: V4 = src[c1..][0..4].*;
+            const p11: V4 = src[c1 + 4 ..][0..4].*;
+            const avg: @Vector(4, u8) = @intCast((p00 + p01 + p10 + p11 + two) >> @as(V4, @splat(2)));
+            dst[doff + @as(usize, x) * 4 ..][0..4].* = avg;
         }
     }
 }

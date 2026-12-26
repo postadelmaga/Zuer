@@ -329,6 +329,9 @@ pub const PreparedVideo = struct { vs: videomod.VideoState, first: videomod.Vide
 pub const Prepared = struct {
     stage: ?loader_mod.GpuStage = null,
     rgba: ?[]align(4) u8 = null,
+    /// Catena mip costruita fuori lock su `rgba`: evita il downsample sul
+    /// renderWorker (sotto `shared.mutex`) al primo frame di un'immagine.
+    mips: compose.MipChain = .{},
     video: ?PreparedVideo = null,
     /// Il player è già stato provato fuori dal lock ed è fallito: `installVideo`
     /// non riprova (sarebbe un secondo giro di timeout con la finestra ferma).
@@ -339,6 +342,7 @@ pub const Prepared = struct {
     coarse: bool = false,
 
     pub fn deinit(self: *Prepared, state: *GuiAppState) void {
+        self.mips.deinit(state.gpa);
         if (self.stage) |*s| s.buffer.deinit(state.gpa);
         self.stage = null;
         if (self.rgba) |r| state.gpa.free(r);
@@ -365,7 +369,12 @@ pub fn prepareFor(state: *GuiAppState, d: *decoder_mod.Decoded, path: []const u8
             if (native) prewarmVt(state.gpa, m);
         },
         .image => |img| {
-            pre.rgba = rgbToRgba(state.gpa, img.pixels, @intCast(img.width), @intCast(img.height)) catch null;
+            if (rgbToRgba(state.gpa, img.pixels, @intCast(img.width), @intCast(img.height)) catch null) |r| {
+                pre.rgba = r;
+                // Costruisci la piramide mip QUI fuori lock: il renderWorker la
+                // riceve pronta allo swap senza bloccare `shared.mutex` al primo frame.
+                pre.mips.ensure(state.gpa, r, @intCast(img.width), @intCast(img.height), 0);
+            }
         },
         else => {},
     }
@@ -728,6 +737,7 @@ pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_i
         state.shared.voxel_dim = 0;
     } else if (state.shared.decoded == .image) {
         const img = state.shared.decoded.image;
+        state.shared.mips.release(state.gpa);
         state.gpa.free(state.shared.static_rgba);
         state.shared.static_serial +%= 1;
         state.shared.static_rgba = &.{};
@@ -737,12 +747,20 @@ pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_i
         state.shared.static_h = 0;
         // RGBA già pronta dal thread di decode/prefetch (fuori lock): swap.
         state.shared.static_serial +%= 1;
+        const from_pre = pre.rgba != null;
         state.shared.static_rgba = if (pre.rgba) |r| blk: {
             pre.rgba = null;
             break :blk r;
         } else try rgbToRgba(state.gpa, img.pixels, @intCast(img.width), @intCast(img.height));
         state.shared.static_w = @intCast(img.width);
         state.shared.static_h = @intCast(img.height);
+        // Il buffer RGB sorgente non serve più: tutti i consumatori della GUI
+        // (compose, mip, stampa) lavorano su `static_rgba` — libera subito i ~48 MB
+        // di una foto 4K (come `freeMeshCpuData` fa per la geometria).
+        if (state.shared.decoded.image.pixels.len > 0) {
+            state.gpa.free(state.shared.decoded.image.pixels);
+            state.shared.decoded.image.pixels = &.{};
+        }
         // Riapplica la rotazione corrente (nuova pagina PDF, refine progressivo).
         if (state.shared.rotation != 0) {
             const rot = try compose.rotateRgba(state.gpa, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.rotation);
@@ -750,6 +768,11 @@ pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_i
             state.shared.static_serial +%= 1;
             state.shared.static_rgba = rot;
             if (state.shared.rotation != 2) std.mem.swap(u32, &state.shared.static_w, &state.shared.static_h);
+        } else if (from_pre and pre.mips.n > 0 and pre.mips.src_ptr == state.shared.static_rgba.ptr) {
+            // Adotta la catena mip già calcolata fuori lock e allinea il seriale.
+            state.shared.mips = pre.mips;
+            state.shared.mips.src_serial = state.shared.static_serial;
+            pre.mips = .{};
         }
     } else {
         state.gpa.free(state.shared.static_rgba);
@@ -1197,13 +1220,19 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
     }
     if (layout.winKindFromExt(old_path) == .video or layout.isMidiPath(old_path)) return false; // il player è già fermato
     if (d.* == .text and d.text.len == 0) return false;
-    const bytes = decodedBytes(d);
+    // Se `decoded.image.pixels` è già stato liberato dopo l'espansione in
+    // `static_rgba`, il peso effettivo è quello dell'RGBA (+ eventuale mip).
+    const img_ready = d.* == .image and state.shared.rotation == 0 and state.shared.static_w != 0 and state.shared.static_rgba.len != 0;
+    if (d.* == .image and d.image.pixels.len == 0 and !img_ready) return false;
+    const bytes = if (d.* == .image and img_ready) state.shared.static_rgba.len else decodedBytes(d);
     if (bytes > prefetchMaxBytes()) return false;
 
     var pf = Prefetched{ .decoded = d.*, .bytes = bytes };
-    // L'RGBA statica è esattamente l'espansione dell'immagine solo se non ruotata.
-    if (d.* == .image and state.shared.rotation == 0 and state.shared.static_w != 0 and state.shared.static_rgba.len != 0) {
+    // L'RGBA statica (e i suoi mip) è esattamente l'espansione dell'immagine solo se non ruotata.
+    if (img_ready) {
         pf.rgba = state.shared.static_rgba;
+        pf.mips = state.shared.mips;
+        state.shared.mips = .{};
         state.shared.static_serial +%= 1;
         state.shared.static_rgba = &.{};
         state.shared.static_w = 0;
@@ -1213,12 +1242,14 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
     state.pf.mutex.lockUncancelable(state.io);
     defer state.pf.mutex.unlock(state.io);
     if (state.pf.cache.count() >= 4 or state.pf.cache.contains(old_path)) {
-        // Cache piena o già presente: restituisci l'RGBA e lascia distruggere.
+        // Cache piena o già presente: restituisci RGBA e mip e lascia distruggere.
         if (pf.rgba) |r| {
             state.shared.static_serial +%= 1;
             state.shared.static_rgba = r;
             state.shared.static_w = @intCast(d.image.width);
             state.shared.static_h = @intCast(d.image.height);
+            state.shared.mips = pf.mips;
+            state.shared.mips.src_serial = state.shared.static_serial;
         }
         return false;
     }
@@ -1228,6 +1259,8 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
             state.shared.static_rgba = r;
             state.shared.static_w = @intCast(d.image.width);
             state.shared.static_h = @intCast(d.image.height);
+            state.shared.mips = pf.mips;
+            state.shared.mips.src_serial = state.shared.static_serial;
         }
         return false;
     };
@@ -1238,6 +1271,8 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
             state.shared.static_rgba = r;
             state.shared.static_w = @intCast(d.image.width);
             state.shared.static_h = @intCast(d.image.height);
+            state.shared.mips = pf.mips;
+            state.shared.mips.src_serial = state.shared.static_serial;
         }
         return false;
     };
@@ -1263,7 +1298,7 @@ fn installFromCache(state: *GuiAppState, pf: Prefetched, path: []const u8) void 
     // (la generazione è appena stata invalidata qui sopra, e la navigazione
     // gira solo sul thread finestra) → installa sempre. Player A/V e MIDI
     // non sono mai preparati dal prefetch: `applyDecoded` li apre qui.
-    applyDecoded(state, pf.decoded, .{ .stage = pf.stage, .rgba = pf.rgba }, path, null) catch |err| {
+    applyDecoded(state, pf.decoded, .{ .stage = pf.stage, .rgba = pf.rgba, .mips = pf.mips }, path, null) catch |err| {
         std.debug.print("Impossibile applicare il file (cache): {s}\n", .{@errorName(err)});
         showApplyFailure(state, err, path, null);
     };
@@ -1648,10 +1683,16 @@ pub fn prefetchWorker(state: *GuiAppState) void {
                 continue;
             }
             var pf = Prefetched{ .decoded = d, .bytes = bytes };
-            // Staging mesh + RGBA immagine qui, fuori lock (mai player/MIDI).
+            // Staging mesh + RGBA immagine (+ mip) qui, fuori lock (mai player/MIDI).
             const pre = prepareFor(state, &pf.decoded, path, false);
             pf.stage = pre.stage;
             pf.rgba = pre.rgba;
+            pf.mips = pre.mips;
+            // Se RGBA è pronta, libera subito la copia RGB sorgente anche nella cache di prefetch.
+            if (pf.decoded == .image and pf.rgba != null and pf.decoded.image.pixels.len > 0) {
+                gpa.free(pf.decoded.image.pixels);
+                pf.decoded.image.pixels = &.{};
+            }
 
             // Reinserisce solo se ancora desiderato e la richiesta non è cambiata.
             state.pf.mutex.lockUncancelable(io);
