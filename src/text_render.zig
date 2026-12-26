@@ -200,6 +200,56 @@ pub const TableLayout = struct {
     row_h: i32,
     /// Larghezza della colonna dei numeri di riga.
     gutter_w: i32,
+
+    /// Numero di righe visive selezionabili (header + righe dati; 0 se vuota).
+    pub fn rowCount(self: *const TableLayout) usize {
+        return if (self.csv.headers.len == 0) 0 else 1 + self.csv.rows.len;
+    }
+
+    /// Celle della riga visiva `row` (0 = header, n = riga dati n-1).
+    pub fn rowCells(self: *const TableLayout, row: usize) []const []const u8 {
+        return if (row == 0) self.csv.headers else self.csv.rows[row - 1];
+    }
+
+    /// Numero di codepoint della riga `row` vista come testo separato da TAB.
+    pub fn rowCpLen(self: *const TableLayout, row: usize) i32 {
+        const cells = self.rowCells(row);
+        var n: i32 = 0;
+        for (cells, 0..) |cell, i| {
+            if (i > 0) n += 1; // '\t'
+            var j: usize = 0;
+            while (j < cell.len) {
+                const seq = std.unicode.utf8ByteSequenceLength(cell[j]) catch 1;
+                j += @min(@as(usize, seq), cell.len - j);
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    /// Accoda in `out` i codepoint `[c0, c1)` della riga `row` (celle unite da TAB),
+    /// senza allocare in anticipo le stringhe di tutte le righe della tabella.
+    pub fn appendRowSlice(self: *const TableLayout, gpa: std.mem.Allocator, out: *std.ArrayList(u8), row: usize, c0: i32, c1: i32) !void {
+        if (c1 <= c0) return;
+        const cells = self.rowCells(row);
+        var col: i32 = 0;
+        for (cells, 0..) |cell, ci| {
+            if (ci > 0) {
+                if (col >= c0 and col < c1) try out.append(gpa, '\t');
+                col += 1;
+                if (col >= c1) return;
+            }
+            var j: usize = 0;
+            while (j < cell.len) {
+                const seq = std.unicode.utf8ByteSequenceLength(cell[j]) catch 1;
+                const step = @min(@as(usize, seq), cell.len - j);
+                if (col >= c0 and col < c1) try out.appendSlice(gpa, cell[j .. j + step]);
+                j += step;
+                col += 1;
+                if (col >= c1) return;
+            }
+        }
+    }
 };
 
 /// Layout ritenuto per `paintDocViewport`, senza dipingere nulla: righe di testo
@@ -254,10 +304,12 @@ pub fn layoutDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, decoded: *co
     };
 }
 
-/// Layout ritenuto di una tabella: metriche + larghezze di colonna campionate,
-/// più le righe testuali (celle unite da TAB) per selezione/copia. Non dipinge
-/// nulla: ci pensa `paintTableViewport`, riga per riga, a ogni frame.
+/// Layout ritenuto di una tabella: metriche + larghezze di colonna campionate.
+/// Non dipinge nulla (ci pensa `paintTableViewport`, riga per riga) e non alloca
+/// le righe testuali in `out_lines`: selezione e copia leggono direttamente dal
+/// `TableLayout` on-demand, evitando fino a 100k allocazioni a ogni apertura/zoom.
 fn layoutTableDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, c: decoder_mod.CsvData, opts: RenderOpts, out_lines: *std.ArrayList([]const u8), out_metrics: *Metrics) !DocLayout {
+    _ = out_lines;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -265,10 +317,8 @@ fn layoutTableDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, c: decoder_
     const raster = try cache.get(gpa, tableTextPx(opts.pointsize), .sans);
     const row_h: i32 = raster.lineHeight() + row_extra;
 
-    // Righe visive = header + righe dati (senza gutter), celle separate da TAB
-    // per la copia. La selezione mappa la riga ma non il carattere esatto
-    // (font proporzionale): `advance` resta il valore convenzionale storico.
-    try appendTableLines(gpa, out_lines, c);
+    // La selezione mappa la riga ma non il carattere esatto (font proporzionale):
+    // `advance` resta il valore convenzionale storico.
     out_metrics.* = .{ .advance = 8, .line_h = row_h, .pad_x = pad_x, .pad_y = pad_y, .gutter_cols = 0 };
 
     if (c.headers.len == 0) {
@@ -292,34 +342,6 @@ fn layoutTableDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, c: decoder_
         .height = @intCast(2 * pad_y + n_visual * row_h),
         .table = .{ .csv = c, .col_w = cm.col_w, .numeric = cm.numeric, .row_h = row_h, .gutter_w = cm.gutter_w },
     };
-}
-
-/// Unisce le celle con TAB in un buffer di dimensione già nota (una sola
-/// allocazione per riga, senza le crescite progressive di un ArrayList).
-fn joinTabs(gpa: std.mem.Allocator, cells: []const []const u8) ![]u8 {
-    var n: usize = 0;
-    for (cells, 0..) |cell, i| {
-        if (i > 0) n += 1;
-        n += cell.len;
-    }
-    const buf = try gpa.alloc(u8, n);
-    var k: usize = 0;
-    for (cells, 0..) |cell, i| {
-        if (i > 0) {
-            buf[k] = '\t';
-            k += 1;
-        }
-        @memcpy(buf[k..][0..cell.len], cell);
-        k += cell.len;
-    }
-    return buf;
-}
-
-/// Righe testuali della tabella per selezione/copia: header + righe dati.
-fn appendTableLines(gpa: std.mem.Allocator, out_lines: *std.ArrayList([]const u8), c: decoder_mod.CsvData) !void {
-    try out_lines.ensureTotalCapacityPrecise(gpa, 1 + c.rows.len);
-    out_lines.appendAssumeCapacity(try joinTabs(gpa, c.headers));
-    for (c.rows) |row| out_lines.appendAssumeCapacity(try joinTabs(gpa, row));
 }
 
 /// Dipinge nel buffer RGBA della finestra (W×H) la porzione visibile del

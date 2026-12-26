@@ -85,6 +85,25 @@ const KEY_RIGHTSHIFT: u32 = 54;
 
 const scroll_step: f32 = 60.0;
 
+/// Numero di righe selezionabili: da `TableLayout` (on-demand) per le tabelle,
+/// da `text_lines` per documenti di testo/codice/markdown. Con `shared.mutex`.
+fn selectableRowCount(state: *const GuiAppState) i32 {
+    if (state.shared.text_doc) |*doc| {
+        if (doc.table) |*tl| return @intCast(tl.rowCount());
+    }
+    return @intCast(state.shared.text_lines.items.len);
+}
+
+fn selectableRowCpLen(state: *const GuiAppState, row: i32) i32 {
+    if (row < 0) return 0;
+    const r: usize = @intCast(row);
+    if (state.shared.text_doc) |*doc| {
+        if (doc.table) |*tl| return if (r < tl.rowCount()) tl.rowCpLen(r) else 0;
+    }
+    const lines = state.shared.text_lines.items;
+    return if (r < lines.len) compose.cpLen(lines[r]) else 0;
+}
+
 /// Mappa una coordinata finestra in (riga, colonna) sulla griglia del testo,
 /// clampata al documento. Da chiamare con `state.shared.mutex` acquisito.
 fn textHit(state: *GuiAppState, W: u32, H: u32, mx: f32, my: f32) [2]i32 {
@@ -94,10 +113,10 @@ fn textHit(state: *GuiAppState, W: u32, H: u32, mx: f32, my: f32) [2]i32 {
     const sy = @as(i32, @intFromFloat(my)) + @as(i32, @intCast(geom.off_y));
     // Markdown: righe e caratteri a posizioni proporzionali.
     if (state.shared.text_doc) |*doc| if (doc.md != null) return text_render.mdHit(doc, @floatFromInt(sx), @floatFromInt(sy));
-    const nrows: i32 = @intCast(state.shared.text_lines.items.len);
+    const nrows = selectableRowCount(state);
     var row: i32 = if (m.line_h > 0) @divFloor(sy - m.pad_y, m.line_h) else 0;
     row = std.math.clamp(row, 0, @max(nrows - 1, 0));
-    const llen: i32 = if (nrows > 0) compose.cpLen(state.shared.text_lines.items[@intCast(row)]) else 0;
+    const llen: i32 = if (nrows > 0) selectableRowCpLen(state, row) else 0;
     // Arrotonda alla colonna più vicina (mezza cella) per un aggancio naturale.
     const content_pad_x = m.pad_x + m.gutter_cols * m.advance;
     var col: i32 = if (m.advance > 0) @divFloor(sx - content_pad_x + @divTrunc(m.advance, 2), m.advance) else 0;
@@ -811,10 +830,9 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     // testo), e fuori dai testi il percorso del file.
     if (ctrl and key == KEY_A and is_text) {
         app_state.shared.mutex.lockUncancelable(app_state.io);
-        const nrows: i32 = @intCast(app_state.shared.text_lines.items.len);
+        const nrows = selectableRowCount(app_state);
         if (nrows > 0) {
-            const last_line = app_state.shared.text_lines.items[@intCast(nrows - 1)];
-            const last_col: i32 = @intCast(compose.cpLen(last_line));
+            const last_col = selectableRowCpLen(app_state, nrows - 1);
             app_state.shared.sel_a = .{ 0, 0 };
             app_state.shared.sel_b = .{ nrows - 1, last_col };
             app_state.shared.sel_active = true;
@@ -825,7 +843,7 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     }
     if (ctrl and key == KEY_C) {
         app_state.shared.mutex.lockUncancelable(app_state.io);
-        const txt = if (is_text and app_state.shared.text_lines.items.len > 0)
+        const txt = if (is_text and selectableRowCount(app_state) > 0)
             buildSelectedText(app_state, app_state.gpa)
         else if (yt_search.currentLink(app_state)) |link|
             link // uno stream non ha un percorso: si copia il suo indirizzo
@@ -1215,7 +1233,7 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                     return false; // bordo libero: zrame ridimensiona
                 }
                 app_state.shared.mutex.lockUncancelable(app_state.io);
-                if (app_state.shared.text_lines.items.len > 0) {
+                if (selectableRowCount(app_state) > 0) {
                     const hit = textHit(app_state, W, H, app_state.last_x, app_state.last_y);
                     app_state.shared.sel_a = hit;
                     app_state.shared.sel_b = hit;
@@ -1336,8 +1354,8 @@ fn byteAtCol(s: []const u8, col: i32) usize {
 /// acquisito. Se non c'è selezione attiva o la selezione è di ampiezza zero, restituisce
 /// l'intero documento. Ritorna null se il file è vuoto. Il chiamante libera il buffer.
 fn buildSelectedText(state: *GuiAppState, gpa: std.mem.Allocator) ?[]u8 {
-    const lines = state.shared.text_lines.items;
-    if (lines.len == 0) return null;
+    const nrows = selectableRowCount(state);
+    if (nrows == 0) return null;
     var a: [2]i32 = undefined;
     var b: [2]i32 = undefined;
     var use_all = !state.shared.sel_active;
@@ -1352,24 +1370,30 @@ fn buildSelectedText(state: *GuiAppState, gpa: std.mem.Allocator) ?[]u8 {
         if (a[0] == b[0] and a[1] == b[1]) use_all = true;
     }
     if (use_all) {
-        const nrows: i32 = @intCast(lines.len);
         a = .{ 0, 0 };
-        const last_line = lines[@intCast(nrows - 1)];
-        b = .{ nrows - 1, @intCast(compose.cpLen(last_line)) };
+        b = .{ nrows - 1, selectableRowCpLen(state, nrows - 1) };
     }
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    const nrows: i32 = @intCast(lines.len);
+    const tbl: ?*const text_render.TableLayout = if (state.shared.text_doc) |*doc|
+        (if (doc.table) |*tl| tl else null)
+    else
+        null;
+    const lines = state.shared.text_lines.items;
     var row: i32 = std.math.clamp(a[0], 0, nrows - 1);
     while (row <= b[0] and row < nrows) : (row += 1) {
-        const line = lines[@intCast(row)];
-        const llen = compose.cpLen(line);
+        const llen = selectableRowCpLen(state, row);
         const c0 = std.math.clamp(if (row == a[0]) a[1] else 0, 0, llen);
         const c1 = std.math.clamp(if (row == b[0]) b[1] else llen, 0, llen);
-        const bs = byteAtCol(line, c0);
-        const be = byteAtCol(line, c1);
-        if (be > bs) out.appendSlice(gpa, line[bs..be]) catch return null;
+        if (tbl) |tl| {
+            tl.appendRowSlice(gpa, &out, @intCast(row), c0, c1) catch return null;
+        } else {
+            const line = lines[@intCast(row)];
+            const bs = byteAtCol(line, c0);
+            const be = byteAtCol(line, c1);
+            if (be > bs) out.appendSlice(gpa, line[bs..be]) catch return null;
+        }
         if (row < b[0]) out.append(gpa, '\n') catch return null;
     }
     return out.toOwnedSlice(gpa) catch null;

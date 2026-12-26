@@ -197,6 +197,54 @@ pub fn drawTextSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scro
     }
 }
 
+/// Come `drawTextSelection`, ma per le tabelle ritenute (`TableLayout`): calcola
+/// la lunghezza in codepoint solo sulle righe effettivamente visibili, senza
+/// tenere in RAM la copia TAB-separata dell'intera tabella.
+pub fn drawTableSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, m: text_render.Metrics, tl: *const text_render.TableLayout, a_in: [2]i32, b_in: [2]i32) void {
+    const n_u = tl.rowCount();
+    if (n_u == 0 or m.advance <= 0 or m.line_h <= 0) return;
+    const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x);
+    var a = a_in;
+    var b = b_in;
+    if (a[0] > b[0] or (a[0] == b[0] and a[1] > b[1])) {
+        const t = a;
+        a = b;
+        b = t;
+    }
+    const nrows: i32 = @intCast(n_u);
+    const Wi: i32 = @intCast(W);
+    const Hi: i32 = @intCast(H);
+    const dx: i32 = @as(i32, @intCast(geom.x_dst)) - @as(i32, @intCast(geom.x_src));
+    const off_i: i32 = @intCast(geom.off_y);
+    const first_vis: i32 = @divFloor(off_i - m.pad_y, m.line_h);
+    const last_vis: i32 = @divFloor(off_i + Hi - m.pad_y, m.line_h);
+    var row: i32 = @max(a[0], @max(first_vis, 0));
+    const row_last: i32 = @min(b[0], @min(last_vis, nrows - 1));
+    while (row <= row_last) : (row += 1) {
+        const llen = tl.rowCpLen(@intCast(row));
+        var c0: i32 = if (row == a[0]) a[1] else 0;
+        var c1: i32 = if (row == b[0]) b[1] else llen;
+        c0 = std.math.clamp(c0, 0, llen);
+        c1 = std.math.clamp(c1, 0, llen);
+        if (c1 <= c0) continue;
+        const content_pad_x = m.pad_x + m.gutter_cols * m.advance;
+        const x0 = content_pad_x + c0 * m.advance + dx;
+        const x1 = content_pad_x + c1 * m.advance + dx;
+        const y0 = m.pad_y + row * m.line_h - @as(i32, @intCast(geom.off_y));
+        const xa: u32 = @intCast(std.math.clamp(x0, 0, Wi));
+        const xb: u32 = @intCast(std.math.clamp(x1, 0, Wi));
+        const ya: u32 = @intCast(std.math.clamp(y0, 0, Hi));
+        const yb: u32 = @intCast(std.math.clamp(y0 + m.line_h, 0, Hi));
+        var py = ya;
+        while (py < yb) : (py += 1) {
+            var px = xa;
+            while (px < xb) : (px += 1) {
+                blendPixel(buf, (py * W + px) * 4, sel_color[0], sel_color[1], sel_color[2], sel_alpha);
+            }
+        }
+    }
+}
+
 const row_hl_color = [3]u8{ 70, 110, 190 };
 const row_hl_alpha: u8 = 80;
 

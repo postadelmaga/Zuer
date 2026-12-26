@@ -988,9 +988,12 @@ fn renderWorker(
                     compose.drawTableRowHighlight(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_metrics, state.shared.table_sel_row, header_band);
                 }
                 const md_doc: ?*text_render.DocLayout = if (state.shared.text_doc) |*d| (if (d.md != null) d else null) else null;
+                const tbl_doc: ?*const text_render.TableLayout = if (state.shared.text_doc) |*d| (if (d.table) |*tl| tl else null) else null;
                 if (state.shared.sel_active and md_doc != null) {
                     const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x);
                     text_render.drawMdSelection(md_doc.?, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.sel_a, state.shared.sel_b);
+                } else if (state.shared.sel_active and tbl_doc != null) {
+                    compose.drawTableSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_metrics, tbl_doc.?, state.shared.sel_a, state.shared.sel_b);
                 } else if (state.shared.sel_active) {
                     compose.drawTextSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_metrics, state.shared.text_lines.items, state.shared.sel_a, state.shared.sel_b);
                 }
