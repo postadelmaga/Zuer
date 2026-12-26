@@ -54,10 +54,28 @@ const win = if (is_win) struct {
     const GENERIC_READ: u32 = 0x80000000;
     const GENERIC_WRITE: u32 = 0x40000000;
     const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
     const OPEN_EXISTING: u32 = 3;
     const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const FILETIME = extern struct { dwLowDateTime: u32, dwHighDateTime: u32 };
+    const WIN32_FIND_DATAW = extern struct {
+        dwFileAttributes: u32,
+        ftCreationTime: FILETIME,
+        ftLastAccessTime: FILETIME,
+        ftLastWriteTime: FILETIME,
+        nFileSizeHigh: u32,
+        nFileSizeLow: u32,
+        dwReserved0: u32,
+        dwReserved1: u32,
+        cFileName: [260]u16,
+        cAlternateFileName: [14]u16,
+    };
     // Lettura/scrittura posizionale su handle sincrono: OVERLAPPED porta l'offset,
     // la chiamata completa in modo sincrono (nessun FILE_FLAG_OVERLAPPED).
     const OVERLAPPED = extern struct {
@@ -68,6 +86,7 @@ const win = if (is_win) struct {
         hEvent: ?*anyopaque = null,
     };
     extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: u32, share: u32, sec: ?*anyopaque, disp: u32, flags: u32, tmpl: ?HANDLE) callconv(.winapi) HANDLE;
+    extern "kernel32" fn ReOpenFile(h: HANDLE, access: u32, share: u32, flags: u32) callconv(.winapi) HANDLE;
     extern "kernel32" fn ReadFile(h: HANDLE, buf: [*]u8, n: u32, read: *u32, ov: ?*OVERLAPPED) callconv(.winapi) i32;
     extern "kernel32" fn WriteFile(h: HANDLE, buf: [*]const u8, n: u32, wrote: *u32, ov: ?*OVERLAPPED) callconv(.winapi) i32;
     extern "kernel32" fn GetFileSizeEx(h: HANDLE, size: *i64) callconv(.winapi) i32;
@@ -77,6 +96,16 @@ const win = if (is_win) struct {
     extern "kernel32" fn MoveFileExW(from: [*:0]const u16, to: [*:0]const u16, flags: u32) callconv(.winapi) i32;
     extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
     extern "kernel32" fn DeleteFileW(name: [*:0]const u16) callconv(.winapi) i32;
+    extern "kernel32" fn GetSystemTimeAsFileTime(ft: *FILETIME) callconv(.winapi) void;
+    extern "kernel32" fn SetFileTime(h: HANDLE, created: ?*const FILETIME, accessed: ?*const FILETIME, written: ?*const FILETIME) callconv(.winapi) i32;
+    extern "kernel32" fn FindFirstFileW(pattern: [*:0]const u16, data: *WIN32_FIND_DATAW) callconv(.winapi) HANDLE;
+    extern "kernel32" fn FindNextFileW(h: HANDLE, data: *WIN32_FIND_DATAW) callconv(.winapi) i32;
+    extern "kernel32" fn FindClose(h: HANDLE) callconv(.winapi) i32;
+
+    fn filetimeToNs(ft: FILETIME) i128 {
+        const ticks: u64 = (@as(u64, ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        return @as(i128, ticks) * 100;
+    }
 } else struct {};
 
 /// PID del processo corrente, per nomi tmp che non collidono tra istanze.
@@ -326,26 +355,47 @@ pub fn maintain(swept: *std.atomic.Value(bool), dir_path: []const u8, cap_bytes:
 // entry con successo chiama `touch` per portarla in cima. Non ricorsiva: si toccano
 // solo i file diretti della directory, e mai i `.tmp*` (scritture forse in corso).
 
-/// La manutenzione (touch, sweep, tetto) usa syscall grezze di Linux; altrove è no-op.
-const maintained = builtin.os.tag == .linux;
+/// Manutenzione (touch, sweep, tetto LRU) attiva su Linux desktop, macOS e Windows;
+/// su Android resta no-op (nessuna cache su disco HOME).
+const maintained = builtin.abi != .android and (builtin.os.tag == .linux or builtin.os.tag.isDarwin() or builtin.os.tag == .windows);
 
 /// Età minima di un `*.tmp*` orfano prima che lo sweep lo rimuova: più
 /// giovane potrebbe essere una scrittura ANCORA in corso di un altro processo.
 const tmp_max_age_ns: i128 = std.time.ns_per_hour;
 
-/// "Touch" LRU: aggiorna atime+mtime del file aperto a "adesso" (futimens con
-/// times null). Da chiamare al cache-hit, best-effort.
+/// "Touch" LRU: aggiorna atime+mtime del file aperto a "adesso".
+/// Da chiamare al cache-hit, best-effort.
 pub fn touch(h: Handle) void {
-    if (maintained) _ = linux.futimens(h, null);
+    if (comptime !maintained) return;
+    if (comptime builtin.os.tag == .linux) {
+        _ = linux.futimens(h, null);
+    } else if (comptime builtin.os.tag.isDarwin()) {
+        _ = darwin.futimes(h, null);
+    } else if (comptime is_win) {
+        // `openRead` apre solo con GENERIC_READ: riapri l'handle con
+        // FILE_WRITE_ATTRIBUTES per aggiornare last-write-time senza il path.
+        const wh = win.ReOpenFile(h, win.FILE_WRITE_ATTRIBUTES, win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE, 0);
+        if (wh != win.INVALID) {
+            defer _ = win.CloseHandle(wh);
+            var ft: win.FILETIME = undefined;
+            win.GetSystemTimeAsFileTime(&ft);
+            _ = win.SetFileTime(wh, null, &ft, &ft);
+        }
+    }
 }
 
 /// Sweep una-tantum per processo dei `*.tmp*` orfani in `dir_path` (writer
 /// detached morto a metà scrittura): rimuove quelli con mtime più vecchio di
 /// un'ora. `flag` vive nel modulo chiamante (una dir per flag). Best-effort.
 pub fn sweepTmpOnce(flag: *std.atomic.Value(bool), dir_path: []const u8) void {
-    if (maintained) {
-        if (flag.swap(true, .monotonic)) return; // già fatto in questo processo
+    if (comptime !maintained) return;
+    if (flag.swap(true, .monotonic)) return; // già fatto in questo processo
+    if (comptime builtin.os.tag == .linux) {
         sweepTmpLinux(dir_path);
+    } else if (comptime builtin.os.tag.isDarwin()) {
+        darwin.sweepTmp(dir_path);
+    } else if (comptime is_win) {
+        winMaint.sweepTmp(dir_path);
     }
 }
 
@@ -354,7 +404,14 @@ pub fn sweepTmpOnce(flag: *std.atomic.Value(bool), dir_path: []const u8) void {
 /// finché si rientra nel cap. Da chiamare dopo ogni scrittura riuscita.
 /// Best-effort, non ricorsiva.
 pub fn evictLru(dir_path: []const u8, cap_bytes: u64) void {
-    if (maintained) evictLruLinux(dir_path, cap_bytes);
+    if (comptime !maintained) return;
+    if (comptime builtin.os.tag == .linux) {
+        evictLruLinux(dir_path, cap_bytes);
+    } else if (comptime builtin.os.tag.isDarwin()) {
+        darwin.evictLru(dir_path, cap_bytes);
+    } else if (comptime is_win) {
+        winMaint.evictLru(dir_path, cap_bytes);
+    }
 }
 
 // ── Implementazione Linux ───────────────────────────────────────────────────
@@ -457,6 +514,156 @@ fn evictLruLinux(dir_path: []const u8, cap_bytes: u64) void {
     }
 }
 
+// ── Implementazione Darwin / macOS (POSIX libc) ─────────────────────────────
+
+const darwin = if (builtin.os.tag.isDarwin()) struct {
+    extern "c" fn futimes(fd: c_int, times: ?*const anyopaque) c_int;
+    extern "c" fn dirfd(dirp: *std.c.DIR) c_int;
+    extern "c" fn unlinkat(dfd: c_int, path: [*:0]const u8, flags: c_int) c_int;
+
+    fn listDir(arena: std.mem.Allocator, dirp: *std.c.DIR, dfd: c_int, files: *std.ArrayList(FileInfo), want_tmp: bool) !void {
+        while (std.c.readdir(dirp)) |ent| {
+            const name_ptr: [*:0]const u8 = @ptrCast(&ent.name);
+            const name = std.mem.span(name_ptr);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            if ((std.mem.indexOf(u8, name, ".tmp") != null) != want_tmp) continue;
+            var st: std.c.Stat = undefined;
+            if (std.c.fstatat(dfd, name_ptr, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) continue;
+            if (st.mode & std.c.S.IFMT != std.c.S.IFREG) continue;
+            const mt = st.mtime();
+            try files.append(arena, .{
+                .name = try arena.dupeSentinel(u8, name, 0),
+                .mtime_ns = @as(i128, mt.sec) * std.time.ns_per_s + mt.nsec,
+                .size = if (st.size > 0) @intCast(st.size) else 0,
+            });
+        }
+    }
+
+    fn openDir(dir_path: []const u8) ?*std.c.DIR {
+        var buf: [1024]u8 = undefined;
+        if (dir_path.len == 0 or dir_path.len >= buf.len) return null;
+        @memcpy(buf[0..dir_path.len], dir_path);
+        buf[dir_path.len] = 0;
+        return std.c.opendir(@ptrCast(&buf));
+    }
+
+    fn sweepTmp(dir_path: []const u8) void {
+        const dirp = openDir(dir_path) orelse return;
+        defer _ = std.c.closedir(dirp);
+        const dfd = dirfd(dirp);
+        if (dfd < 0) return;
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        var files: std.ArrayList(FileInfo) = .empty;
+        listDir(arena_state.allocator(), dirp, dfd, &files, true) catch return;
+
+        var now: std.c.timespec = undefined;
+        if (std.c.clock_gettime(.REALTIME, &now) != 0) return;
+        const now_ns = @as(i128, now.sec) * std.time.ns_per_s + now.nsec;
+        for (files.items) |f| {
+            if (now_ns - f.mtime_ns > tmp_max_age_ns)
+                _ = unlinkat(dfd, f.name.ptr, 0);
+        }
+    }
+
+    fn evictLru(dir_path: []const u8, cap_bytes: u64) void {
+        const dirp = openDir(dir_path) orelse return;
+        defer _ = std.c.closedir(dirp);
+        const dfd = dirfd(dirp);
+        if (dfd < 0) return;
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        var files: std.ArrayList(FileInfo) = .empty;
+        listDir(arena_state.allocator(), dirp, dfd, &files, false) catch return;
+
+        var total: u64 = 0;
+        for (files.items) |f| total +|= f.size;
+        if (total <= cap_bytes) return;
+
+        std.mem.sort(FileInfo, files.items, {}, mtimeLess);
+        for (files.items[0 .. files.items.len - 1]) |f| {
+            if (total <= cap_bytes) break;
+            if (unlinkat(dfd, f.name.ptr, 0) != 0) continue;
+            total -|= f.size;
+        }
+    }
+} else struct {};
+
+// ── Implementazione Windows (FindFirstFileW + DeleteFileW) ──────────────────
+
+const winMaint = if (is_win) struct {
+    const WinFile = struct {
+        path_w: [:0]const u16,
+        mtime_ns: i128,
+        size: u64,
+    };
+
+    fn winMtimeLess(_: void, a: WinFile, b: WinFile) bool {
+        return a.mtime_ns < b.mtime_ns;
+    }
+
+    fn listDir(arena: std.mem.Allocator, dir_path: []const u8, files: *std.ArrayList(WinFile), want_tmp: bool) !void {
+        const pat_utf8 = try std.fmt.allocPrint(arena, "{s}\\*", .{dir_path});
+        const pat_w = try std.unicode.utf8ToUtf16LeAllocZ(arena, pat_utf8);
+        var fd: win.WIN32_FIND_DATAW = undefined;
+        const h = win.FindFirstFileW(pat_w.ptr, &fd);
+        if (h == win.INVALID) return;
+        defer _ = win.FindClose(h);
+
+        while (true) {
+            const attrs = fd.dwFileAttributes;
+            if ((attrs & (win.FILE_ATTRIBUTE_DIRECTORY | win.FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
+                const name_w = std.mem.sliceTo(&fd.cFileName, 0);
+                if (std.unicode.utf16LeToUtf8Alloc(arena, name_w)) |name_u8| {
+                    if ((std.mem.indexOf(u8, name_u8, ".tmp") != null) == want_tmp) {
+                        const full_u8 = try std.fmt.allocPrint(arena, "{s}\\{s}", .{ dir_path, name_u8 });
+                        const full_w = try std.unicode.utf8ToUtf16LeAllocZ(arena, full_u8);
+                        try files.append(arena, .{
+                            .path_w = full_w,
+                            .mtime_ns = win.filetimeToNs(fd.ftLastWriteTime),
+                            .size = (@as(u64, fd.nFileSizeHigh) << 32) | fd.nFileSizeLow,
+                        });
+                    }
+                } else |_| {}
+            }
+            if (win.FindNextFileW(h, &fd) == 0) break;
+        }
+    }
+
+    fn sweepTmp(dir_path: []const u8) void {
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        var files: std.ArrayList(WinFile) = .empty;
+        listDir(arena_state.allocator(), dir_path, &files, true) catch return;
+
+        var now_ft: win.FILETIME = undefined;
+        win.GetSystemTimeAsFileTime(&now_ft);
+        const now_ns = win.filetimeToNs(now_ft);
+        for (files.items) |f| {
+            if (now_ns - f.mtime_ns > tmp_max_age_ns)
+                _ = win.DeleteFileW(f.path_w.ptr);
+        }
+    }
+
+    fn evictLru(dir_path: []const u8, cap_bytes: u64) void {
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        var files: std.ArrayList(WinFile) = .empty;
+        listDir(arena_state.allocator(), dir_path, &files, false) catch return;
+
+        var total: u64 = 0;
+        for (files.items) |f| total +|= f.size;
+        if (total <= cap_bytes) return;
+
+        std.mem.sort(WinFile, files.items, {}, winMtimeLess);
+        for (files.items[0 .. files.items.len - 1]) |f| {
+            if (total <= cap_bytes) break;
+            if (win.DeleteFileW(f.path_w.ptr) == 0) continue;
+            total -|= f.size;
+        }
+    }
+} else struct {};
+
 test "AtomicWriter: il file compare intero, il temporaneo sparisce" {
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -528,11 +735,28 @@ fn putAged(gpa: std.mem.Allocator, base: []const u8, name: []const u8, size: usi
     defer gpa.free(fill);
     @memset(fill, 'x');
     try writeAll(h, fill);
-    var now: linux.timespec = undefined;
-    _ = linux.clock_gettime(.REALTIME, &now);
-    const t: linux.timespec = .{ .sec = now.sec - age_s, .nsec = 0 };
-    const times = [2]linux.timespec{ t, t };
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.futimens(h, &times)));
+    if (comptime builtin.os.tag == .linux) {
+        var now: linux.timespec = undefined;
+        _ = linux.clock_gettime(.REALTIME, &now);
+        const t: linux.timespec = .{ .sec = now.sec - age_s, .nsec = 0 };
+        const times = [2]linux.timespec{ t, t };
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.futimens(h, &times)));
+    } else if (comptime builtin.os.tag.isDarwin()) {
+        var now: std.c.timespec = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.clock_gettime(.REALTIME, &now));
+        const tv = extern struct { sec: c_long, usec: c_int };
+        const t: tv = .{ .sec = @intCast(now.sec - age_s), .usec = 0 };
+        const times = [2]tv{ t, t };
+        try std.testing.expectEqual(@as(c_int, 0), darwin.futimes(h, &times));
+    } else if (comptime is_win) {
+        var now_ft: win.FILETIME = undefined;
+        win.GetSystemTimeAsFileTime(&now_ft);
+        const ticks: u64 = (@as(u64, now_ft.dwHighDateTime) << 32) | now_ft.dwLowDateTime;
+        const delta: u64 = @as(u64, @intCast(age_s)) * 10_000_000;
+        const old_ticks = ticks -| delta;
+        const ft: win.FILETIME = .{ .dwLowDateTime = @truncate(old_ticks), .dwHighDateTime = @truncate(old_ticks >> 32) };
+        try std.testing.expect(win.SetFileTime(h, null, &ft, &ft) != 0);
+    }
 }
 
 fn exists(gpa: std.mem.Allocator, base: []const u8, name: []const u8) !bool {

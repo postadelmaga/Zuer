@@ -327,8 +327,21 @@ const Stamp = struct { size: u64 = 0, mtime_ns: i128 = 0 };
 /// mtime + dimensione via statx: se il PDF viene riscritto sotto lo stesso
 /// path, chiave diversa → memo e cache su disco si invalidano da sole.
 fn fileStamp(abs_path: []const u8) Stamp {
-    if (builtin.os.tag == .windows) return win_stamp.get(abs_path);
-    if (builtin.os.tag != .linux) return .{};
+    if (comptime builtin.os.tag == .windows) return win_stamp.get(abs_path);
+    if (comptime builtin.os.tag.isDarwin()) {
+        var buf: [4096]u8 = undefined;
+        if (abs_path.len == 0 or abs_path.len >= buf.len) return .{};
+        @memcpy(buf[0..abs_path.len], abs_path);
+        buf[abs_path.len] = 0;
+        var st: std.c.Stat = undefined;
+        if (std.c.stat(@ptrCast(&buf), &st) != 0) return .{};
+        const mt = st.mtime();
+        return .{
+            .size = if (st.size > 0) @intCast(st.size) else 0,
+            .mtime_ns = @as(i128, mt.sec) * std.time.ns_per_s + mt.nsec,
+        };
+    }
+    if (comptime builtin.os.tag != .linux) return .{};
     const linux = std.os.linux;
     var buf: [4096]u8 = undefined;
     if (abs_path.len == 0 or abs_path.len >= buf.len) return .{};
@@ -565,10 +578,9 @@ fn ppmToken(bytes: []const u8, pos: *usize) ![]const u8 {
 // come texcache — una pagina A3 a 200 DPI pesa ~34 MB, senza eviction la cache
 // crescerebbe all'infinito.
 
-/// Solo Linux: la manutenzione (tetto LRU) esiste solo lì, e senza tetto una cache
-/// di pagine da decine di MB crescerebbe senza limite. Sugli altri OS è
-/// disattivata a comptime e il decode procede come prima.
-const cache_enabled = builtin.os.tag == .linux;
+/// Attiva su Linux desktop, macOS e Windows (`diskcache` applica il tetto LRU
+/// su tutti e tre). Su Android resta spenta.
+const cache_enabled = builtin.abi != .android;
 
 const cache_magic = "ZPG1";
 const cache_header_len = 16;

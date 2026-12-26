@@ -17,10 +17,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const dc = @import("decoder").diskcache;
 
-/// Solo Linux: la manutenzione (tetto LRU) esiste solo lì, e senza tetto questa
-/// cache crescerebbe senza limite. Sugli altri OS è disattivata (comptime) e il
-/// decode procede come prima.
-const enabled = builtin.os.tag == .linux;
+/// Attiva su Linux desktop, macOS e Windows (`diskcache` applica il tetto LRU
+/// ovunque tranne Android).
+const enabled = builtin.abi != .android;
 
 const magic = "RTX2";
 const header_len = 12;

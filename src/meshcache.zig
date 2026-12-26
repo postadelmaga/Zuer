@@ -18,12 +18,15 @@ const dc = @import("diskcache.zig");
 const MeshData = decoder.MeshData;
 const SubMesh = decoder.SubMesh;
 
-/// Solo Linux desktop: `realpath` per la chiave e la manutenzione (tetto LRU), che
-/// esiste solo lì. Altrove la cache è disattivata a comptime; su Android anche perché
-/// non c'è una HOME in cui scriverla (l'app ha la sua cartella, che qui non si conosce).
-const enabled = builtin.os.tag == .linux and builtin.abi != .android;
+/// Attiva su Linux desktop, macOS e Windows (`diskcache` gestisce il tetto LRU
+/// su tutti e tre). Su Android resta spenta: l'app ha la sua cartella privata.
+const enabled = builtin.abi != .android;
 
-extern "c" fn realpath(path: [*:0]const u8, resolved: [*]u8) ?[*:0]u8;
+const posix_rp = if (builtin.os.tag != .windows) struct {
+    extern "c" fn realpath(path: [*:0]const u8, resolved: [*]u8) ?[*:0]u8;
+} else struct {
+    extern "kernel32" fn GetFullPathNameW(name: [*:0]const u16, nbuf: u32, buf: [*]u16, file_part: ?*?[*:0]u16) callconv(.winapi) u32;
+};
 
 // ZMESHC04: header con checksum Wyhash del payload dopo mtime+dimensione —
 // un blob troncato/corrotto con header valido viene scartato in deserialize
@@ -270,12 +273,24 @@ fn readTex(c: *Cursor, gpa: std.mem.Allocator, tw: *usize, th: *usize) ![]u8 {
 /// collideva tra file diversi). Fallback al path così com'è se la risoluzione
 /// fallisce (file sparito, path troppo lungo…). Il chiamante libera.
 fn canonPath(gpa: std.mem.Allocator, path: []const u8) ?[]u8 {
-    const pz = gpa.dupeSentinel(u8, path, 0) catch return null;
-    defer gpa.free(pz);
-    var buf: [4096]u8 = undefined; // PATH_MAX
-    if (realpath(pz.ptr, &buf)) |res|
-        return gpa.dupe(u8, std.mem.span(res)) catch null;
-    return gpa.dupe(u8, path) catch null;
+    if (comptime builtin.os.tag == .windows) {
+        var in_w: [4096]u16 = undefined;
+        const wn = std.unicode.utf8ToUtf16Le(in_w[0 .. in_w.len - 1], path) catch return gpa.dupe(u8, path) catch null;
+        in_w[wn] = 0;
+        var out_w: [4096]u16 = undefined;
+        const got = posix_rp.GetFullPathNameW(in_w[0..wn :0].ptr, out_w.len, &out_w, null);
+        if (got > 0 and got < out_w.len) {
+            return std.unicode.utf16LeToUtf8Alloc(gpa, out_w[0..got]) catch null;
+        }
+        return gpa.dupe(u8, path) catch null;
+    } else {
+        const pz = gpa.dupeSentinel(u8, path, 0) catch return null;
+        defer gpa.free(pz);
+        var buf: [4096]u8 = undefined; // PATH_MAX
+        if (posix_rp.realpath(pz.ptr, &buf)) |res|
+            return gpa.dupe(u8, std.mem.span(res)) catch null;
+        return gpa.dupe(u8, path) catch null;
+    }
 }
 
 fn keyPath(gpa: std.mem.Allocator, dir: []const u8, path: []const u8) ?[:0]u8 {
@@ -503,7 +518,10 @@ fn deserialize(c: *Cursor, gpa: std.mem.Allocator, expect_mtime: i128, expect_si
     // corrotto diventerebbe un accesso OOB.
     if (m.num_vertices != m.vertices.len) return error.Truncated;
     if (m.num_faces != m.faces.len) return error.Truncated;
-    if (m.num_normals != m.normals.len) return error.Truncated;
+    // I vecchi blob di STL/OBJ salvavano num_normals > 0 con slice normals vuota:
+    // accetta normals vuota (il loader le ricostruisce) e riallinea il contatore.
+    if (m.normals.len != 0 and m.num_normals != m.normals.len) return error.Truncated;
+    m.num_normals = m.normals.len;
     // Gli indici delle facce finiscono nell'index buffer GPU: un indice oltre i
     // vertici reali sarebbe una vertex fetch OOB. Il checksum copre la corruzione
     // su disco ma non un blob scritto già incoerente: si valida comunque qui
@@ -581,4 +599,32 @@ test "Inflight: niente doppio claim fra thread" {
     for (th) |x| x.join();
     try std.testing.expect(wins.load(.monotonic) > 0);
     for (t.keys) |k| try std.testing.expectEqual(@as(u64, 0), k);
+}
+
+test "serialize/deserialize: mesh senza slice normals (STL/OBJ)" {
+    const gpa = std.testing.allocator;
+    var verts = [_][3]f32{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 } };
+    var faces = [_]decoder.Face{.{ .v1 = 0, .v2 = 1, .v3 = 2 }};
+    // Anche con num_normals legacy != 0 e slice normals vuota, la cache non deve scartarla.
+    const m: MeshData = .{
+        .num_vertices = 3,
+        .num_faces = 1,
+        .num_normals = 1,
+        .bbox_min = .{ 0, 0, 0 },
+        .bbox_max = .{ 1, 1, 0 },
+        .center = .{ 0.5, 0.5, 0 },
+        .name = "tri.stl",
+        .vertices = &verts,
+        .faces = &faces,
+    };
+    var w = Writer{ .gpa = gpa };
+    defer w.buf.deinit(gpa);
+    try serialize(&w, gpa, 12345, 134, &m);
+    var c = Cursor{ .data = w.buf.items };
+    var got = try deserialize(&c, gpa, 12345, 134);
+    defer got.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), got.vertices.len);
+    try std.testing.expectEqual(@as(usize, 1), got.faces.len);
+    try std.testing.expectEqual(@as(usize, 0), got.num_normals);
+    try std.testing.expectEqual(@as(usize, 0), got.normals.len);
 }
