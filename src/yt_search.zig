@@ -240,16 +240,13 @@ pub fn clearCurrentStream(state: *GuiAppState) void {
     yt.subs_on = false;
     state.gpa.free(yt.sub_urls);
     yt.sub_urls = &.{};
-    // Il titolo dello stream vale finché lo stream è ciò che è aperto.
-    state.gpa.free(state.shared.display_name);
-    state.shared.display_name = &.{};
 }
 
 /// Indirizzo della pagina dello stream in riproduzione (`gpa`, il chiamante
 /// libera), o null se ciò che è aperto non è uno stream. Con `shared.mutex`.
 pub fn currentLink(state: *GuiAppState) ?[]u8 {
     const id = state.shared.yt.current_id orelse return null;
-    if (state.shared.display_name.len == 0) return null;
+    if (state.shared.source != .youtube) return null;
     return std.fmt.allocPrint(state.gpa, "https://www.youtube.com/watch?v={s}", .{id}) catch null;
 }
 
@@ -783,7 +780,7 @@ fn reopenAt(state: *GuiAppState, height: u32, pos_s: f64) void {
     const yt = &state.shared.yt;
     if (yt.opening or yt.current_id == null or !state.video.isActive()) return;
     const r_id = state.gpa.dupe(u8, yt.current_id.?) catch return;
-    const r_title = state.gpa.dupe(u8, state.shared.display_name) catch {
+    const r_title = state.gpa.dupe(u8, state.shared.source.streamTitle()) catch {
         state.gpa.free(r_id);
         return;
     };
@@ -933,16 +930,23 @@ fn recoverQueueFile(state: *GuiAppState, path: []const u8) void {
 
 /// Riscrive il file della coda (su un temporaneo, poi rinominato: un'uscita a
 /// metà non lascia un file troncato). Con `shared.mutex` acquisito.
-fn saveQueue(state: *GuiAppState) void {
+/// Serializza la coda in memoria (sotto `shared.mutex`): nessun I/O disco.
+fn serializeQueueLocked(state: *GuiAppState) ?[]u8 {
+    var aw: std.Io.Writer.Allocating = .init(state.gpa);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    w.writeAll(yt_queue.header ++ "\n") catch return null;
+    for (state.shared.yt.queue.items) |r| {
+        yt_queue.writeLine(w, .{ .id = r.id, .title = r.title, .duration = r.duration, .channel = r.channel }) catch return null;
+    }
+    return aw.toOwnedSlice() catch null;
+}
+
+/// Scrive i byte serializzati della coda in modo atomico (tmp + rename). Può
+/// girare fuori da `shared.mutex`.
+fn writeQueueBytes(state: *GuiAppState, data: []const u8) void {
     const path = queuePath(state) orelse return;
     defer state.gpa.free(path);
-    var aw: std.Io.Writer.Allocating = .init(state.gpa);
-    defer aw.deinit();
-    const w = &aw.writer;
-    w.writeAll(yt_queue.header ++ "\n") catch return;
-    for (state.shared.yt.queue.items) |r| {
-        yt_queue.writeLine(w, .{ .id = r.id, .title = r.title, .duration = r.duration, .channel = r.channel }) catch return;
-    }
     // La cartella che lo contiene, non il percorso intero: `makeDirs` crea anche
     // l'ultimo componente.
     diskcache.makeDirs(std.fs.path.dirname(path) orelse return);
@@ -950,7 +954,7 @@ fn saveQueue(state: *GuiAppState) void {
     defer state.gpa.free(tmp);
     const cwd = std.Io.Dir.cwd();
     // Su ogni errore il temporaneo va tolto: una coda scritta a metà non serve.
-    cwd.writeFile(state.io, .{ .sub_path = tmp, .data = aw.written() }) catch {
+    cwd.writeFile(state.io, .{ .sub_path = tmp, .data = data }) catch {
         cwd.deleteFile(state.io, tmp) catch {};
         return;
     };
@@ -960,6 +964,12 @@ fn saveQueue(state: *GuiAppState) void {
     cwd.rename(tmp, cwd, path, state.io) catch {
         cwd.deleteFile(state.io, tmp) catch {};
     };
+}
+
+fn saveQueue(state: *GuiAppState) void {
+    const data = serializeQueueLocked(state) orelse return;
+    defer state.gpa.free(data);
+    writeQueueBytes(state, data);
 }
 
 /// Aggiunge alla coda la card `i` della griglia, o la toglie se c'è già.
@@ -1273,7 +1283,7 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
     };
     defer res.deinit(state.gpa);
 
-    // Mai vuoto: `display_name` non vuoto è ciò che dice «c'è uno stream aperto».
+    // Mai vuoto: `source` = `.youtube` con titolo è ciò che dice «c'è uno stream aperto».
     const title: []u8 = title: {
         if (title_opt) |t| {
             if (t.len > 0) break :title t;
@@ -1306,59 +1316,84 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
     const vurl = res.vurl;
     const sub_urls: []u8 = state.gpa.dupe(u8, res.subs) catch &[_]u8{};
 
-    // Riaperture dello stesso video (qualità) tengono la finestra com'è: Auto
-    // riapre proprio perché l'utente l'ha ingrandita.
+    // Prepara tutte le allocazioni FUORI dal lock (`PreparedInstall` + `id_copy`):
+    // il commit sotto `shared.mutex` è infallibile.
+    var inst = nav.prepareStreamInstall(state, local, first, vurl, title) catch {
+        state.gpa.free(sub_urls);
+        state.shared.mutex.lockUncancelable(state.io);
+        state.shared.yt.opening = false;
+        state.shared.file_changed = true;
+        state.shared.mutex.unlock(state.io);
+        return;
+    };
+    const id_copy: ?[]u8 = state.gpa.dupe(u8, id) catch null;
+    var id_owned = id_copy;
+    defer if (id_owned) |x| state.gpa.free(x);
+
     var same_vid = false;
-    var was_pdf = false;
+    var release_pdf = false;
+    var queue_dirty = false;
     // Proporzioni della sorgente, lette sotto il lock all'install (vedi in fondo).
     var src_aspect: [2]u32 = .{ first.w, first.h };
+    var committed = false;
     {
         state.shared.mutex.lockUncancelable(state.io);
         defer state.shared.mutex.unlock(state.io);
 
-        was_pdf = gui_state_mod.isPdfPath(state.shared.current_file_path);
-        // Commit unico dello stream tramite `nav.commitStreamLocked` (Fase A3):
-        // verifica la generazione sotto lock, rilascia tutte le risorse uscenti
-        // (inclusi `decoded`, `stage_opt`, `mips` e `text_doc`) e installa player,
-        // poster e `display_name`.
-        if (!nav.commitStreamLocked(state, local, first, vurl, title, gen)) {
-            state.gpa.free(sub_urls);
+        // Commit unico dello stream tramite `nav.commitInstallLocked` (Fase A3):
+        // infallibile sotto lock, verifica generazione, rilascia risorse uscenti
+        // e resetta tutti i campi di `Shared` in modo uniforme.
+        if (nav.commitInstallLocked(state, &inst, gen, &release_pdf) != .committed) {
             state.shared.yt.opening = false;
             state.shared.file_changed = true;
-            return;
-        }
-
-        const yt = &state.shared.yt;
-        // Id corrente (tasto `o`, sottotitoli, cambio qualità). Se è lo STESSO
-        // video (riapertura per qualità) i sottotitoli già caricati restano
-        // validi; per un video nuovo si riparte da zero (il toggle `c` riscarica).
-        same_vid = if (yt.current_id) |cid| std.mem.eql(u8, cid, id) else false;
-        if (!same_vid) {
-            if (yt.current_id) |cid| state.gpa.free(cid);
-            yt.current_id = state.gpa.dupe(u8, id) catch null;
-            freeSubs(state);
-            yt.subs_on = false;
-        }
-        state.gpa.free(yt.sub_urls);
-        yt.sub_urls = sub_urls; // possesso trasferito
-        yt.stream_h = height;
-        yt.raise_s = 0;
-        yt.prev_pos = -1;
-        // Un video aperto esce dalla coda "guarda dopo" (da lì o dai risultati).
-        ensureQueueLoaded(state);
-        if (queueIndex(yt, id)) |qi| {
-            removeQueueAt(state, qi);
-            saveQueue(state);
-        }
-        yt.opening = false;
-        yt.setActive(false); // overlay chiuso: si riapre con `y` (query/risultati restano)
-        state.shared.loading = false; // spinner d'avvio (apertura da link): spento
-        state.shared.file_changed = true;
-        if (state.video.decoder) |dec| {
-            if (dec.src_w > 0 and dec.src_h > 0) src_aspect = .{ dec.src_w, dec.src_h };
+        } else {
+            committed = true;
+            const yt = &state.shared.yt;
+            same_vid = if (yt.current_id) |cid| std.mem.eql(u8, cid, id) else false;
+            if (!same_vid) {
+                if (yt.current_id) |cid| state.gpa.free(cid);
+                yt.current_id = id_owned;
+                id_owned = null;
+                freeSubs(state);
+                yt.subs_on = false;
+            }
+            state.gpa.free(yt.sub_urls);
+            yt.sub_urls = sub_urls; // possesso trasferito
+            yt.stream_h = height;
+            yt.raise_s = 0;
+            yt.prev_pos = -1;
+            // Se la coda è già in memoria rimuove subito l'entry aperta; il
+            // salvataggio su disco avviene dopo l'unlock (niente I/O sotto lock).
+            if (yt.queue_loaded) {
+                if (queueIndex(yt, id)) |qi| {
+                    removeQueueAt(state, qi);
+                    queue_dirty = true;
+                }
+            }
+            yt.opening = false;
+            yt.setActive(false); // overlay chiuso: si riapre con `y` (query/risultati restano)
+            if (state.video.decoder) |dec| {
+                if (dec.src_w > 0 and dec.src_h > 0) src_aspect = .{ dec.src_w, dec.src_h };
+            }
         }
     }
-    if (was_pdf) decoder_mod.releasePluginCache("pdf", state.io);
+    inst.deinit(state);
+    if (!committed) {
+        state.gpa.free(sub_urls);
+        return;
+    }
+    if (release_pdf) decoder_mod.releasePluginCache("pdf", state.io);
+    if (queue_dirty) {
+        const qdata = blk: {
+            state.shared.mutex.lockUncancelable(state.io);
+            defer state.shared.mutex.unlock(state.io);
+            break :blk serializeQueueLocked(state);
+        };
+        if (qdata) |d| {
+            defer state.gpa.free(d);
+            writeQueueBytes(state, d);
+        }
+    }
 
     // La finestra si adatta alle proporzioni reali del video appena aperto
     // (stessa euristica di `nav.resizeToContent`). Fuori dal lock: `requestResize`

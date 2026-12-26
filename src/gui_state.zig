@@ -68,34 +68,68 @@ pub const Startup = struct {
 pub const GuiAppState = struct {
     /// Stato condiviso protetto da `shared.mutex` (l'ex `state.mutex`): tutto
     /// ciò che thread finestra (callback input), render worker (rasterizzazione
-    /// testo, compose) e thread loader (`applyDecoded`) leggono/scrivono in
-    /// concorrenza. REGOLA: ogni accesso a questi campi avviene con
-    /// `shared.mutex` acquisito. (Poche letture a nudo dal thread finestra —
-    /// `loading` in `navigate`, `tab_bar.count`/`sel_selecting`/`sel_a`/`sel_b`
-    /// nel mouse handler — sono comportamento storico, mantenute tali e quali.)
+    /// testo, compose) e thread loader (`commitInstall`) leggono/scrivono in
+    /// concorrenza. REGOLA: ogni accesso a questi campi (e a `state.video`)
+    /// avviene con `shared.mutex` acquisito.
+    pub const Source = union(enum) {
+        /// Nessun contenuto (avvio da zero, es. `zuer-gui` con overlay YouTube).
+        none,
+        /// File o frammento (`#page=N`, `#voce`, `#sheet=N`) su disco.
+        file: []u8,
+        /// Stream YouTube aperto: il titolo vive qui, mai in `current_file_path`.
+        youtube: struct { title: []u8 },
+        /// Messaggio di errore/stato al posto del contenuto (mai parcheggiato in
+        /// cache di prefetch). `path` è il percorso su disco (eventualmente vuoto).
+        message: struct { path: []u8 },
+
+        pub fn deinit(self: *Source, gpa: std.mem.Allocator) void {
+            switch (self.*) {
+                .none => {},
+                .file => |p| gpa.free(p),
+                .youtube => |y| gpa.free(y.title),
+                .message => |m| gpa.free(m.path),
+            }
+            self.* = .none;
+        }
+
+        /// Percorso su disco (solo per `.file` e `.message`); vuoto su `.none` e `.youtube`.
+        pub fn filePath(self: Source) []const u8 {
+            return switch (self) {
+                .file => |p| p,
+                .message => |m| m.path,
+                .none, .youtube => &.{},
+            };
+        }
+
+        /// Titolo dello stream YouTube se aperto, vuoto altrove.
+        pub fn streamTitle(self: Source) []const u8 {
+            return switch (self) {
+                .youtube => |y| y.title,
+                else => &.{},
+            };
+        }
+
+        pub fn isMessage(self: Source) bool {
+            return self == .message;
+        }
+    };
+
     pub const Shared = struct {
         // Protegge lo stato condiviso tra thread finestra (callback input,
         // loadFile) e thread di rendering (rasterizzazione testo, compose).
         mutex: std.Io.Mutex = .init,
 
-        // Percorso del file corrente: liberato/riassegnato da `applyDecoded`
-        // (anche sui thread loader) sotto `mutex`. È SOLO un percorso: con uno
-        // stream (YouTube) in riproduzione è vuoto, e il nome da mostrare sta in
-        // `display_name`.
+        /// Sorgente aperta (union esplicita, posseduta): file su disco, stream
+        /// YouTube, messaggio d'errore o vuota. Aggiornata solo dal punto unico
+        /// di commit (`setSourceLocked`).
+        source: Source = .none,
+
+        /// Vista non posseduta di `source.filePath()`: contiene ESCLUSIVAMENTE
+        /// percorsi su disco (vuota per stream YouTube e avvio da zero).
         current_file_path: []const u8 = &.{},
-        /// Titolo di ciò che è aperto quando non è un file (stream YouTube); vuoto
-        /// per i file, che si chiamano col nome del percorso. Vedi `labelName`.
-        /// Prima il titolo finiva in `current_file_path`, e tutto ciò che lo
-        /// tratta come percorso (cartella delle frecce, frammenti, estensione,
-        /// Ctrl+C) lavorava su una stringa remota.
-        display_name: []u8 = &.{},
 
         // Variabili Zicro/Loader
         decoded: decoder_mod.Decoded = .{ .text = "" },
-        /// `decoded` è un messaggio (file non trovato, illeggibile, decode fallito) al
-        /// posto del contenuto del file: non va parcheggiato nella cache di prefetch,
-        /// dove riaprendo lo stesso percorso prevarrebbe sul file ormai disponibile.
-        decoded_is_message: bool = false,
         /// `decoded` è l'anteprima a bassa risoluzione (tier coarse) di un file il
         /// cui decode pieno deve ancora arrivare: non va messa nella cache di prefetch.
         decoded_is_coarse: bool = false,
@@ -243,6 +277,14 @@ pub const GuiAppState = struct {
         // toggle non ha senso).
         av_src_video: ?[]u8 = null,
         av_has_video: bool = false,
+
+        /// Sostituisce `source` (liberando il precedente) e riallinea la vista
+        /// `current_file_path`. Infallibile: da chiamare sotto `shared.mutex`.
+        pub fn setSourceLocked(self: *Shared, gpa: std.mem.Allocator, new_source: Source) void {
+            self.source.deinit(gpa);
+            self.source = new_source;
+            self.current_file_path = self.source.filePath();
+        }
     };
 
     /// Thread di caricamento asincrono per la navigazione a cache-miss: decodifica
@@ -436,13 +478,11 @@ pub const GuiAppState = struct {
     }
 };
 
-/// Registra la sorgente video corrente del player in `Shared` (copiata, posseduta):
-/// il toggle 'v' (video ↔ solo audio) le usa per riaprire il container video.
-/// Da chiamare con `shared.mutex` acquisito.
-pub fn setAvSrc(state: *GuiAppState, v: []const u8, src_has_video: bool) void {
-    const nv = state.gpa.dupe(u8, v) catch return;
+/// Registra la sorgente video corrente del player in `Shared` prendendo possesso
+/// di `src_owned` (già duplicata fuori lock): infallibile sotto `shared.mutex`.
+pub fn setAvSrcOwned(state: *GuiAppState, src_owned: ?[]u8, src_has_video: bool) void {
     if (state.shared.av_src_video) |o| state.gpa.free(o);
-    state.shared.av_src_video = nv;
+    state.shared.av_src_video = src_owned;
     state.shared.av_has_video = src_has_video;
 }
 
@@ -613,6 +653,7 @@ pub fn minimalFrame(s: zrame.Style) zrame.Style {
 /// Nome da mostrare per ciò che è aperto: il titolo dello stream, o il nome del
 /// file. Con `shared.mutex` acquisito (la slice punta dentro lo stato).
 pub fn labelName(state: *const GuiAppState) []const u8 {
-    if (state.shared.display_name.len > 0) return state.shared.display_name;
+    const st = state.shared.source.streamTitle();
+    if (st.len > 0) return st;
     return std.fs.path.basename(state.shared.current_file_path);
 }

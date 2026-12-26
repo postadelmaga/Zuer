@@ -764,20 +764,20 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
         return;
     }
 
-    // Snapshot sotto lock: `current_file_path` è liberato/riassegnato e i
-    // flag di tipo (is_text/is_mesh) riscritti da `applyDecoded` (thread
-    // loader) sotto `mutex` — mai leggerli a nudo.
+    // Snapshot sotto lock: `current_file_path`, i flag di tipo e `video.isActive()`
+    // sono riscritti dal punto unico di commit (thread loader) sotto `mutex`.
     app_state.shared.mutex.lockUncancelable(app_state.io);
     app_state.shared.ui_idle_s = 0; // ogni tasto rivela l'etichetta nome file
     const is_text = app_state.shared.is_text;
     const is_mesh = app_state.shared.is_mesh;
     const is_pdf = isPdfPath(app_state.shared.current_file_path);
+    const video_active = app_state.video.isActive();
     app_state.shared.mutex.unlock(app_state.io);
 
     // Video e audio: Spazio = play/pausa, ←/→ = ∓5 s (Maiusc: ∓30 s), Home =
     // dall'inizio, 0 = tonalità originale (`+`/`-` la spostano: `handleSymbol`).
     // Il resto cade sui tasti comuni (frecce su/giù, Esc, F…).
-    if (app_state.video.isActive() and !ctrl) {
+    if (video_active and !ctrl) {
         const vid = &app_state.video;
         switch (key) {
             KEY_SPACE => {
@@ -920,7 +920,10 @@ fn handleSymbol(app_state: *GuiAppState, win: *zrame.Window, ch: u8) void {
     switch (ch) {
         '+', '=', '-' => {
             const up = ch != '-';
-            if (app_state.video.isActive()) return stepPitch(app_state, if (up) 1 else -1);
+            app_state.shared.mutex.lockUncancelable(app_state.io);
+            const video_active = app_state.video.isActive();
+            app_state.shared.mutex.unlock(app_state.io);
+            if (video_active) return stepPitch(app_state, if (up) 1 else -1);
             const cpx = win.contentPx();
             const f: f32 = if (up) 1.1 else 1.0 / 1.1;
             zoomView(app_state, win, f, @as(f32, @floatFromInt(cpx.w)) / 2.0, @as(f32, @floatFromInt(cpx.h)) / 2.0);
@@ -1063,12 +1066,12 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                 if (down) print_mod.request(app_state);
                 return true;
             }
-            // Snapshot dei flag di tipo sotto lock (pattern `is_pdf` del key
-            // handler): sono riscritti da `applyDecoded` sui thread loader.
+            // Snapshot dei flag di tipo e stato video sotto lock.
             app_state.shared.mutex.lockUncancelable(app_state.io);
             const is_text = app_state.shared.is_text;
             const is_mesh = app_state.shared.is_mesh;
             const is_table = app_state.shared.is_table;
+            const video_active = app_state.video.isActive();
             app_state.shared.mutex.unlock(app_state.io);
             // Doppio-click sinistro: video → fullscreen; immagine → fit ↔ 100% (verso
             // il cursore). Standard e comodo. Rilevato a orologio (gli eventi button
@@ -1083,7 +1086,7 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                 last_click_x = cxp;
                 last_click_y = cyp;
                 if (dbl) {
-                    if (app_state.video.isActive()) {
+                    if (video_active) {
                         win.toggleFullscreen();
                         return true;
                     } else if (!is_text and !is_mesh) {
@@ -1096,7 +1099,7 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             // Video: controlli overlay. Click sinistro su play/pausa o timeline;
             // il rilascio termina lo scrubbing. Click sul corpo → non consumato
             // (zrame muove/ridimensiona la finestra come al solito).
-            if (app_state.video.isActive() and event.button == 0x110) {
+            if (video_active and event.button == 0x110) {
                 const vid = &app_state.video;
                 // Tutto nella STESSA sezione critica: static_w/h (per il fit-rect)
                 // sono riscritti dal worker (`advanceVideo`) e dai thread loader,
@@ -1248,12 +1251,12 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             return false;
         },
         .motion => {
-            // Video: ogni movimento rivela i controlli (azzera l'idle); durante lo
-            // scrubbing il movimento cerca sulla timeline. Consuma solo mentre
-            // scrubba, così sul corpo la finestra resta trascinabile/ridimensionabile.
+            // Un solo lock iniziale: gestisce il ramo video (se attivo), altrimenti
+            // aggiorna scrollbar/hover e campiona `sel_selecting` in modo atomico
+            // senza letture a nudo di `Shared` o `video`.
+            app_state.shared.mutex.lockUncancelable(app_state.io);
             if (app_state.video.isActive()) {
                 const vid = &app_state.video;
-                app_state.shared.mutex.lockUncancelable(app_state.io);
                 vid.idle_s = 0;
                 app_state.shared.ui_idle_s = 0;
                 const scrub = vid.scrubbing;
@@ -1270,30 +1273,29 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             // La scrollbar vede sempre il movimento: aggiorna hover/thumb e, se sta
             // trascinando il cursore, muove l'offset. Se lo consuma (sopra la barra o
             // in drag), non facciamo selezione/pan.
-            app_state.shared.mutex.lockUncancelable(app_state.io);
             app_state.shared.ui_idle_s = 0; // mostra l'etichetta nome file
             print_mod.onMotion(&app_state.shared, event.x, event.y);
             const sc_consumed = app_state.shared.sc.onMotion(event.x, event.y);
             if (sc_consumed) app_state.shared.file_changed = true;
+            var sel_selecting = app_state.shared.sel_selecting;
+            if (!sc_consumed and sel_selecting) {
+                const cpx = win.contentPx();
+                app_state.shared.sel_b = textHit(app_state, cpx.w, cpx.h, event.x, event.y);
+                app_state.shared.file_changed = true;
+            }
             app_state.shared.mutex.unlock(app_state.io);
             if (sc_consumed) {
                 app_state.last_x = event.x;
                 app_state.last_y = event.y;
                 return true;
             }
-            if (app_state.shared.sel_selecting) {
-                const cpx = win.contentPx();
-                app_state.shared.mutex.lockUncancelable(app_state.io);
-                app_state.shared.sel_b = textHit(app_state, cpx.w, cpx.h, event.x, event.y);
-                app_state.shared.file_changed = true;
-                app_state.shared.mutex.unlock(app_state.io);
-            } else if (app_state.dragging) {
+            if (!sel_selecting and app_state.dragging) {
                 const dx = event.x - app_state.last_x;
                 const dy = event.y - app_state.last_y;
                 // Flag di tipo e camera sotto lo stesso mutex del pan: yaw/pitch
-                // sono letti dal renderWorker e AZZERATI da `applyDecoded` sotto
-                // `mutex` — incrementi a nudo potrebbero far perdere il reset.
+                // sono letti dal renderWorker e AZZERATI dal commit sotto `mutex`.
                 app_state.shared.mutex.lockUncancelable(app_state.io);
+                sel_selecting = app_state.shared.sel_selecting;
                 if (app_state.shared.is_mesh) {
                     app_state.shared.yaw += dx * 0.01;
                     app_state.shared.pitch += dy * 0.01;
@@ -1316,7 +1318,7 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             app_state.last_y = event.y;
             // Consuma il movimento mentre selezioni/trascini, così zrame non mostra il
             // cursore di resize sul bordo durante l'interazione.
-            return app_state.shared.sel_selecting or app_state.dragging;
+            return sel_selecting or app_state.dragging;
         },
         .scroll => return true, // gestito in cima
         .leave => {

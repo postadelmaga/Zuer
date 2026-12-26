@@ -1634,10 +1634,12 @@ pub fn main(init: std.process.Init) !void {
             break :text_gpu false;
         },
         .shared = .{
-            .current_file_path = try gpa.dupe(u8, file_path),
             .loading = loading,
         },
     };
+    if (file_path.len > 0) {
+        gui_state.shared.setSourceLocked(gpa, .{ .file = try gpa.dupe(u8, file_path) });
+    }
     if (yt_start) {
         // Avvio "da zero": nessun contenuto (il worker presenta un frame
         // trasparente sul vetro) e overlay di ricerca già aperto e pronto.
@@ -1669,7 +1671,7 @@ pub fn main(init: std.process.Init) !void {
     defer if (gui_state.shared.av_src_video) |s| gpa.free(s);
 
     defer {
-        gpa.free(gui_state.shared.current_file_path);
+        gui_state.shared.source.deinit(gpa);
         gpa.free(gui_state.list_dir);
         for (gui_state.file_list.items) |f| gpa.free(f);
         gui_state.file_list.deinit(gpa);
@@ -1713,10 +1715,11 @@ pub fn main(init: std.process.Init) !void {
     // visibile; altrimenti nasce sulla stima e si adatta dopo, come prima.
     // Il thread installa il contenuto solo a finestra creata (`nav.windowReady`).
     // Va gioinato prima dei defer che liberano lo stato.
+    const initial_loading = gui_state.shared.loading;
     var decode_thread: ?std.Thread = null;
     defer if (decode_thread) |t| t.join();
     var early_size: u64 = 0;
-    if (yt_id == null and !yt_start and gui_state.shared.loading) {
+    if (yt_id == null and !yt_start and initial_loading) {
         decode_thread = try std.Thread.spawn(.{}, nav.decodeInitial, .{ &gui_state, file_path, gui_state.nav.gen });
         var wait_ms: u32 = 600;
         if (getenv("ZUER_SHOW_WAIT_MS")) |v| wait_ms = std.fmt.parseInt(u32, std.mem.span(v), 10) catch wait_ms;
@@ -1739,7 +1742,7 @@ pub fn main(init: std.process.Init) !void {
         .generic // finestra widescreen neutra per la griglia di ricerca
     else if (yt_id != null or ext_kind == .video)
         .video
-    else if (gui_state.shared.loading)
+    else if (initial_loading)
         layout.winKindFromExt(file_path)
     else
         layout.winKindFromDecoded(&gui_state.shared.decoded);
@@ -1752,7 +1755,7 @@ pub fn main(init: std.process.Init) !void {
     // reale delle colonne, non su un valore fisso.
     var tbl_w: u32 = 0;
     var tbl_h: u32 = 0;
-    if (!gui_state.shared.loading and (gui_state.shared.decoded == .csv or gui_state.shared.decoded == .workbook)) {
+    if (!initial_loading and (gui_state.shared.decoded == .csv or gui_state.shared.decoded == .workbook)) {
         const opts0 = text_render.RenderOpts{ .width = 1280, .pointsize = 14 };
         const csv0 = switch (gui_state.shared.decoded) {
             .csv => |c| c,
@@ -1770,7 +1773,7 @@ pub fn main(init: std.process.Init) !void {
     // ridimensionarla di nuovo dopo l'apply (niente salto visibile).
     // (Documenti di testo: la forma A4 è già quella definitiva. I PDF invece si
     // adattano all'aspetto reale della pagina appena decodificata, come le immagini.)
-    gui_state.initial_size_known = header_dims != null or !gui_state.shared.loading or
+    gui_state.initial_size_known = header_dims != null or !initial_loading or
         (ext_kind != .image and ext_kind != .video and ext_kind != .mesh and !gui_state_mod.isPdfPath(file_path));
     // Contenuto piccolo → zoom iniziale un po' più grande, finestra aderente al
     // contenuto zoomato (stessa euristica della navigazione).
@@ -1863,7 +1866,7 @@ pub fn main(init: std.process.Init) !void {
     // Percorso sincrono: il file iniziale è già pronto → precarica subito i
     // vicini. (Nel percorso async lo fa `decodeInitial` dopo aver installato
     // il contenuto, per non decodificare in parallelo al decode iniziale.)
-    if (!yt_start and !gui_state.shared.loading) nav.schedulePrefetchAround(&gui_state);
+    if (!yt_start and !initial_loading) nav.schedulePrefetchAround(&gui_state);
 
     installTermHandlers(win);
     // Un errore della connessione col compositor (anche uno di protocollo, che

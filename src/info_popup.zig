@@ -69,7 +69,8 @@ pub fn build(state: *GuiAppState) void {
     card.* = .{ .seq = state.shared.load_seq };
     // Uno stream non ha un percorso: si descrive col titolo e col suo indirizzo.
     var link_buf: [96]u8 = undefined;
-    const stream = state.shared.display_name.len > 0;
+    const stream_title = state.shared.source.streamTitle();
+    const stream = stream_title.len > 0;
     const path = if (stream) streamLink(state, &link_buf) else state.shared.current_file_path;
     const target = decoder_mod.DocTarget.parse(path);
     const clean = target.path;
@@ -81,7 +82,7 @@ pub fn build(state: *GuiAppState) void {
     const EXT = std.ascii.upperString(ext_up[0..@min(ext.len, ext_up.len)], ext[0..@min(ext.len, ext_up.len)]);
 
     // Titolo: il nome del file (della voce, dentro un archivio).
-    const name = if (stream) state.shared.display_name else if (entry_opt) |e| std.fs.path.basename(e) else if (url) path else std.fs.path.basename(clean);
+    const name = if (stream) stream_title else if (entry_opt) |e| std.fs.path.basename(e) else if (url) path else std.fs.path.basename(clean);
     card.title.set("{s}", .{name});
 
     // Tipo e dettagli del contenuto.
@@ -104,7 +105,7 @@ pub fn build(state: *GuiAppState) void {
     };
     // Al posto del contenuto c'è un messaggio d'errore (file illeggibile): niente
     // dettagli del contenuto, solo quelli del file.
-    if (state.shared.decoded_is_message) {
+    if (state.shared.source.isMessage()) {
         card.add("Tipo", "Non leggibile ({s})", .{if (EXT.len > 0) EXT else "?"});
         addFileRows(state, card, clean, in_archive, url);
         return;

@@ -127,7 +127,7 @@ pub fn buttonHit(x: f32, y: f32) bool {
 /// `shared.mutex`.
 pub fn printable(app_state: *GuiAppState) bool {
     const sh = &app_state.shared;
-    if (app_state.video.isActive() or sh.is_mesh or sh.is_table or sh.loading or sh.decoded_is_message) return false;
+    if (app_state.video.isActive() or sh.is_mesh or sh.is_table or sh.loading or sh.source.isMessage()) return false;
     if (gui_state_mod.isPdfPath(sh.current_file_path) and !gui_state_mod.isInsideArchive(sh.current_file_path)) return true;
     return switch (sh.decoded) {
         .image, .text, .markdown => true,
@@ -178,7 +178,6 @@ pub fn request(app_state: *GuiAppState) void {
 /// la richiesta è già stata sistemata qui: errore, portale o conferma.
 fn prepareLocked(app_state: *GuiAppState) ?Job {
     const gpa = app_state.gpa;
-    const busy_video = app_state.video.isActive();
     app_state.shared.mutex.lockUncancelable(app_state.io);
     defer app_state.shared.mutex.unlock(app_state.io);
     const sh = &app_state.shared;
@@ -197,7 +196,6 @@ fn prepareLocked(app_state: *GuiAppState) ?Job {
     const path = sh.current_file_path;
     const clean = decoder_mod.stripFragment(path);
     const name = std.fs.path.basename(clean);
-    _ = busy_video;
     const printable_kind = printable(app_state);
 
     // In UTF-8 valido: va nel pannello, nel titolo del lavoro e nel piè di pagina.

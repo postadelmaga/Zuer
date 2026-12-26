@@ -43,7 +43,7 @@ const AudioPlayer = if (@import("build_options").video) @import("audio_player.zi
 // Thread di decodifica video + coda di frame (vedi `video_decoder.zig`). Gated
 // come AudioPlayer: importa libav solo con il video attivo, stub vuoto altrimenti
 // (usato solo dentro i rami `has_video`, comptime-eliminati quando il video è off).
-const VideoDecoder = if (@import("build_options").video) @import("video_decoder.zig").VideoDecoder else struct {};
+pub const VideoDecoder = if (@import("build_options").video) @import("video_decoder.zig").VideoDecoder else struct {};
 
 // Synth MIDI (TinySoundFont, vendorizzato): non dipende da libav, ma il player che
 // lo mostra (oscilloscopio + controlli) è questo, raggiunto solo con `has_video`.
@@ -348,7 +348,7 @@ pub fn setupStream(vs: *VideoState, video_url: []const u8, audio_url: []const u8
 /// visualizzatore: nessun player video, l'oscilloscopio viene disegnato dai
 /// campioni live in `advanceAudio`+`drawOscilloscope`. Ritorna un canvas iniziale
 /// (→ `static_rgba`) così la finestra nasce già dimensionata come un video. Usato
-/// da `nav.startVideo` come fallback quando `setupVideo` non trova stream video.
+/// da `nav.openVideo` come fallback quando `setupVideo` non trova stream video.
 pub fn setupAudio(vs: *VideoState, path: []const u8, gpa: std.mem.Allocator) !VideoFirst {
     if (comptime @import("build_options").video) {
         const clean = pathfrag.strip(path);

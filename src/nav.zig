@@ -387,7 +387,7 @@ pub fn prepareFor(state: *GuiAppState, d: *decoder_mod.Decoded, path: []const u8
 }
 
 /// Apre (senza toccare lo stato condiviso) il player video, o quello solo-audio
-/// come fallback — stessa logica di `startVideo`, ma su una `VideoState` locale.
+/// come fallback, su una `VideoState` locale preparata fuori dal lock.
 fn openVideo(gpa: std.mem.Allocator, path: []const u8) ?PreparedVideo {
     var vs: videomod.VideoState = .{};
     if (layout.isMidiPath(path)) {
@@ -429,22 +429,185 @@ fn prewarmVt(gpa: std.mem.Allocator, m: *const decoder_mod.MeshData) void {
     }
 }
 
-/// Installa il player preparato (se c'è, per questo percorso) o apre il
-/// container qui (fallback sincrono, come `startVideo`). Sotto `shared.mutex`.
-fn installVideo(state: *GuiAppState, path: []const u8, pre: *Prepared) bool {
-    if (pre.video) |pv| {
-        pre.video = null;
-        state.video = pv.vs;
-        gui_state_mod.setAvSrc(state, path, pv.has_video);
-        state.gpa.free(state.shared.static_rgba);
-        state.shared.static_serial +%= 1;
-        state.shared.static_rgba = pv.first.rgba;
-        state.shared.static_w = pv.first.w;
-        state.shared.static_h = pv.first.h;
-        return true;
+/// Esito del punto unico di commit (`commitInstallLocked`).
+pub const CommitResult = enum { committed, superseded, skipped };
+
+/// Pacchetto di risorse preparato FUORI da `shared.mutex` (fallibile) e pronto
+/// allo swap infallibile dentro `commitInstallLocked` (Fase A3).
+pub const PreparedInstall = union(enum) {
+    content: struct {
+        source: GuiAppState.Source = .none,
+        decoded: decoder_mod.Decoded = .{ .text = "" },
+        stage: ?loader_mod.GpuStage = null,
+        rgba: ?[]align(4) u8 = null,
+        mips: compose.MipChain = .{},
+        video: ?PreparedVideo = null,
+        av_src: ?[]u8 = null,
+        coarse: bool = false,
+    },
+    stream: struct {
+        title: []u8 = &.{},
+        video: videomod.VideoState = .{},
+        video_owned: bool = false,
+        first_rgba: []align(4) u8 = &.{},
+        first_w: u32 = 0,
+        first_h: u32 = 0,
+        av_src: ?[]u8 = null,
+    },
+    video_reopen: struct {
+        expected_src: []const u8,
+        dec: ?*videomod.VideoDecoder = null,
+        rgba: []align(4) u8 = &.{},
+        w: u32 = 0,
+        h: u32 = 0,
+        start_pos: f64 = 0,
+    },
+
+    pub fn deinit(self: *PreparedInstall, state: *GuiAppState) void {
+        switch (self.*) {
+            .content => |*c| {
+                c.source.deinit(state.gpa);
+                c.decoded.deinit(state.gpa);
+                c.mips.deinit(state.gpa);
+                if (c.stage) |*s| s.buffer.deinit(state.gpa);
+                if (c.rgba) |r| state.gpa.free(r);
+                if (c.video) |*pv| {
+                    if (has_video) pv.vs.deinit();
+                    state.gpa.free(pv.first.rgba);
+                }
+                if (c.av_src) |s| state.gpa.free(s);
+                c.* = .{};
+            },
+            .stream => |*s| {
+                state.gpa.free(s.title);
+                if (has_video and s.video_owned) s.video.deinit();
+                state.gpa.free(s.first_rgba);
+                if (s.av_src) |a| state.gpa.free(a);
+                s.* = .{};
+            },
+            .video_reopen => |*r| {
+                if (has_video) if (r.dec) |d| d.stopAndDestroy();
+                state.gpa.free(r.rgba);
+                r.dec = null;
+                r.rgba = &.{};
+            },
+        }
     }
-    if (pre.video_failed) return false;
-    return startVideo(state, path);
+};
+
+/// Prepara FUORI da `shared.mutex` l'installazione di un file o messaggio
+/// decodificato (da loader, decodeInitial, cache di prefetch o `showMessage`):
+/// tutte le allocazioni grandi (`stageToGpu`, `rgbToRgba`, `MipChain`), I/O
+/// media (`openVideo`) e copie di stringhe avvengono qui. In caso di errore
+/// prende possesso e libera `new_decoded_in` e `pre_in`.
+pub fn prepareFileInstall(state: *GuiAppState, new_decoded_in: decoder_mod.Decoded, pre_in: Prepared, new_path: []const u8) !PreparedInstall {
+    var new_decoded = new_decoded_in;
+    errdefer new_decoded.deinit(state.gpa);
+    var pre = pre_in;
+    errdefer pre.deinit(state);
+
+    const path_copy = try state.gpa.dupe(u8, new_path);
+    var source: GuiAppState.Source = if (pre.message)
+        .{ .message = .{ .path = path_copy } }
+    else
+        .{ .file = path_copy };
+    errdefer source.deinit(state.gpa);
+
+    var stage = pre.stage;
+    pre.stage = null;
+    errdefer if (stage) |*s| s.buffer.deinit(state.gpa);
+
+    var rgba = pre.rgba;
+    pre.rgba = null;
+    errdefer if (rgba) |r| state.gpa.free(r);
+
+    var mips = pre.mips;
+    pre.mips = .{};
+    errdefer mips.deinit(state.gpa);
+
+    var video = pre.video;
+    pre.video = null;
+    errdefer if (video) |*pv| {
+        if (has_video) pv.vs.deinit();
+        state.gpa.free(pv.first.rgba);
+    };
+
+    var av_src: ?[]u8 = null;
+    errdefer if (av_src) |a| state.gpa.free(a);
+
+    if (!pre.message) {
+        if (new_decoded == .mesh) {
+            if (stage == null) {
+                stage = loader_mod.stageToGpu(state.gpa, &new_decoded) orelse return error.StageFailed;
+                if (native) prewarmVt(state.gpa, &new_decoded.mesh);
+            }
+        } else if (new_decoded == .image) {
+            const img = new_decoded.image;
+            if (rgba == null) {
+                rgba = try rgbToRgba(state.gpa, img.pixels, @intCast(img.width), @intCast(img.height));
+                mips.ensure(state.gpa, rgba.?, @intCast(img.width), @intCast(img.height), 0);
+            }
+        }
+        if (has_video and (layout.winKindFromExt(new_path) == .video or layout.isMidiPath(new_path))) {
+            if (video == null and !pre.video_failed and openableMedia(state.io, new_path)) {
+                video = openVideo(state.gpa, new_path);
+            }
+            if (video != null) {
+                av_src = try state.gpa.dupe(u8, new_path);
+            }
+        }
+    }
+
+    pre.deinit(state);
+    return .{ .content = .{
+        .source = source,
+        .decoded = new_decoded,
+        .stage = stage,
+        .rgba = rgba,
+        .mips = mips,
+        .video = video,
+        .av_src = av_src,
+        .coarse = pre.coarse,
+    } };
+}
+
+/// Prepara FUORI da `shared.mutex` l'installazione di uno stream YouTube.
+/// In caso di errore libera `local`, `first.rgba` e `title`.
+pub fn prepareStreamInstall(
+    state: *GuiAppState,
+    local: videomod.VideoState,
+    first: videomod.VideoFirst,
+    vurl: []const u8,
+    title: []u8,
+) !PreparedInstall {
+    const av_src = state.gpa.dupe(u8, vurl) catch |e| {
+        var loc = local;
+        if (has_video) loc.deinit();
+        state.gpa.free(first.rgba);
+        state.gpa.free(title);
+        return e;
+    };
+    return .{ .stream = .{
+        .title = title,
+        .video = local,
+        .video_owned = true,
+        .first_rgba = first.rgba,
+        .first_w = first.w,
+        .first_h = first.h,
+        .av_src = av_src,
+    } };
+}
+
+/// Prepara l'installazione della riapertura video (toggle `v` o ripartenza motore).
+pub fn prepareVideoReopenInstall(expected_src: []const u8, vo: videomod.VideoOnly, start_pos: f64) PreparedInstall {
+    return .{ .video_reopen = .{
+        .expected_src = expected_src,
+        .dec = vo.dec,
+        .rgba = vo.rgba,
+        .w = vo.w,
+        .h = vo.h,
+        .start_pos = start_pos,
+    } };
 }
 
 /// Byte effettivi occupati da un contenuto decodificato (cap RAM della cache).
@@ -506,9 +669,7 @@ pub fn prefetchMaxBytes() u64 {
 
 /// Vale la pena chiamare `decodeCoarse`? Solo dove il tier coarse è davvero più
 /// economico del full: mesh (cache disco calda) e PDF (pdftoppm a bassa
-/// risoluzione). Per le immagini il plugin decodifica comunque a piena
-/// risoluzione e poi riduce: costerebbe quanto il full e verrebbe buttato
-/// (era il caso: ogni immagine su cache-miss veniva decodificata DUE volte).
+/// risoluzione).
 fn coarseWorthwhile(path: []const u8) bool {
     return layout.winKindFromExt(path) == .mesh or isPdfPath(path);
 }
@@ -522,7 +683,7 @@ fn coarseAcceptable(coarse: *const decoder_mod.Decoded, path: []const u8) bool {
 /// Rilascia (o parcheggia in cache se `allow_park`) le risorse del contenuto
 /// uscente: player video, `decoded` (rispettando `decoded_pinned`), `stage_opt`
 /// + mesh GPU, mip, layout testo e tab bar. Con `shared.mutex` acquisito.
-/// Usato sia da `applyDecoded` sia da `commitStreamLocked` (Fase A3).
+/// Usato esclusivamente dal punto unico di commit (`commitInstallLocked`).
 fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_park: bool) void {
     if (has_video and state.video.isActive()) state.video.deinit();
 
@@ -535,7 +696,6 @@ fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_p
         state.shared.decoded.deinit(state.gpa);
     }
     state.shared.decoded = .{ .text = "" };
-    state.shared.decoded_is_message = false;
     state.shared.decoded_is_coarse = false;
 
     if (state.shared.stage_opt) |*s| {
@@ -550,254 +710,212 @@ fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_p
     state.shared.mips.release(state.gpa);
     freeTextLines(state);
     gui_state_mod.freeTextDoc(state);
+    state.shared.text_layout_w = 0;
+    state.shared.text_center_min_w = 0;
     state.gpa.free(state.shared.tab_bar.rgba);
     state.shared.tab_bar = .{};
 }
 
-/// Punto unico di commit per l'installazione di uno stream YouTube (Fase A3):
-/// verifica la generazione sotto `shared.mutex`, rilascia tutto il contenuto
-/// uscente (`decoded`, `stage_opt`, mesh GPU, mip, `text_doc`) e installa
-/// player, poster e `display_name`. Ritorna false se la generazione è stata
-/// superata (in quel caso libera `local`, `first.rgba` e `title`).
-/// Da chiamare con `shared.mutex` acquisito.
-pub fn commitStreamLocked(
-    state: *GuiAppState,
-    local: videomod.VideoState,
-    first: videomod.VideoFirst,
-    vurl: []const u8,
-    title: []u8,
-    gen: u32,
-) bool {
-    if (navSuperseded(state, gen)) {
-        var loc = local;
-        if (has_video) loc.deinit();
-        state.gpa.free(first.rgba);
-        state.gpa.free(title);
-        return false;
+/// UNICO punto di commit dello stato del contenuto in `GuiAppState.Shared`
+/// (Fase A3): infallibile (nessuna allocazione di buffer, nessun I/O/rete sotto
+/// lock). Usato da file, cache di prefetch, messaggi, stream YouTube e riapertura
+/// video. Le risorse non consumate (es. generazione superata) vanno liberate dal
+/// chiamante con `install.deinit(state)` FUORI da `shared.mutex`.
+pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: ?u32, release_pdf_out: *bool) CommitResult {
+    switch (install.*) {
+        .video_reopen => |*r| {
+            if (comptime !has_video) return .skipped;
+            const vs = &state.video;
+            const same_src = if (state.shared.av_src_video) |cur| std.mem.eql(u8, cur, r.expected_src) else false;
+            if (!vs.audio_only or vs.decoder != null or !same_src) return .skipped;
+            const dec = r.dec orelse return .skipped;
+            r.dec = null;
+            vs.decoder = dec;
+            vs.audio_only = false;
+            vs.scope_head = 0;
+            // Riaggancio alla posizione VERA: il clock audio ha continuato ad
+            // avanzare durante l'apertura del container; `start_pos` è il fallback.
+            const now_s = if (vs.audio) |a| a.clockSeconds() else @max(r.start_pos, 0);
+            if (dec.audio_inside) {
+                if (vs.audio) |a| a.stopAndDestroy();
+                vs.audio = null;
+                if (vs.detached_audio_src) |a| std.heap.smp_allocator.free(a);
+                vs.detached_audio_src = null;
+                if (@abs(now_s - r.start_pos) > 0.03) dec.seekAndFlush(now_s);
+                vs.pos_s = now_s;
+            } else {
+                // Ripiego FFmpeg (o mpv + AudioPlayer esterno con resyncIfMpv):
+                // il video è muto e l'audio del toggle resta il clock.
+                if (vs.audio) |a| a.loop.store(false, .monotonic);
+                vs.seek_to = now_s;
+            }
+            dec.setPlaying(vs.playing);
+            state.gpa.free(state.shared.static_rgba);
+            state.shared.static_serial +%= 1;
+            state.shared.static_rgba = r.rgba;
+            r.rgba = &.{};
+            state.shared.static_w = r.w;
+            state.shared.static_h = r.h;
+            state.shared.file_changed = true;
+            return .committed;
+        },
+        .content, .stream => {},
     }
 
-    clearOutgoingContentLocked(state, "", false);
-    state.video = local;
-    gui_state_mod.setAvSrc(state, vurl, true);
-
-    state.gpa.free(state.shared.static_rgba);
-    state.shared.static_serial +%= 1;
-    state.shared.static_rgba = first.rgba;
-    state.shared.static_w = first.w;
-    state.shared.static_h = first.h;
-
-    state.gpa.free(state.shared.current_file_path);
-    state.shared.current_file_path = &.{};
-    state.gpa.free(state.shared.display_name);
-    state.shared.display_name = title;
-    state.shared.is_mesh = false;
-    state.shared.is_text = false;
-    state.shared.is_table = false;
-    state.shared.table_sel_row = -1;
-    state.shared.sel_active = false;
-    state.shared.sel_selecting = false;
-    state.shared.follow_off = 0;
-    state.shared.voxel_mode = false;
-    state.shared.voxel_dim = 0;
-    state.shared.rotation = 0;
-    state.shared.scroll_y = 0;
-    state.shared.scroll_x = 0;
-    resetScroll(&state.shared.sc);
-    state.shared.load_seq +%= 1;
-    state.shared.ui_idle_s = 0;
-    state.shared.loading = false;
-    state.shared.file_changed = true;
-    return true;
-}
-
-/// Installa un contenuto già decodificato nello stato condiviso (swap sotto
-/// lock). Prende possesso di `new_decoded` e di `pre_in` (staging GPU, RGBA,
-/// player: già calcolati fuori lock dal prefetch/loader, vedi `Prepared`).
-/// Condiviso dal thread di decodifica iniziale (spinner) e dal
-/// percorso di navigazione con cache-hit. DEVE girare sul thread main:
-/// `setMesh` tocca il renderer Vulkan (serializzato con il render worker).
-/// `gen` (se non null) è la generazione di navigazione del chiamante:
-/// viene RIVERIFICATA qui sotto `mutex` (latest-wins senza TOCTOU — vedi sotto).
-pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_in: Prepared, new_path: []const u8, gen: ?u32) !void {
-    // Se lasciamo un PDF verso un contenuto non-PDF, rilascia gli handle documento
-    // tenuti aperti nel plugin PDF — eseguito DOPO `shared.mutex.unlock` (ordine LIFO).
-    var release_pdf_cache = false;
-    defer if (release_pdf_cache) decoder_mod.releasePluginCache("pdf", state.io);
-    state.shared.mutex.lockUncancelable(state.io);
-    defer state.shared.mutex.unlock(state.io);
-    // Ciò che non viene consumato (abort, errori, campi non usati) si libera qui.
-    var pre = pre_in;
-    defer pre.deinit(state);
-
-    // Latest-wins senza TOCTOU: il check `navSuperseded` fatto dal chiamante
-    // PRIMA di questo lock può essere già stantio (un cache-hit di `navigate`
-    // può aver installato un file più recente nel frattempo). Riverifica la
-    // generazione DENTRO la sezione critica e abortisci l'install se superata,
-    // liberando le risorse di cui avremmo preso possesso. L'ordine di lock
-    // `mutex` → `ld_mutex` è sicuro: nessun percorso tiene `ld_mutex` mentre
-    // acquisisce `mutex` (postLoad/navigate/loadWorker li prendono in sequenza).
+    // Latest-wins senza TOCTOU: riverifica la generazione dentro `shared.mutex`.
     if (gen) |g| {
-        if (navSuperseded(state, g)) {
-            var nd = new_decoded;
-            nd.deinit(state.gpa);
-            return;
-        }
+        if (navSuperseded(state, g)) return .superseded;
     }
 
-    // Ferma lo spinner in OGNI uscita da qui in poi, errori compresi (dupe
-    // del percorso o staging falliti): altrimenti `loading` resterebbe true
-    // per sempre e `navigate` ignorerebbe ogni freccia successiva.
-    defer state.shared.loading = false;
-
-    // Duplica SUBITO il percorso: se l'alloc fallisce non abbiamo ancora
-    // toccato lo stato (niente `current_file_path` dangling da double-free
-    // nel defer del main) e le risorse di cui prendiamo possesso — decoded
-    // e stage prefetchato — vengono liberate qui invece di trapelare.
-    const path_copy = state.gpa.dupe(u8, new_path) catch |e| {
-        var nd = new_decoded;
-        nd.deinit(state.gpa);
-        return e;
+    const new_path: []const u8 = switch (install.*) {
+        .content => |c| c.source.filePath(),
+        .stream => "",
+        .video_reopen => unreachable,
     };
-
-    // 1. Ferma stream YouTube e rilascia/parcheggia il contenuto uscente (Fase A3).
-    yt_search.clearCurrentStream(state);
-
-    // Refine progressivo: se il file è lo STESSO (fase full che rimpiazza la
-    // coarse), preserva la camera così una rotazione fatta durante la coarse
-    // non viene azzerata quando arriva il dettaglio pieno.
-    const same_file = std.mem.eql(u8, new_path, state.shared.current_file_path);
-    // Stesso documento a meno del frammento `#page=N`: la rotazione (tasto R)
-    // sopravvive al cambio pagina di un PDF, ma non a un file diverso.
-    const same_doc = std.mem.eql(u8, stripFragment(new_path), stripFragment(state.shared.current_file_path));
+    const is_file = switch (install.*) {
+        .content => |c| c.source == .file,
+        .stream => false,
+        .video_reopen => unreachable,
+    };
+    const same_file = is_file and std.mem.eql(u8, new_path, state.shared.current_file_path);
+    const same_doc = is_file and std.mem.eql(u8, stripFragment(new_path), stripFragment(state.shared.current_file_path));
     if (!same_doc) state.shared.rotation = 0;
-    if (isPdfPath(state.shared.current_file_path) and !isPdfPath(new_path)) release_pdf_cache = true;
+    if (isPdfPath(state.shared.current_file_path) and !isPdfPath(new_path)) release_pdf_out.* = true;
 
-    clearOutgoingContentLocked(state, new_path, true);
+    clearOutgoingContentLocked(state, new_path, is_file);
 
-    // 3. Aggiorna decoded
-    state.shared.decoded = new_decoded;
-    state.shared.decoded_is_message = pre.message;
-    state.shared.decoded_is_coarse = pre.coarse;
+    switch (install.*) {
+        .content => |*c| {
+            yt_search.clearCurrentStream(state);
+            state.shared.setSourceLocked(state.gpa, c.source);
+            c.source = .none;
 
-    // 4. Aggiorna percorso file corrente
-    state.gpa.free(state.shared.current_file_path);
-    state.shared.current_file_path = path_copy;
+            state.shared.decoded = c.decoded;
+            c.decoded = .{ .text = "" };
+            state.shared.decoded_is_coarse = c.coarse;
 
-    // 5. Aggiorna flag tipo
-    state.shared.is_mesh = state.shared.decoded == .mesh;
-    state.shared.is_text = (state.shared.decoded != .mesh and state.shared.decoded != .image);
-    state.shared.is_table = state.shared.decoded == .csv or state.shared.decoded == .workbook;
+            state.shared.is_mesh = state.shared.decoded == .mesh;
+            state.shared.is_text = (state.shared.decoded != .mesh and state.shared.decoded != .image);
+            state.shared.is_table = state.shared.decoded == .csv or state.shared.decoded == .workbook;
+            state.shared.table_sel_row = if (state.shared.is_table and gui_state_mod.isArchiveListing(state.shared.current_file_path)) 0 else -1;
 
-    // Listato di un archivio (tabella + path base senza `#voce`): parte con la
-    // prima riga selezionata, così ↑/↓/Invio navigano subito. Altrimenti niente
-    // selezione riga (-1).
-    state.shared.table_sel_row = if (state.shared.is_table and gui_state_mod.isArchiveListing(path_copy)) 0 else -1;
+            if (!state.shared.is_mesh) {
+                state.shared.voxel_mode = false;
+                state.shared.voxel_dim = 0;
+            }
 
-    // Il prefetch prepara lo staging solo per le mesh: se per qualsiasi motivo
-    // arriva uno stage per un non-mesh, liberalo qui (solo il ramo mesh lo usa).
-    if (!state.shared.is_mesh) {
-        if (pre.stage) |*s| s.buffer.deinit(state.gpa);
-        pre.stage = null;
-    }
+            if (state.shared.is_mesh) {
+                state.gpa.free(state.shared.static_rgba);
+                state.shared.static_serial +%= 1;
+                state.shared.static_rgba = &.{};
+                state.shared.static_w = 0;
+                state.shared.static_h = 0;
 
-    // 6. Aggiorna i dati per GPU/CPU. I contenuti testuali non vengono
-    // rasterizzati qui: lo fa il thread di rendering alla larghezza
-    // corrente della finestra, per una resa 1:1 nitida.
-    if (state.shared.is_mesh) {
-        state.gpa.free(state.shared.static_rgba);
-        state.shared.static_serial +%= 1;
-        state.shared.static_rgba = &.{};
-        state.shared.static_w = 0;
-        state.shared.static_h = 0;
-        const m = state.shared.decoded.mesh;
-        // Se staging o upload falliscono il render loop NON deve campionare
-        // una mesh stantia/unmappata (quella vecchia è già stata rilasciata):
-        // torna a "nessuna mesh" prima di propagare l'errore.
-        errdefer state.shared.is_mesh = false;
-        // Se il prefetch ha già preparato il buffer, riusalo (niente ricalcolo
-        // di normali/tangenti qui, sul thread main): swap istantaneo.
-        // stageToGpu is Linux/memfd-only → a mesh cleanly fails to load on a CPU-only
-        // build; the GPU upload below is also comptime-excluded when !native.
-        state.shared.stage_opt = if (pre.stage) |s| blk: {
-            pre.stage = null;
-            break :blk s;
-        } else (loader_mod.stageToGpu(state.gpa, &state.shared.decoded) orelse return error.StageFailed);
-        const stage = &state.shared.stage_opt.?;
-        if (native) {
-            state.renderer_mutex.lockUncancelable(state.io);
-            defer state.renderer_mutex.unlock(state.io);
-            if (!gui_state_mod.ensureRendererLocked(state)) return error.RendererInit;
-            try state.renderer.setMesh(stage.buffer.ptr, stage.vertex_bytes, @intCast(stage.index_bytes / @sizeOf(u32)));
-            try state.renderer.setMeshMaterials(&m);
-            // Geometria e texture sono ora su GPU (vertex buffer + pool VT) e
-            // su disco: libera i duplicati CPU (centinaia di MB su modelli
-            // grossi). Il voxel li rigenera on-demand da `voxelizeFromStage`.
-            freeMeshCpuData(state);
-        }
-        state.shared.mesh_center = m.center;
-        state.shared.mesh_max_size = @max(m.bbox_max[0] - m.bbox_min[0], @max(m.bbox_max[1] - m.bbox_min[1], m.bbox_max[2] - m.bbox_min[2]));
-        state.shared.mesh_material = .{ .base_color = m.base_color, .metallic = m.metallic, .roughness = m.roughness };
-        // Nuova mesh: invalida la griglia voxel (verrà rigenerata al tasto V).
-        state.shared.voxel_mode = false;
-        state.shared.voxel_dim = 0;
-    } else if (state.shared.decoded == .image) {
-        const img = state.shared.decoded.image;
-        state.shared.mips.release(state.gpa);
-        state.gpa.free(state.shared.static_rgba);
-        state.shared.static_serial +%= 1;
-        state.shared.static_rgba = &.{};
-        // Dimensioni azzerate finché l'alloc non riesce: mai dims ≠ 0 con
-        // pixel vuoti (il compose andrebbe out-of-bounds).
-        state.shared.static_w = 0;
-        state.shared.static_h = 0;
-        // RGBA già pronta dal thread di decode/prefetch (fuori lock): swap.
-        state.shared.static_serial +%= 1;
-        const from_pre = pre.rgba != null;
-        state.shared.static_rgba = if (pre.rgba) |r| blk: {
-            pre.rgba = null;
-            break :blk r;
-        } else try rgbToRgba(state.gpa, img.pixels, @intCast(img.width), @intCast(img.height));
-        state.shared.static_w = @intCast(img.width);
-        state.shared.static_h = @intCast(img.height);
-        // Il buffer RGB sorgente non serve più: tutti i consumatori della GUI
-        // (compose, mip, stampa) lavorano su `static_rgba` — libera subito i ~48 MB
-        // di una foto 4K (come `freeMeshCpuData` fa per la geometria).
-        if (state.shared.decoded.image.pixels.len > 0) {
-            state.gpa.free(state.shared.decoded.image.pixels);
-            state.shared.decoded.image.pixels = &.{};
-        }
-        // `static_rgba` e `mips` restano nell'orientamento nativo: `composeFrame`
-        // applica `shared.rotation` in O(1), quindi la catena mip precalcolata fuori
-        // lock è sempre riutilizzabile anche cambiando pagina PDF ruotata.
-        if (from_pre and pre.mips.n > 0 and pre.mips.src_ptr == state.shared.static_rgba.ptr) {
-            state.shared.mips = pre.mips;
-            state.shared.mips.src_serial = state.shared.static_serial;
-            pre.mips = .{};
-        }
-    } else {
-        state.gpa.free(state.shared.static_rgba);
-        state.shared.static_serial +%= 1;
-        state.shared.static_rgba = &.{};
-        state.shared.static_w = 0;
-        state.shared.static_h = 0;
-    }
+                const m = state.shared.decoded.mesh;
+                if (c.stage) |st| {
+                    c.stage = null;
+                    state.shared.stage_opt = st;
+                    const stage = &state.shared.stage_opt.?;
+                    if (native) {
+                        state.renderer_mutex.lockUncancelable(state.io);
+                        const upload_ok = if (gui_state_mod.ensureRendererLocked(state)) blk: {
+                            state.renderer.setMesh(stage.buffer.ptr, stage.vertex_bytes, @intCast(stage.index_bytes / @sizeOf(u32))) catch |e| {
+                                std.debug.print("zuer: upload mesh Vulkan fallito: {s}\n", .{@errorName(e)});
+                                break :blk false;
+                            };
+                            state.renderer.setMeshMaterials(&m) catch |e| {
+                                std.debug.print("zuer: upload materiali Vulkan fallito: {s}\n", .{@errorName(e)});
+                                break :blk false;
+                            };
+                            break :blk true;
+                        } else false;
+                        state.renderer_mutex.unlock(state.io);
+                        if (!upload_ok) {
+                            state.shared.is_mesh = false;
+                        } else {
+                            freeMeshCpuData(state);
+                        }
+                    }
+                    state.shared.mesh_center = m.center;
+                    state.shared.mesh_max_size = @max(m.bbox_max[0] - m.bbox_min[0], @max(m.bbox_max[1] - m.bbox_min[1], m.bbox_max[2] - m.bbox_min[2]));
+                    state.shared.mesh_material = .{ .base_color = m.base_color, .metallic = m.metallic, .roughness = m.roughness };
+                } else {
+                    state.shared.is_mesh = false;
+                }
+                state.shared.voxel_mode = false;
+                state.shared.voxel_dim = 0;
+            } else if (state.shared.decoded == .image) {
+                const img = state.shared.decoded.image;
+                state.gpa.free(state.shared.static_rgba);
+                state.shared.static_serial +%= 1;
+                if (c.rgba) |r| {
+                    c.rgba = null;
+                    state.shared.static_rgba = r;
+                    state.shared.static_w = @intCast(img.width);
+                    state.shared.static_h = @intCast(img.height);
+                    if (c.mips.n > 0 and c.mips.src_ptr == r.ptr) {
+                        state.shared.mips = c.mips;
+                        state.shared.mips.src_serial = state.shared.static_serial;
+                        c.mips = .{};
+                    }
+                } else {
+                    state.shared.static_rgba = &.{};
+                    state.shared.static_w = 0;
+                    state.shared.static_h = 0;
+                }
+                if (state.shared.decoded.image.pixels.len > 0) {
+                    state.gpa.free(state.shared.decoded.image.pixels);
+                    state.shared.decoded.image.pixels = &.{};
+                }
+            } else {
+                state.gpa.free(state.shared.static_rgba);
+                state.shared.static_serial +%= 1;
+                state.shared.static_rgba = &.{};
+                state.shared.static_w = 0;
+                state.shared.static_h = 0;
+            }
 
-    // Navigazione VERSO un video: stessa logica di rilevamento del main
-    // (l'estensione ha priorità: l'union `Decoded` non ha variante video, il
-    // decoder media produce solo il poster `.image`). Avvia il player nativo
-    // come fa il main all'apertura; il primo frame sostituisce il poster in
-    // `static_rgba`. Sicuro dai worker thread: `setupVideo` tocca solo libav
-    // e lo stato video/buffer condivisi, tutti protetti dal `mutex` già
-    // acquisito qui (nessuna risorsa legata al thread finestra).
-    // MIDI: synth TinySoundFont nello stesso player solo-audio degli mp3
-    // (oscilloscopio e controlli); senza SoundFont resta la card del plugin.
-    if (has_video and (layout.winKindFromExt(new_path) == .video or layout.isMidiPath(new_path))) {
-        if (installVideo(state, new_path, &pre)) {
-            // Instrada tastiera/compose sul percorso video (il decode può
-            // aver prodotto un poster `.image` o un errore testuale).
+            if (has_video) {
+                if (c.video) |pv| {
+                    c.video = null;
+                    state.video = pv.vs;
+                    gui_state_mod.setAvSrcOwned(state, c.av_src, pv.has_video);
+                    c.av_src = null;
+                    state.gpa.free(state.shared.static_rgba);
+                    state.shared.static_serial +%= 1;
+                    state.shared.static_rgba = pv.first.rgba;
+                    state.shared.static_w = pv.first.w;
+                    state.shared.static_h = pv.first.h;
+                    state.shared.is_text = false;
+                    state.shared.is_table = false;
+                } else {
+                    gui_state_mod.setAvSrcOwned(state, null, false);
+                }
+            }
+        },
+        .stream => |*s| {
+            state.shared.setSourceLocked(state.gpa, .{ .youtube = .{ .title = s.title } });
+            s.title = &.{};
+            state.video = s.video;
+            s.video_owned = false;
+            gui_state_mod.setAvSrcOwned(state, s.av_src, true);
+            s.av_src = null;
+
+            state.gpa.free(state.shared.static_rgba);
+            state.shared.static_serial +%= 1;
+            state.shared.static_rgba = s.first_rgba;
+            s.first_rgba = &.{};
+            state.shared.static_w = s.first_w;
+            state.shared.static_h = s.first_h;
+
+            state.shared.is_mesh = false;
             state.shared.is_text = false;
             state.shared.is_table = false;
-        }
+            state.shared.table_sel_row = -1;
+            state.shared.voxel_mode = false;
+            state.shared.voxel_dim = 0;
+        },
+        .video_reopen => unreachable,
     }
 
     if (!same_file) {
@@ -805,35 +923,57 @@ pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_i
         state.shared.yaw = 0.0;
         state.shared.pitch = 0.0;
         state.shared.pan_x = 0.0;
-        state.shared.pan_y = 0.0;
-        // Pagina PDF: si parte dall'alto (o dal fondo, se ci si arriva salendo).
-        // Il pan "infinito" è riportato al bordo dal clamp del worker; quando la
-        // pagina sta tutta nella finestra diventa 0, centrata come prima.
-        if (isPdfPath(new_path)) state.shared.pan_y = if (state.shared.pdf_land_bottom) -1e9 else 1e9;
+        state.shared.pan_y = if (is_file and isPdfPath(new_path))
+            (if (state.shared.pdf_land_bottom) -1e9 else 1e9)
+        else
+            0.0;
     }
     state.shared.pdf_land_bottom = false;
+    state.shared.stream_fail_ms = 0;
     state.shared.scroll_y = 0.0;
     state.shared.scroll_x = 0.0;
     resetScroll(&state.shared.sc);
-    freeTextLines(state);
-    // Nuovo contenuto: il layout ritenuto del documento precedente non vale più
-    // (per i testi verrà ricostruito da `rasterizeText` al prossimo load_seq).
-    gui_state_mod.freeTextDoc(state);
-    // Follow (-f): riparti dall'inizio del nuovo file (0 = reinizializza al poll).
     state.shared.follow_off = 0;
     state.shared.sel_active = false;
     state.shared.sel_selecting = false;
     state.shared.load_seq +%= 1;
-    state.shared.ui_idle_s = 0; // nuovo contenuto: mostra l'etichetta nome file
+    state.shared.ui_idle_s = 0;
+    state.shared.loading = false;
     state.shared.file_changed = true;
+    return .committed;
 }
 
-/// Apre il player video nativo su `path` e installa il primo frame (poster)
-/// in `static_rgba`. Stessa sequenza di setup del main (VideoState + audio
-/// dentro `setupVideo`). Da chiamare con `mutex` già acquisito — o prima
-/// dello spawn dei thread, come fa `main` — perché tocca il Player e i
-/// buffer condivisi col render worker. Ritorna false se il video non è
-/// apribile (si resta sul contenuto corrente, es. il poster).
+/// Acquisisce `shared.mutex`, esegue il commit infallibile, rilascia il lock e
+/// poi (fuori lock) libera eventuali risorse non consumate e la cache PDF.
+pub fn commitInstall(state: *GuiAppState, install_in: PreparedInstall, gen: ?u32) CommitResult {
+    var install = install_in;
+    var release_pdf = false;
+    const res = blk: {
+        state.shared.mutex.lockUncancelable(state.io);
+        defer state.shared.mutex.unlock(state.io);
+        break :blk commitInstallLocked(state, &install, gen, &release_pdf);
+    };
+    install.deinit(state);
+    if (release_pdf) decoder_mod.releasePluginCache("pdf", state.io);
+    return res;
+}
+
+/// Installa un contenuto decodificato (file, cache di prefetch o messaggio):
+/// prepara fuori dal lock (`prepareFileInstall`, fallibile) e poi esegue il
+/// commit infallibile sotto `shared.mutex` (`commitInstall`).
+pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_in: Prepared, new_path: []const u8, gen: ?u32) !void {
+    const inst = prepareFileInstall(state, new_decoded, pre_in, new_path) catch |e| {
+        state.shared.mutex.lockUncancelable(state.io);
+        if (gen == null or !navSuperseded(state, gen.?)) {
+            state.shared.loading = false;
+            state.shared.file_changed = true;
+        }
+        state.shared.mutex.unlock(state.io);
+        return e;
+    };
+    _ = commitInstall(state, inst, gen);
+}
+
 /// Un MIDI non si è aperto nel player: il motivo più comune è il SoundFont.
 fn midiHint(e: anyerror) void {
     std.debug.print(
@@ -855,48 +995,6 @@ fn openableMedia(io: std.Io, path: []const u8) bool {
     if (std.mem.indexOf(u8, path, "://") != null) return true;
     const st = std.Io.Dir.cwd().statFile(io, stripFragment(path), .{}) catch return true; // l'errore lo dirà il player
     return st.kind == .file;
-}
-
-pub fn startVideo(state: *GuiAppState, path: []const u8) bool {
-    if (!openableMedia(state.io, path)) {
-        std.debug.print("Media non apribile: non è un file regolare ({s})\n", .{path});
-        return false;
-    }
-    if (layout.isMidiPath(path)) {
-        const mf = videomod.setupMidi(&state.video, path, state.gpa) catch |e| {
-            midiHint(e);
-            return false;
-        };
-        gui_state_mod.setAvSrc(state, path, false);
-        state.gpa.free(state.shared.static_rgba);
-        state.shared.static_serial +%= 1;
-        state.shared.static_rgba = mf.rgba;
-        state.shared.static_w = mf.w;
-        state.shared.static_h = mf.h;
-        return true;
-    }
-    const first = videomod.setupVideo(&state.video, path, state.gpa) catch |e| {
-        // Nessuno stream video (mp3, wav, flac…): apri come audio-only →
-        // oscilloscopio stile Winamp, riusando la stessa finestra/controlli.
-        const af = videomod.setupAudio(&state.video, path, state.gpa) catch |e2| {
-            std.debug.print("Media non apribile (video: {s}, audio: {s})\n", .{ @errorName(e), @errorName(e2) });
-            return false;
-        };
-        gui_state_mod.setAvSrc(state, path, false);
-        state.gpa.free(state.shared.static_rgba);
-        state.shared.static_serial +%= 1;
-        state.shared.static_rgba = af.rgba;
-        state.shared.static_w = af.w;
-        state.shared.static_h = af.h;
-        return true;
-    };
-    gui_state_mod.setAvSrc(state, path, true);
-    state.gpa.free(state.shared.static_rgba);
-    state.shared.static_serial +%= 1;
-    state.shared.static_rgba = first.rgba;
-    state.shared.static_w = first.w;
-    state.shared.static_h = first.h;
-    return true;
 }
 
 /// Toggle 'v' durante la riproduzione: spegne il video (resta l'audio → il
@@ -1035,9 +1133,8 @@ fn audioDetachWorker(state: *GuiAppState, asrc: []u8, vsrc: ?[]u8) void {
     if (!still) opened.deinit();
 }
 
-/// Thread di riaccensione del video (toggle 'v'): apre il container fuori dal
-/// lock, poi installa player e poster sotto `mutex` se lo stato è ancora
-/// audio-only. `seek_to` riallinea video e audio alla posizione corrente.
+/// Thread di riaccensione del video (toggle 'v' o ripartenza motore): apre il
+/// container fuori dal lock, poi installa tramite il punto unico di commit.
 fn videoReopenWorker(state: *GuiAppState, src: []u8, audio_src: ?[]u8, pos: f64) void {
     defer state.gpa.free(src);
     defer if (audio_src) |a| state.gpa.free(a);
@@ -1046,53 +1143,7 @@ fn videoReopenWorker(state: *GuiAppState, src: []u8, audio_src: ?[]u8, pos: f64)
         std.debug.print("[video] riaccensione video fallita: {s}\n", .{@errorName(e)});
         return;
     };
-
-    state.shared.mutex.lockUncancelable(state.io);
-    defer state.shared.mutex.unlock(state.io);
-    const vs = &state.video;
-    // Nel frattempo l'utente può aver navigato altrove (anche verso un ALTRO
-    // audio-only) o ri-toggleato: installa solo se siamo ancora in audio-only
-    // senza container video e la sorgente corrente è la stessa di partenza.
-    const same_src = if (state.shared.av_src_video) |cur| std.mem.eql(u8, cur, src) else false;
-    if (!vs.audio_only or vs.decoder != null or !same_src) {
-        vo.dec.stopAndDestroy();
-        state.gpa.free(vo.rgba);
-        return;
-    }
-    vs.decoder = vo.dec;
-    vs.audio_only = false;
-    vs.scope_head = 0;
-    // Riaggancio alla posizione VERA: il clock audio ha continuato ad avanzare
-    // durante l'apertura del container; `pos` è solo il fallback senza audio.
-    const now_s = if (vs.audio) |a| a.clockSeconds() else @max(pos, 0);
-    if (vo.dec.audio_inside) {
-        // L'audio è tornato nel motore (stessa sessione, stesso clock): l'audio
-        // del toggle si chiude. Il motore è partito da `pos` (posizione del tasto)
-        // e l'audio intanto è andato avanti per tutta l'apertura (~0,1 s col
-        // motore riusato): oltre 30 ms si riallinea, altrimenti mpv ripeteva quel
-        // tratto (misurato 67–147 ms di contenuto ripetuto con la vecchia
-        // tolleranza di 250 ms). Il seek costa un buco breve, non una ripetizione.
-        // Il motore è aperto in pausa (`openVideoOnly`): riparte solo qui, dopo
-        // che l'audio del toggle è chiuso e col seek già chiesto — prima i due
-        // suonavano insieme per 6–17 ms (misurato, ampiezza doppia).
-        if (vs.audio) |a| a.stopAndDestroy();
-        vs.audio = null;
-        if (vs.detached_audio_src) |a| std.heap.smp_allocator.free(a);
-        vs.detached_audio_src = null;
-        if (@abs(now_s - pos) > 0.03) vo.dec.seekAndFlush(now_s);
-        vs.pos_s = now_s;
-    } else {
-        // Ripiego FFmpeg: il video è muto, l'audio del toggle resta il clock.
-        if (vs.audio) |a| a.loop.store(false, .monotonic);
-        vs.seek_to = now_s;
-    }
-    vo.dec.setPlaying(vs.playing);
-    state.gpa.free(state.shared.static_rgba);
-    state.shared.static_serial +%= 1;
-    state.shared.static_rgba = vo.rgba;
-    state.shared.static_w = vo.w;
-    state.shared.static_h = vo.h;
-    state.shared.file_changed = true;
+    _ = commitInstall(state, prepareVideoReopenInstall(src, vo, pos), null);
 }
 
 pub fn initFileList(state: *GuiAppState) !void {
@@ -1125,13 +1176,19 @@ pub fn initFileList(state: *GuiAppState) !void {
 pub const indexOfFile = @import("dir_match.zig").indexOfFile;
 pub const entryKind = @import("dir_match.zig").entryKind;
 
+fn isLoadingLocked(state: *GuiAppState) bool {
+    state.shared.mutex.lockUncancelable(state.io);
+    defer state.shared.mutex.unlock(state.io);
+    return state.shared.loading;
+}
+
 pub fn navigate(state: *GuiAppState, direction: i2) void {
     // Direttiva UX: mentre un modello sta caricando (spinner, non ancora
     // visibile) ignora le nuove frecce, così non si accumulano navigazioni e
     // non si "impalla". Esc resta prioritario (gestito prima nel key handler:
     // chiude). Appena il modello è visibile `loading` torna false (lo azzera
-    // applyDecoded, anche sulla fase coarse ~0.5s) → frecce reattive all'istante.
-    if (state.shared.loading) return;
+    // commitInstallLocked, anche sulla fase coarse ~0.5s) → frecce reattive.
+    if (isLoadingLocked(state)) return;
     if (state.file_list.items.len <= 1) return;
     const current_idx = state.current_file_index orelse return;
 
@@ -1150,7 +1207,7 @@ pub fn navigate(state: *GuiAppState, direction: i2) void {
 
 /// Home/Fine: primo o ultimo file della cartella.
 pub fn navigateEdge(state: *GuiAppState, last: bool) void {
-    if (state.shared.loading) return;
+    if (isLoadingLocked(state)) return;
     const n = state.file_list.items.len;
     if (n <= 1) return;
     const target: usize = if (last) n - 1 else 0;
@@ -1206,9 +1263,8 @@ fn navigateTo(state: *GuiAppState, next_idx: usize) void {
 fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
     const old_path = state.shared.current_file_path;
     if (old_path.len == 0 or std.mem.eql(u8, old_path, new_path)) return false;
-    // Un errore non è il contenuto del file: in cache sopravviverebbe al file creato
-    // o reso leggibile dopo, e riaprendolo si rivedrebbe l'errore.
-    if (state.shared.decoded_is_message) return false;
+    // Un errore o uno stream non è un file da parcheggiare in cache di prefetch.
+    if (state.shared.source != .file) return false;
     // Nemmeno l'anteprima a bassa risoluzione lo è: se si lascia il file prima che
     // arrivi il decode pieno (poi scartato perché superato), in cache resterebbe una
     // pagina PDF sfocata e senza conteggio delle pagine, che il prefetch non rifà.
