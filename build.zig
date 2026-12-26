@@ -447,6 +447,21 @@ pub fn build(b: *std.Build) void {
     if (os_tag == .windows) probe.root_module.linkSystemLibrary("winmm", .{});
     b.step("feature-probe", "Installa feature-probe (prove headless per la CI)").dependOn(&b.addInstallArtifact(probe, .{}).step);
 
+    // formats-gen: generatore host-native delle liste di estensioni e tipi MIME per
+    // gli script di packaging (Info.plist, associations.nsh, .desktop, install.sh).
+    // Compilato sempre per l'host (`b.graph.host`) così gira anche in cross-build.
+    const formats_gen = b.addExecutable(.{
+        .name = "formats-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/formats_gen.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
+        }),
+    });
+    const formats_gen_run = b.addRunArtifact(formats_gen);
+    formats_gen_run.addPassthruArgs();
+    b.step("formats-gen", "Emette estensioni e tipi MIME da src/formats.zig per gli script di packaging").dependOn(&formats_gen_run.step);
+
     // SDK leggero per i plugin dinamici (senza registro host, meshcache,
     // extract_cache, scheduler né estrattori ZIP/TAR dell'host).
     const plugin_sdk_mod = b.createModule(.{

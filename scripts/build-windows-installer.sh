@@ -78,26 +78,14 @@ NSIS_DEFS+=(-DHAVE_ICON=1)
 echo "  ✓ zuer.ico"
 
 echo "→ [4/5] genero associations.nsh"
-# ── Estensioni per decoder incluso nel build Windows ────────────────────────
-# Fonte di verità: la tabella di src/formats.zig. Escluse
-# le voci senza estensione reale (gitignore/editorconfig/dockerfile/make…).
-EXTS="$(cat <<'LIST'
-txt text log nfo rst adoc asciidoc org tex bib srt vtt diff patch
-json jsonl ndjson yaml yml toml ini cfg conf properties env plist lock
-xml html htm xhtml css scss sass less
-sh bash zsh fish ps1 bat cmd mk cmake gradle
-rs py pyi js mjs cjs jsx ts tsx c h cc cpp cxx hpp hh cs java kt kts go rb php swift scala lua pl pm r sql dart ex exs erl hrl hs clj cljs vim asm s zig jl nim proto graphql gql
-csv tsv
-md markdown
-obj stl
-png jpg jpeg gif bmp tga psd hdr pic pnm pbm pgm ppm svg svgz webp tif tiff ico avif heic heif
-glb
-zip jar apk cbz epub xpi whl
-mp3 wav flac ogg oga ogv opus m4a mp4 m4v mov mkv webm avi mid midi
-docx pptx odt odp xlsx xlsm ods
-pdf
-LIST
-)"
+# Estensioni generate da src/formats.zig per Windows (il generatore gira sull'host
+# anche in cross-build). Con --no-ffmpeg si escludono i formati media.
+if [[ "$FFMPEG" == yes ]]; then
+  EXTS="$(zig build formats-gen -- windows-exts)"
+else
+  EXTS="$(zig build formats-gen -- windows-exts --no-media)"
+fi
+[[ -n "$EXTS" ]] || { echo "✗ formats-gen non ha emesso estensioni"; exit 1; }
 
 NSH="$ROOT/installer/associations.nsh"
 {

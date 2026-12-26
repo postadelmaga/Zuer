@@ -111,6 +111,7 @@ FIRST_INSTALL=0
 
 # Create/Overwrite desktop entry for zuer-gui
 echo "Creating desktop entry for zuer-gui..."
+DESKTOP_MIMES="$(zig build formats-gen -- desktop-mimes)"
 # UN solo lanciatore per Zuer. Lo "Sfoglia" (home nel file explorer) è
 # un'azione di questo stesso entry, non un secondo .desktop: nel menu delle
 # applicazioni compare come voce del tasto destro su "Zuer", non come un'app
@@ -127,7 +128,7 @@ Terminal=false
 StartupWMClass=it.zuer.gui
 Categories=Graphics;Viewer;
 Actions=browse;
-MimeType=image/png;image/jpeg;image/gif;image/bmp;image/svg+xml;application/pdf;model/obj;model/gltf-binary;application/zip;text/plain;text/csv;text/markdown;audio/mpeg;audio/flac;audio/ogg;audio/x-wav;video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;
+MimeType=$DESKTOP_MIMES
 
 [Desktop Action browse]
 Name=Sfoglia la home
@@ -140,7 +141,9 @@ EOF
 # elenco fisso, e si perdevano per esempio i PDF. Le toglie solo --uninstall.
 if [ "$FIRST_INSTALL" = 1 ]; then
   echo "Setting file associations (prima installazione)..."
-  xdg-mime default zuer-gui.desktop image/png image/jpeg image/gif image/bmp image/svg+xml model/obj model/gltf-binary application/zip text/plain text/csv text/markdown
+  XDG_DEFAULT_MIMES="$(zig build formats-gen -- xdg-default-mimes)"
+  # shellcheck disable=SC2086
+  xdg-mime default zuer-gui.desktop $XDG_DEFAULT_MIMES
 else
   echo "Associazioni dei file lasciate come sono (aggiornamento)."
 fi

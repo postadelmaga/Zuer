@@ -107,32 +107,16 @@ HAVE_ICON=1
 cp "$ROOT/icons/zuer.icns" "$APP/Contents/Resources/zuer.icns"
 echo "  ✓ zuer.icns"
 
-# Estensioni note ai decoder inclusi nel build macOS. Stessa lista dell'installer
-# Windows (fonte di verità: la tabella di src/formats.zig), PIÙ il pdf
-# (CoreGraphics). I media si dichiarano solo se le dylib FFmpeg sono nel bundle:
+# Estensioni note ai decoder inclusi nel build macOS, generate da src/formats.zig
+# (il generatore gira sull'host ma emette la lista macOS, inclusi i formati
+# textutil). I media si dichiarano solo se le dylib FFmpeg sono nel bundle:
 # aprire file che non si possono decodificare sarebbe solo rumore in "Apri con".
-EXTS="$(cat <<'LIST'
-txt text log nfo rst adoc asciidoc org tex bib srt vtt diff patch
-json jsonl ndjson yaml yml toml ini cfg conf properties env plist lock
-xml html htm xhtml css scss sass less
-sh bash zsh fish ps1 bat cmd mk cmake gradle
-rs py pyi js mjs cjs jsx ts tsx c h cc cpp cxx hpp hh cs java kt kts go rb php swift scala lua pl pm r sql dart ex exs erl hrl hs clj cljs vim asm s zig jl nim proto graphql gql
-csv tsv
-md markdown
-obj stl
-png jpg jpeg jpe jfif gif bmp dib tga psd hdr pic pnm pbm pgm ppm svg svgz webp tif tiff ico avif
-heic heif hif jxl jp2 j2k jpf jpx exr dds ktx astc icns pct pict sgi
-dng cr2 cr3 crw nef nrw arw srf sr2 orf rw2 raf pef srw x3f erf 3fr mos mrw dcr kdc rwl iiq
-glb
-zip jar apk cbz epub xpi whl
-tar tgz 7z rar xz txz bz2 tbz tbz2 zst tzst lz lzma tlz iso cab cpio xar pkg rpm lha lzh
-docx pptx odt odp xlsx xlsm ods doc dot rtf webarchive wordml
-pdf
-LIST
-)"
-[[ $HAVE_FFMPEG -eq 1 ]] && EXTS="$EXTS
-mp3 wav w64 flac ogg oga ogv opus m4a m4b mka aac ac3 eac3 dts wma aif aiff aifc caf amr awb wv ape mpc tta
-mp4 m4v mov qt mkv webm avi divx wmv asf flv f4v mpg mpeg mpe m1v m2v vob mts m2ts m2t 3gp 3g2 dv mid midi"
+if [[ $HAVE_FFMPEG -eq 1 ]]; then
+  EXTS="$(zig build formats-gen -- macos-exts)"
+else
+  EXTS="$(zig build formats-gen -- macos-exts --no-media)"
+fi
+[[ -n "$EXTS" ]] || { echo "✗ formats-gen non ha emesso estensioni"; exit 1; }
 
 PLIST="$APP/Contents/Info.plist"
 {

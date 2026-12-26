@@ -58,7 +58,9 @@ done
 install -Dm644 icons/zuer.svg "$ROOT/usr/share/icons/hicolor/scalable/apps/zuer.svg"
 
 # Stesso nome del file di install.sh (zuer-gui.desktop): le associazioni già scelte
-# dall'utente continuano a valere.
+# dall'utente continuano a valere. I MIME arrivano da src/formats.zig.
+DESKTOP_MIMES="$(zig build formats-gen -- desktop-mimes)"
+[[ -n "$DESKTOP_MIMES" ]] || { echo "✗ formats-gen non ha emesso MIME" >&2; exit 1; }
 cat > "$ROOT/usr/share/applications/zuer-gui.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -70,7 +72,7 @@ Icon=$ICON
 Terminal=false
 StartupWMClass=it.zuer.gui
 Categories=Graphics;Viewer;
-MimeType=image/png;image/jpeg;image/gif;image/bmp;image/webp;image/svg+xml;image/tiff;application/pdf;model/obj;model/gltf-binary;application/zip;application/x-tar;text/plain;text/csv;text/markdown;audio/mpeg;audio/flac;audio/ogg;audio/x-wav;video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;
+MimeType=$DESKTOP_MIMES
 EOF
 command -v desktop-file-validate >/dev/null && desktop-file-validate "$ROOT/usr/share/applications/zuer-gui.desktop"
 
