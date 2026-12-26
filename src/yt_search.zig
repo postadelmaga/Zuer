@@ -54,9 +54,10 @@ pub const quality_labels = [_][]const u8{ "Auto", "360p", "480p", "720p", "1080p
 /// Un sottotitolo: intervallo in secondi e testo (posseduto).
 pub const SubCue = yt_vtt.SubCue;
 
-/// Stato dell'overlay, dentro `Shared` (ogni accesso sotto `shared.mutex`).
+/// Stato dell'overlay, dentro `Shared` (ogni accesso sotto `shared.mutex`,
+/// tranne `isActive()` usato per saltare il lock nei callback mouse/rotella).
 pub const YtState = struct {
-    active: bool = false,
+    active_flag: std.atomic.Value(bool) = .init(false),
     /// Campo query: testo UTF-8 + caret + selezione (zicro.line_edit).
     query: QueryEdit = .{},
     results: []Result = &.{},
@@ -131,6 +132,14 @@ pub const YtState = struct {
     /// Ultima riapertura automatica dopo la caduta dello stream (ms, 0 = mai):
     /// una seconda caduta a breve distanza non si ritenta, si dice.
     fail_reopen_ms: i64 = 0,
+
+    pub fn isActive(yt: *const YtState) bool {
+        return yt.active_flag.load(.acquire);
+    }
+
+    pub fn setActive(yt: *YtState, v: bool) void {
+        yt.active_flag.store(v, .release);
+    }
 };
 
 /// Id video in un buffer fisso (gli id YouTube sono di 11 caratteri).
@@ -386,7 +395,7 @@ fn pasteWorker(state: *GuiAppState) void {
 
     state.shared.mutex.lockUncancelable(state.io);
     defer state.shared.mutex.unlock(state.io);
-    if (!state.shared.yt.active) return;
+    if (!state.shared.yt.isActive()) return;
     editQuery(state, .{ .insert = trimmed });
 }
 
@@ -793,7 +802,7 @@ pub fn streamFailed(state: *GuiAppState, at_s: f64) bool {
     if (yt.opening) return true; // una riapertura è già in corso
     const now = zicro.widget.nowMs();
     if (yt.fail_reopen_ms != 0 and now - yt.fail_reopen_ms < fail_retry_ms) {
-        yt.active = true;
+        yt.setActive(true);
         setErr(state, "lo stream si è interrotto");
         state.shared.file_changed = true;
         return true;
@@ -830,7 +839,7 @@ pub fn tickStream(state: *GuiAppState, view_h: u32, dt: f32) void {
     const ended = yt.prev_pos >= 0 and vs.dur_s > 2 and yt.prev_pos > vs.dur_s - 1.0 and
         pos < 1.0 and !vs.settle_seek and vs.seek_to < 0;
     yt.prev_pos = pos;
-    if (ended and !yt.active and !state.shared.loading and yt.queue.items.len > 0) {
+    if (ended and !yt.isActive() and !state.shared.loading and yt.queue.items.len > 0) {
         playNext(state);
         return;
     }
@@ -1002,7 +1011,7 @@ fn queuePos(yt: *YtState, id: []const u8) usize {
 pub fn openPageLocked(state: *GuiAppState) void {
     const yt = &state.shared.yt;
     const id: []const u8 = blk: {
-        if (yt.active and yt.sel >= 0 and yt.sel < @as(i32, @intCast(shown(yt).len)))
+        if (yt.isActive() and yt.sel >= 0 and yt.sel < @as(i32, @intCast(shown(yt).len)))
             break :blk shown(yt)[@intCast(yt.sel)].id;
         break :blk yt.current_id orelse return;
     };
@@ -1061,7 +1070,7 @@ fn finishOpenErr(state: *GuiAppState, gen: u32, msg: []const u8) void {
     // Esc durante l'attesa): spegni lo spinner d'avvio e mostra l'overlay,
     // altrimenti l'errore resterebbe muto.
     state.shared.loading = false;
-    state.shared.yt.active = true;
+    state.shared.yt.setActive(true);
     setErr(state, msg);
     state.shared.file_changed = true;
 }
@@ -1179,7 +1188,7 @@ fn tickPrefetch(state: *GuiAppState) void {
     if (comptime !has_video) return;
     const yt = &state.shared.yt;
     // Durante un'apertura il motore l'ha già preparato `startOpen`.
-    if (!yt.active or yt.opening) return;
+    if (!yt.isActive() or yt.opening) return;
     // Overlay aperto = probabile apertura in arrivo: un motore mpv già pronto
     // (il video in corso tiene occupato il suo) risparmia ~0,5 s al primo frame.
     // Una volta per selezione (vedi `prewarm_sel`).
@@ -1340,7 +1349,7 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
             saveQueue(state);
         }
         yt.opening = false;
-        yt.active = false; // overlay chiuso: si riapre con `y` (query/risultati restano)
+        yt.setActive(false); // overlay chiuso: si riapre con `y` (query/risultati restano)
         state.shared.loading = false; // spinner d'avvio (apertura da link): spento
         state.shared.file_changed = true;
         if (state.video.decoder) |dec| {
@@ -1666,10 +1675,11 @@ fn overlayDims(state: *GuiAppState, win: *zrame.Window) [2]u32 {
 /// (`zicro.scroll.wheel_gain`), con l'easing applicato al disegno.
 /// Ritorna true se l'evento è consumato (sempre, a overlay attivo).
 pub fn handleWheel(state: *GuiAppState, win: *zrame.Window, axis: u32, value: f32) bool {
+    if (!state.shared.yt.isActive()) return false;
     state.shared.mutex.lockUncancelable(state.io);
     defer state.shared.mutex.unlock(state.io);
     const yt = &state.shared.yt;
-    if (!yt.active) return false;
+    if (!yt.isActive()) return false;
     if (axis != 0 or value == 0) return true;
     _ = win; // la geometria la allinea il prossimo disegno (`GridScroll.tick`)
     yt.scroll.sc.wheel(.vertical, value);
@@ -1681,10 +1691,11 @@ pub fn handleWheel(state: *GuiAppState, win: *zrame.Window, axis: u32, value: f3
 /// la apre, la scrollbar si trascina, click fuori dal pannello chiude l'overlay.
 /// Ritorna true se l'evento è consumato (a overlay aperto: sempre, tranne il leave).
 pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEvent) bool {
+    if (!state.shared.yt.isActive()) return false;
     state.shared.mutex.lockUncancelable(state.io);
     defer state.shared.mutex.unlock(state.io);
     const yt = &state.shared.yt;
-    if (!yt.active) return false;
+    if (!yt.isActive()) return false;
 
     const dims = overlayDims(state, win);
     const lay = layoutFor(dims[0], dims[1], shown(yt).len, hasStatus(yt));
@@ -1761,7 +1772,7 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
             const inside = mx >= @as(f32, @floatFromInt(lay.xp)) and mx < @as(f32, @floatFromInt(lay.xp + lay.wp)) and
                 my >= @as(f32, @floatFromInt(lay.yp)) and my < @as(f32, @floatFromInt(lay.yp + lay.hp));
             if (!inside) {
-                yt.active = false;
+                yt.setActive(false);
                 state.shared.file_changed = true;
             }
             return true;

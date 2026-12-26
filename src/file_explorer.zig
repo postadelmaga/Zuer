@@ -93,7 +93,7 @@ fn setErr(state: *GuiAppState, msg: []const u8) void {
 /// chiuso non deve consumare CPU. Con `shared.mutex` acquisito.
 fn closeOverlay(state: *GuiAppState) void {
     const fx = &state.shared.fx;
-    fx.active = false;
+    fx.setActive(false);
     _ = fx.scroll.onRelease();
     _ = fx.bumpGeneration();
     fx.sel = -1;
@@ -181,7 +181,7 @@ fn enterDir(state: *GuiAppState, dir_path: []const u8) bool {
     {
         var dir = std.Io.Dir.cwd().openDir(state.io, dir_path, .{ .iterate = true }) catch {
             state.shared.mutex.lockUncancelable(state.io);
-            if (state.shared.fx.active) {
+            if (state.shared.fx.isActive()) {
                 setErr(state, "cartella inaccessibile");
                 state.shared.file_changed = true;
             }
@@ -243,7 +243,7 @@ fn enterDir(state: *GuiAppState, dir_path: []const u8) bool {
     fx.sel = if (owned.len > 0) 0 else -1;
     fx.scroll.reset();
     fx.top_row = 0;
-    fx.active = true;
+    fx.setActive(true);
     _ = fx.scroll.onRelease();
     if (fx.err) |e| {
         state.gpa.free(e);
@@ -345,8 +345,8 @@ fn openFile(state: *GuiAppState, full_path: []const u8) void {
 pub fn openFromSystem(state: *GuiAppState, path: []const u8) void {
     state.shared.mutex.lockUncancelable(state.io);
     const yt = &state.shared.yt;
-    if (yt.active) {
-        yt.active = false;
+    if (yt.isActive()) {
+        yt.setActive(false);
         _ = yt.scroll.onRelease();
         state.shared.file_changed = true;
     }
@@ -421,7 +421,7 @@ pub fn handleKey(state: *GuiAppState, key: u32) bool {
         state.shared.mutex.lockUncancelable(state.io);
         defer state.shared.mutex.unlock(state.io);
         const fx = &state.shared.fx;
-        if (!fx.active) {
+        if (!fx.isActive()) {
             if (key == KEY_E and !state.ctrl_down) {
                 act = .open_explorer;
                 // Con uno stream aperto non c'è un file corrente: si parte da
@@ -581,10 +581,11 @@ fn overlayDims(state: *GuiAppState, win: *zrame.Window) [2]u32 {
 /// Rotella a overlay attivo: scorre la griglia col passo di zicro, con l'easing
 /// applicato al disegno (come la griglia YouTube).
 pub fn handleWheel(state: *GuiAppState, win: *zrame.Window, axis: u32, value: f32) bool {
+    if (!state.shared.fx.isActive()) return false;
     state.shared.mutex.lockUncancelable(state.io);
     defer state.shared.mutex.unlock(state.io);
     const fx = &state.shared.fx;
-    if (!fx.active) return false;
+    if (!fx.isActive()) return false;
     if (axis != 0 or value == 0) return true;
     _ = win; // la geometria la allinea il prossimo disegno (`GridScroll.tick`)
     fx.scroll.sc.wheel(.vertical, value);
@@ -596,6 +597,7 @@ pub fn handleWheel(state: *GuiAppState, win: *zrame.Window, axis: u32, value: f3
 /// sinistro entra e il destro avvia l'anteprima sfogliabile; su un FILE
 /// qualsiasi tasto apre l'anteprima. Click fuori dal pannello chiude.
 pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEvent) bool {
+    if (!state.shared.fx.isActive()) return false;
     var act: Action = .none;
     var act_path: ?[]u8 = null;
     var consumed = true;
@@ -603,7 +605,7 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
         state.shared.mutex.lockUncancelable(state.io);
         defer state.shared.mutex.unlock(state.io);
         const fx = &state.shared.fx;
-        if (!fx.active) return false;
+        if (!fx.isActive()) return false;
 
         const dims = overlayDims(state, win);
         const lay = layoutFor(dims[0], dims[1], fx.entries.len, fx.err != null);

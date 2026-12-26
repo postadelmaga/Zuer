@@ -446,10 +446,10 @@ fn drawOverlaysLocked(
     spin_frame: *u32,
     draw_popups: bool,
 ) void {
-    if (state.shared.fx.active) {
+    if (state.shared.fx.isActive()) {
         if (uiFonts(ui_body, ui_small)) |f| file_explorer.drawOverlay(buf, W, H, state, f);
     }
-    if (state.shared.yt.active) {
+    if (state.shared.yt.isActive()) {
         if (uiFonts(ui_body, ui_small)) |f| yt_search.drawOverlay(buf, W, H, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
         spin_frame.* +%= 1;
     }
@@ -622,7 +622,7 @@ fn renderWorker(
             // si tiene: l'overlay va disegnato sopra lo spinner, e legge lo stato
             // condiviso. Prima qui non si disegnava: per tutto il caricamento
             // frecce e Invio agivano su una griglia che non si vedeva.
-            const overlay_open = state.shared.fx.active or state.shared.yt.active;
+            const overlay_open = state.shared.fx.isActive() or state.shared.yt.isActive();
             if (!overlay_open) state.shared.mutex.unlock(state.io);
             if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "loader")) {
                 if (overlay_open) state.shared.mutex.unlock(state.io);
@@ -702,7 +702,7 @@ fn renderWorker(
             // gira finché il video è attivo), lo spinner anima da sé.
             const size_ch = (cur_w != vid_pw or cur_h != vid_ph);
             const ctrl_ch = @abs(vs.controls - vid_prev_ctrl) > 0.002;
-            const yt_active = state.shared.yt.active;
+            const yt_active = state.shared.yt.isActive();
             const yt_anim = yt_active and (state.shared.yt.searching or state.shared.yt.opening);
             const yt_ch = state.shared.file_changed;
             state.shared.file_changed = false;
@@ -720,7 +720,7 @@ fn renderWorker(
             // ricomponeva l'intera finestra trasparente (~30% di un core a controlli
             // visibili, misurato).
             const only_tick = ovl_tick and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch);
-            const band_only = only_tick and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.active and !state.shared.help and !state.shared.info;
+            const band_only = only_tick and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info;
             var pres_dirty: ?zrame.Rect = null;
             if (do_present) last_label_alpha = label_alpha;
             var pres_w: u32 = 0;
@@ -837,7 +837,7 @@ fn renderWorker(
         if (state.shared.file_changed) present_pulse = 4;
         if (present_pulse > 0) need_render = true;
         // Spinner dell'overlay YouTube: anima finché ricerca/apertura sono in corso.
-        if (state.shared.yt.active and (state.shared.yt.searching or state.shared.yt.opening)) need_render = true;
+        if (state.shared.yt.isActive() and (state.shared.yt.searching or state.shared.yt.opening)) need_render = true;
         var text_animating = false;
         // Dissolvenza dell'etichetta: ridisegna (a 60 Hz) finché l'alpha cambia.
         if (label_ch) {
@@ -1463,7 +1463,7 @@ pub fn main(init: std.process.Init) !void {
         // Avvio "da zero": nessun contenuto (il worker presenta un frame
         // trasparente sul vetro) e overlay di ricerca già aperto e pronto.
         gui_state.shared.is_text = false;
-        gui_state.shared.yt.active = true;
+        gui_state.shared.yt.setActive(true);
     }
     // Contenuto decodificato: parte come testo vuoto (placeholder, deinit no-op)
     // e viene sostituito da `applyDecoded` — sul thread di decodifica o qui sotto.

@@ -571,9 +571,9 @@ fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
     app_state.shared.mutex.lockUncancelable(app_state.io);
     defer app_state.shared.mutex.unlock(app_state.io);
     const yt = &app_state.shared.yt;
-    if (!yt.active) {
+    if (!yt.isActive()) {
         if (key == KEY_Y and !app_state.ctrl_down) {
-            yt.active = true;
+            yt.setActive(true);
             yt.prewarm_sel = -2; // overlay appena aperto: il motore si preavvia di nuovo
             yt_search.ensureQueueLoaded(app_state);
             // Il 'y' di apertura genera anche un evento testo (on_text è
@@ -612,7 +612,7 @@ fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
     }
     switch (key) {
         KEY_ESC => {
-            yt.active = false;
+            yt.setActive(false);
             _ = yt.scroll.onRelease();
             app_state.shared.file_changed = true;
         },
@@ -691,9 +691,9 @@ pub fn textCallback(win: *zrame.Window, bytes: [4]u8, len: u8, user: ?*anyopaque
         yt.swallow_text = false;
         return;
     }
-    if (!yt.active) {
+    if (!yt.isActive()) {
         // Niente campo di testo aperto: un simbolo può essere una scorciatoia.
-        if (len == 1 and !app_state.shared.fx.active) {
+        if (len == 1 and !app_state.shared.fx.isActive()) {
             app_state.shared.mutex.unlock(app_state.io);
             defer app_state.shared.mutex.lockUncancelable(app_state.io);
             handleSymbol(app_state, win, bytes[0]);

@@ -75,9 +75,10 @@ pub fn freeEntries(gpa: std.mem.Allocator, entries: []Entry) void {
     gpa.free(entries);
 }
 
-/// Stato dell'overlay, dentro `Shared` (ogni accesso sotto `shared.mutex`).
+/// Stato dell'overlay, dentro `Shared` (ogni accesso sotto `shared.mutex`,
+/// tranne `isActive()` usato per saltare il lock nei callback mouse/rotella).
 pub const FxState = struct {
-    active: bool = false,
+    active_flag: std.atomic.Value(bool) = .init(false),
     /// Cartella mostrata (posseduta; vuota = mai aperta).
     dir: []u8 = &.{},
     entries: []Entry = &.{},
@@ -103,6 +104,14 @@ pub const FxState = struct {
     follow_sel: bool = false,
     /// Messaggio di stato (posseduto), sotto l'header. null = nessuno.
     err: ?[]u8 = null,
+
+    pub fn isActive(fx: *const FxState) bool {
+        return fx.active_flag.load(.acquire);
+    }
+
+    pub fn setActive(fx: *FxState, v: bool) void {
+        fx.active_flag.store(v, .release);
+    }
 
     /// Nuova generazione: cancella il lavoro in volo. Con il mutex acquisito.
     pub fn bumpGeneration(fx: *FxState) u32 {
