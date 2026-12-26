@@ -189,14 +189,14 @@ const Doc = struct {
 
 /// Un solo mutex (SRWLOCK dentro `doc_cache`) serializza TUTTO l'uso di PDFium
 /// (non thread-safe) e la cache dei documenti: nessun rischio di deadlock.
-var doc_cache: doc_cache_mod.DocCache(Doc, Doc.close) = .{};
+var doc_cache: doc_cache_mod.DocCache(Doc, Doc.close, true) = .{};
 
 /// Rilascia subito gli handle `FPDF_DOCUMENT` e i buffer in cache.
 pub fn releaseCache() void {
     doc_cache.clear();
 }
 
-fn acquireDocLocked(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp) !doc_cache_mod.DocCache(Doc, Doc.close).Lease {
+fn acquireDocLocked(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp) !doc_cache_mod.DocCache(Doc, Doc.close, true).Lease {
     return doc_cache.acquireLocked(abs_path, stamp, Doc.openMem, .{abs_path}) catch |err| switch (err) {
         error.TooLargeForMemCache => .{ .handle = try Doc.openDirect(gpa, abs_path), .slot = null },
         else => return err,

@@ -136,7 +136,7 @@ fn closeCachedDoc(d: CachedDoc) void {
     d.api.gObjectUnref(d.doc);
 }
 
-var doc_cache: doc_cache_mod.DocCache(CachedDoc, closeCachedDoc) = .{};
+var doc_cache: doc_cache_mod.DocCache(CachedDoc, closeCachedDoc, false) = .{};
 
 /// Rilascia subito gli handle `PopplerDocument*` in cache (es. cambio contenuto).
 pub fn releaseCache() void {
@@ -161,82 +161,70 @@ fn openDoc(api: *const Api, gpa: std.mem.Allocator, abs_path: []const u8) !Cache
 
 pub fn pageCount(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp) !usize {
     const api = getApi() orelse return error.Unavailable;
-    doc_cache.lock();
-    defer doc_cache.unlock();
-    const lease = try doc_cache.acquireLocked(abs_path, stamp, openDoc, .{ api, gpa, abs_path });
+    const lease = try doc_cache.acquire(abs_path, stamp, openDoc, .{ api, gpa, abs_path });
     const n = api.docGetNPages(lease.handle.doc);
     if (n <= 0) {
-        doc_cache.invalidateLeaseLocked(lease);
+        doc_cache.invalidateLease(lease);
         return error.PdfOpenFailed;
     }
-    doc_cache.releaseLeaseLocked(lease);
+    doc_cache.releaseLease(lease);
     return @intCast(n);
 }
 
 pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page_1based: usize, scale: Scale, max_dim: usize, max_bytes: usize) !Rendered {
     const api = getApi() orelse return error.Unavailable;
 
-    var w: usize = 0;
-    var h: usize = 0;
-    var total: usize = 0;
-    var surf: *anyopaque = undefined;
+    // Il mutex della cache protegge solo la tabella degli slot: apertura,
+    // rendering della pagina e chiusura di eventuali handle privati/evictati
+    // girano fuori lock (se il documento è già in uso da un altro thread,
+    // `acquire` apre un handle privato distinto così due thread non toccano mai
+    // lo stesso `PopplerDocument*`).
+    const lease = try doc_cache.acquire(abs_path, stamp, openDoc, .{ api, gpa, abs_path });
+    var doc_invalid = false;
+    defer if (doc_invalid) doc_cache.invalidateLease(lease) else doc_cache.releaseLease(lease);
 
-    {
-        // Il mutex della cache copre ricerca, apertura e tutto l'uso di
-        // `PopplerDocument*` + `PopplerPage*`: nessun thread può chiudere il
-        // documento mentre è in uso e le chiamate su `PopplerDocument` restano
-        // serializzate. La conversione BGRA→RGB su `surf` locale gira fuori lock.
-        doc_cache.lock();
-        defer doc_cache.unlock();
-
-        const lease = try doc_cache.acquireLocked(abs_path, stamp, openDoc, .{ api, gpa, abs_path });
-        var doc_invalid = false;
-        defer if (doc_invalid) doc_cache.invalidateLeaseLocked(lease) else doc_cache.releaseLeaseLocked(lease);
-
-        const n_pages_c = api.docGetNPages(lease.handle.doc);
-        if (n_pages_c <= 0) {
-            doc_invalid = true;
-            return error.PdfOpenFailed;
-        }
-        total = @intCast(n_pages_c);
-        if (page_1based == 0 or page_1based > total) return error.NoPagesRendered;
-        const page = api.docGetPage(lease.handle.doc, @intCast(page_1based - 1)) orelse return error.NoPagesRendered;
-        defer api.gObjectUnref(page);
-
-        var pw: f64 = 0;
-        var ph: f64 = 0;
-        api.pageGetSize(page, &pw, &ph);
-        if (pw <= 0 or ph <= 0 or !std.math.isFinite(pw) or !std.math.isFinite(ph)) {
-            doc_invalid = true;
-            return error.PdfOpenFailed;
-        }
-
-        const factor: f64 = switch (scale) {
-            .dpi => |d| @as(f64, @floatFromInt(d)) / 72.0,
-            .fit => |f| @as(f64, @floatFromInt(f)) / @max(pw, ph),
-        };
-        const w_f = @round(pw * factor);
-        const h_f = @round(ph * factor);
-        if (w_f < 2 or h_f < 2 or w_f > @as(f64, @floatFromInt(max_dim)) or h_f > @as(f64, @floatFromInt(max_dim)))
-            return error.PdfPageTooLarge;
-        w = @intFromFloat(w_f);
-        h = @intFromFloat(h_f);
-        const rgb_len = std.math.mul(usize, w * h, 3) catch return error.PdfPageTooLarge;
-        if (rgb_len > max_bytes) return error.PdfPageTooLarge;
-
-        surf = api.cairoSurfaceCreate(CAIRO_FORMAT_RGB24, @intCast(w), @intCast(h)) orelse return error.OutOfMemory;
-        errdefer api.cairoSurfaceDestroy(surf);
-        const cr = api.cairoCreate(surf) orelse return error.OutOfMemory;
-        defer api.cairoDestroy(cr);
-
-        // Sfondo bianco come pdftoppm/CoreGraphics/PDFium.
-        api.cairoSetSourceRgb(cr, 1.0, 1.0, 1.0);
-        api.cairoPaint(cr);
-        api.cairoScale(cr, w_f / pw, h_f / ph);
-        api.pageRender(page, cr);
-        api.cairoSurfaceFlush(surf);
+    const n_pages_c = api.docGetNPages(lease.handle.doc);
+    if (n_pages_c <= 0) {
+        doc_invalid = true;
+        return error.PdfOpenFailed;
     }
+    const total: usize = @intCast(n_pages_c);
+    if (page_1based == 0 or page_1based > total) return error.NoPagesRendered;
+    const page = api.docGetPage(lease.handle.doc, @intCast(page_1based - 1)) orelse return error.NoPagesRendered;
+    defer api.gObjectUnref(page);
+
+    var pw: f64 = 0;
+    var ph: f64 = 0;
+    api.pageGetSize(page, &pw, &ph);
+    if (pw <= 0 or ph <= 0 or !std.math.isFinite(pw) or !std.math.isFinite(ph)) {
+        doc_invalid = true;
+        return error.PdfOpenFailed;
+    }
+
+    const factor: f64 = switch (scale) {
+        .dpi => |d| @as(f64, @floatFromInt(d)) / 72.0,
+        .fit => |f| @as(f64, @floatFromInt(f)) / @max(pw, ph),
+    };
+    const w_f = @round(pw * factor);
+    const h_f = @round(ph * factor);
+    if (w_f < 2 or h_f < 2 or w_f > @as(f64, @floatFromInt(max_dim)) or h_f > @as(f64, @floatFromInt(max_dim)))
+        return error.PdfPageTooLarge;
+    const w: usize = @intFromFloat(w_f);
+    const h: usize = @intFromFloat(h_f);
+    const rgb_len = std.math.mul(usize, w * h, 3) catch return error.PdfPageTooLarge;
+    if (rgb_len > max_bytes) return error.PdfPageTooLarge;
+
+    const surf = api.cairoSurfaceCreate(CAIRO_FORMAT_RGB24, @intCast(w), @intCast(h)) orelse return error.OutOfMemory;
     defer api.cairoSurfaceDestroy(surf);
+    const cr = api.cairoCreate(surf) orelse return error.OutOfMemory;
+    defer api.cairoDestroy(cr);
+
+    // Sfondo bianco come pdftoppm/CoreGraphics/PDFium.
+    api.cairoSetSourceRgb(cr, 1.0, 1.0, 1.0);
+    api.cairoPaint(cr);
+    api.cairoScale(cr, w_f / pw, h_f / ph);
+    api.pageRender(page, cr);
+    api.cairoSurfaceFlush(surf);
 
     const data = api.cairoSurfaceGetData(surf) orelse return error.PdfToPpmFailed;
     const stride_c = api.cairoSurfaceGetStride(surf);
