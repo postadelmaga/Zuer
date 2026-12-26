@@ -1341,40 +1341,43 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
         defer state.shared.mutex.unlock(state.io);
 
         // Commit unico dello stream tramite `nav.commitInstallLocked` (Fase A3):
-        // infallibile sotto lock, verifica generazione, rilascia risorse uscenti
-        // e resetta tutti i campi di `Shared` in modo uniforme.
-        if (nav.commitInstallLocked(state, &inst, gen, &release_pdf) != .committed) {
-            state.shared.yt.opening = false;
-            state.shared.file_changed = true;
-        } else {
-            committed = true;
-            const yt = &state.shared.yt;
-            same_vid = if (yt.current_id) |cid| std.mem.eql(u8, cid, id) else false;
-            if (!same_vid) {
-                if (yt.current_id) |cid| state.gpa.free(cid);
-                yt.current_id = id_owned;
-                id_owned = null;
-                freeSubs(state);
-                yt.subs_on = false;
-            }
-            state.gpa.free(yt.sub_urls);
-            yt.sub_urls = sub_urls; // possesso trasferito
-            yt.stream_h = height;
-            yt.raise_s = 0;
-            yt.prev_pos = -1;
-            // Se la coda è già in memoria rimuove subito l'entry aperta; il
-            // salvataggio su disco avviene dopo l'unlock (niente I/O sotto lock).
-            if (yt.queue_loaded) {
-                if (queueIndex(yt, id)) |qi| {
-                    removeQueueAt(state, qi);
-                    queue_dirty = true;
+        // infallibile per gli stream, verifica generazione, rilascia risorse
+        // uscenti e resetta tutti i campi di `Shared` in modo uniforme.
+        switch (nav.commitInstallLocked(state, &inst, gen, &release_pdf)) {
+            .committed => {
+                committed = true;
+                const yt = &state.shared.yt;
+                same_vid = if (yt.current_id) |cid| std.mem.eql(u8, cid, id) else false;
+                if (!same_vid) {
+                    if (yt.current_id) |cid| state.gpa.free(cid);
+                    yt.current_id = id_owned;
+                    id_owned = null;
+                    freeSubs(state);
+                    yt.subs_on = false;
                 }
-            }
-            yt.opening = false;
-            yt.setActive(false); // overlay chiuso: si riapre con `y` (query/risultati restano)
-            if (state.video.decoder) |dec| {
-                if (dec.src_w > 0 and dec.src_h > 0) src_aspect = .{ dec.src_w, dec.src_h };
-            }
+                state.gpa.free(yt.sub_urls);
+                yt.sub_urls = sub_urls; // possesso trasferito
+                yt.stream_h = height;
+                yt.raise_s = 0;
+                yt.prev_pos = -1;
+                // Se la coda è già in memoria rimuove subito l'entry aperta; il
+                // salvataggio su disco avviene dopo l'unlock (niente I/O sotto lock).
+                if (yt.queue_loaded) {
+                    if (queueIndex(yt, id)) |qi| {
+                        removeQueueAt(state, qi);
+                        queue_dirty = true;
+                    }
+                }
+                yt.opening = false;
+                yt.setActive(false); // overlay chiuso: si riapre con `y` (query/risultati restano)
+                if (state.video.decoder) |dec| {
+                    if (dec.src_w > 0 and dec.src_h > 0) src_aspect = .{ dec.src_w, dec.src_h };
+                }
+            },
+            .superseded, .skipped, .failed => {
+                state.shared.yt.opening = false;
+                state.shared.file_changed = true;
+            },
         }
     }
     inst.deinit(state);

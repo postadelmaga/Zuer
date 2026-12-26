@@ -430,10 +430,19 @@ fn prewarmVt(gpa: std.mem.Allocator, m: *const decoder_mod.MeshData) void {
 }
 
 /// Esito del punto unico di commit (`commitInstallLocked`).
-pub const CommitResult = enum { committed, superseded, skipped };
+/// Per testo, immagini, tabelle, stream e riaperture video il commit sotto
+/// `shared.mutex` è infallibile; per le mesh l'upload GPU (`ensureRendererLocked`,
+/// `setMesh`, `setMeshMaterials`) può fallire e restituisce `.failed` lasciando
+/// `is_mesh = false`, `loading = false` e il percorso nuovo già installato.
+pub const CommitResult = union(enum) {
+    committed,
+    superseded,
+    skipped,
+    failed: anyerror,
+};
 
 /// Pacchetto di risorse preparato FUORI da `shared.mutex` (fallibile) e pronto
-/// allo swap infallibile dentro `commitInstallLocked` (Fase A3).
+/// allo swap dentro `commitInstallLocked` (Fase A3).
 pub const PreparedInstall = union(enum) {
     content: struct {
         source: GuiAppState.Source = .none,
@@ -717,10 +726,13 @@ fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_p
 }
 
 /// UNICO punto di commit dello stato del contenuto in `GuiAppState.Shared`
-/// (Fase A3): infallibile (nessuna allocazione di buffer, nessun I/O/rete sotto
-/// lock). Usato da file, cache di prefetch, messaggi, stream YouTube e riapertura
-/// video. Le risorse non consumate (es. generazione superata) vanno liberate dal
-/// chiamante con `install.deinit(state)` FUORI da `shared.mutex`.
+/// (Fase A3): nessuna allocazione di buffer né I/O/rete sotto lock; infallibile
+/// per tutti i contenuti tranne l'upload GPU delle mesh, che in caso di errore
+/// ritorna `.failed` (con `is_mesh = false`, `loading = false` e percorso nuovo
+/// già installato, come su `main`). Usato da file, cache di prefetch, messaggi,
+/// stream YouTube e riapertura video. Le risorse non consumate (es. generazione
+/// superata) vanno liberate dal chiamante con `install.deinit(state)` FUORI da
+/// `shared.mutex`.
 pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: ?u32, release_pdf_out: *bool) CommitResult {
     switch (install.*) {
         .video_reopen => |*r| {
@@ -816,31 +828,38 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                     c.stage = null;
                     state.shared.stage_opt = st;
                     const stage = &state.shared.stage_opt.?;
+                    var upload_err: ?anyerror = null;
                     if (native) {
                         state.renderer_mutex.lockUncancelable(state.io);
-                        const upload_ok = if (gui_state_mod.ensureRendererLocked(state)) blk: {
-                            state.renderer.setMesh(stage.buffer.ptr, stage.vertex_bytes, @intCast(stage.index_bytes / @sizeOf(u32))) catch |e| {
-                                std.debug.print("zuer: upload mesh Vulkan fallito: {s}\n", .{@errorName(e)});
-                                break :blk false;
-                            };
-                            state.renderer.setMeshMaterials(&m) catch |e| {
-                                std.debug.print("zuer: upload materiali Vulkan fallito: {s}\n", .{@errorName(e)});
-                                break :blk false;
-                            };
-                            break :blk true;
-                        } else false;
-                        state.renderer_mutex.unlock(state.io);
-                        if (!upload_ok) {
-                            state.shared.is_mesh = false;
+                        defer state.renderer_mutex.unlock(state.io);
+                        if (!gui_state_mod.ensureRendererLocked(state)) {
+                            upload_err = error.RendererInit;
                         } else {
-                            freeMeshCpuData(state);
+                            state.renderer.setMesh(stage.buffer.ptr, stage.vertex_bytes, @intCast(stage.index_bytes / @sizeOf(u32))) catch |e| {
+                                upload_err = e;
+                            };
+                            if (upload_err == null) {
+                                state.renderer.setMeshMaterials(&m) catch |e| {
+                                    upload_err = e;
+                                };
+                            }
+                            if (upload_err == null) freeMeshCpuData(state);
                         }
+                    }
+                    if (upload_err) |err| {
+                        state.shared.is_mesh = false;
+                        state.shared.loading = false;
+                        state.shared.file_changed = true;
+                        return .{ .failed = err };
                     }
                     state.shared.mesh_center = m.center;
                     state.shared.mesh_max_size = @max(m.bbox_max[0] - m.bbox_min[0], @max(m.bbox_max[1] - m.bbox_min[1], m.bbox_max[2] - m.bbox_min[2]));
                     state.shared.mesh_material = .{ .base_color = m.base_color, .metallic = m.metallic, .roughness = m.roughness };
                 } else {
                     state.shared.is_mesh = false;
+                    state.shared.loading = false;
+                    state.shared.file_changed = true;
+                    return .{ .failed = error.StageFailed };
                 }
                 state.shared.voxel_mode = false;
                 state.shared.voxel_dim = 0;
@@ -943,8 +962,8 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
     return .committed;
 }
 
-/// Acquisisce `shared.mutex`, esegue il commit infallibile, rilascia il lock e
-/// poi (fuori lock) libera eventuali risorse non consumate e la cache PDF.
+/// Acquisisce `shared.mutex`, esegue il commit, rilascia il lock e poi (fuori
+/// lock) libera eventuali risorse non consumate e la cache PDF.
 pub fn commitInstall(state: *GuiAppState, install_in: PreparedInstall, gen: ?u32) CommitResult {
     var install = install_in;
     var release_pdf = false;
@@ -960,7 +979,8 @@ pub fn commitInstall(state: *GuiAppState, install_in: PreparedInstall, gen: ?u32
 
 /// Installa un contenuto decodificato (file, cache di prefetch o messaggio):
 /// prepara fuori dal lock (`prepareFileInstall`, fallibile) e poi esegue il
-/// commit infallibile sotto `shared.mutex` (`commitInstall`).
+/// commit sotto `shared.mutex` (`commitInstall`), propagando eventuali errori
+/// di upload GPU delle mesh affinché il chiamante possa gestire `showApplyFailure`.
 pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_in: Prepared, new_path: []const u8, gen: ?u32) !void {
     const inst = prepareFileInstall(state, new_decoded, pre_in, new_path) catch |e| {
         state.shared.mutex.lockUncancelable(state.io);
@@ -971,7 +991,10 @@ pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_i
         state.shared.mutex.unlock(state.io);
         return e;
     };
-    _ = commitInstall(state, inst, gen);
+    switch (commitInstall(state, inst, gen)) {
+        .committed, .superseded, .skipped => {},
+        .failed => |err| return err,
+    }
 }
 
 /// Un MIDI non si è aperto nel player: il motivo più comune è il SoundFont.
