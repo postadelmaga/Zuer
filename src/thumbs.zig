@@ -289,7 +289,7 @@ const thumb_header_len: usize = 12;
 /// Dimensione della voce più grande possibile: header + miniatura `thumb_max`².
 const thumb_file_max: usize = thumb_header_len + thumb_max * thumb_max * 4;
 /// Vedi `thumbCacheName`: entra nel nome del file di cache.
-const thumb_pixels_rev: u8 = 2;
+const thumb_pixels_rev: u8 = 3;
 
 /// Formati da cui il plugin immagini legge un profilo ICC o i codici CICP
 /// (src/decoders/icc.zig).
@@ -315,9 +315,10 @@ fn thumbCacheName(gpa: std.mem.Allocator, real_dir: []const u8, name: []const u8
     var h = std.hash.Wyhash.init(0x7a756572); // "zuer"
     // Revisione dei pixel delle immagini con profilo colore possibile: cambia
     // quando il decode dà colori diversi a parità di file, così le miniature
-    // vecchie non restano in cache. 2 = profili ICC e CICP applicati (prima le
-    // immagini ProPhoto/Adobe RGB/P3 uscivano coi colori grezzi). Solo per questi formati:
-    // le miniature di video, PDF e documenti (costose) restano valide.
+    // vecchie non restano in cache. 2 = profili ICC e CICP SDR applicati (prima
+    // le immagini ProPhoto/Adobe RGB/P3 uscivano coi colori grezzi); 3 = HDR PQ
+    // e HLG mappati in sRGB. Solo per questi formati: le miniature di video,
+    // PDF e documenti (costose) restano valide.
     if (iccFormat(name)) h.update(&.{thumb_pixels_rev});
     h.update(real_dir);
     h.update("/");

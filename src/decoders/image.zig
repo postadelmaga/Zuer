@@ -114,10 +114,11 @@ pub fn decodeWithMax(path: []const u8, file_bytes: []const u8, filename: []const
     }
     if (last_err == error.ImageTooLarge or last_err == error.OutOfMemory) return errResult(allocator, last_err, null);
 
-    if (decodeSystem(file_bytes, filename, max_dim, allocator)) |img| {
-        // ImageIO disegna in un contesto DeviceRGB: CoreGraphics ha già applicato
-        // il profilo. WIC restituisce i valori del file come sono.
-        return .{ .image = if (comptime is_macos) img else toSrgb(img, file_bytes, filename, allocator) };
+    if (decodeSystem(file_bytes, filename, max_dim, allocator)) |sys| {
+        // ImageIO su macOS converte già verso sRGB (`kCGColorSpaceSRGB`). Su
+        // Windows WIC consegna di solito i valori del file; se il frame nativo è
+        // float scRGB, `IWICFormatConverter` ha già prodotto sRGB (`color_managed`).
+        return .{ .image = if (sys.color_managed) sys.img else toSrgb(sys.img, file_bytes, filename, allocator) };
     } else |e| {
         if (e == error.ImageTooLarge or e == error.OutOfMemory) return errResult(allocator, e, null);
     }
@@ -133,10 +134,12 @@ pub fn decodeWithMax(path: []const u8, file_bytes: []const u8, filename: []const
         return errResult(allocator, last_err, null);
     }
     // Formati rari (TIFF, HEIC, JPEG XL, RAW…): ImageMagick, ma solo per ciò che
-    // riconosciamo noi e con il coder imposto (vedi `magickCoder`).
+    // riconosciamo noi e con il coder imposto (vedi `magickCoder`). Per HEIC/AVIF
+    // HDR (PQ/HLG) chiediamo 16 bit e mappiamo i toni subito, prima di ridurre a 8 bit.
     const coder = magickCoder(file_bytes, filename) orelse return errResult(allocator, last_err, null);
-    if (decodeWithImageMagick(path, coder, filename, max_dim, allocator)) |img| {
-        return .{ .image = toSrgb(img, file_bytes, filename, allocator) };
+    const hdr_cicp: ?icc.Cicp = if (icc.cicp(file_bytes)) |c| (if (icc.isHdr(c)) c else null) else null;
+    if (decodeWithImageMagick(path, coder, filename, max_dim, hdr_cicp, allocator)) |img| {
+        return .{ .image = if (hdr_cicp != null) img else toSrgb(img, file_bytes, filename, allocator) };
     } else |im_err| {
         return errResult(allocator, last_err, im_err);
     }
@@ -163,6 +166,12 @@ fn toSrgb(img: ImageData, file_bytes: []const u8, filename: []const u8, allocato
     defer if (emb) |e| e.deinit(allocator);
     const nclx = if (emb == null) icc.cicp(file_bytes) else null;
     if (emb == null and nclx == null) return img;
+    if (nclx) |c| if (icc.isHdr(c)) {
+        const hdr = allocator.create(icc.HdrTransform) catch return img;
+        defer allocator.destroy(hdr);
+        if (hdr.init(c)) hdr.apply8(@constCast(img.pixels));
+        return img;
+    };
     const t = allocator.create(icc.Transform) catch return img;
     defer allocator.destroy(t);
     const ok = if (emb) |e| icc.init(t, e.data) else icc.initCicp(t, nclx.?);
@@ -246,7 +255,7 @@ extern fn zuer_img_free(p: ?*anyopaque) void;
 extern fn zuer_webp_decode(data: [*]const u8, len: usize, max_pixels: c_int, out: *?[*]u8, w: *c_int, h: *c_int, ch: *c_int) c_int;
 extern fn zuer_svg_rgba(data: [*:0]u8, max_dim: c_int, out: *?[*]u8, w: *c_int, h: *c_int) c_int;
 const wic = if (is_windows) struct {
-    extern fn zuer_wic_rgba(data: [*]const u8, len: usize, max_pixels: c_int, out: *?[*]u8, w: *c_int, h: *c_int) c_int;
+    extern fn zuer_wic_rgba(data: [*]const u8, len: usize, max_pixels: c_int, is_heif: c_int, is_tiff: c_int, out: *?[*]u8, w: *c_int, h: *c_int, already_srgb: *c_int) c_int;
 } else struct {};
 const imageio = if (is_macos) @import("image_imageio.zig") else struct {};
 
@@ -311,18 +320,23 @@ fn decodeSvgNano(file_bytes: []const u8, filename: []const u8, max_dim: usize, a
     return finishC(rc, px, w, h, filename, dim, allocator);
 }
 
+const SystemImage = struct { img: ImageData, color_managed: bool };
+
 /// Codec di sistema: ImageIO (macOS) o WIC (Windows). Altrove non c'è.
-fn decodeSystem(file_bytes: []const u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
+fn decodeSystem(file_bytes: []const u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !SystemImage {
     if (comptime is_windows) {
         var px: ?[*]u8 = null;
         var w: c_int = 0;
         var h: c_int = 0;
-        const rc = wic.zuer_wic_rgba(file_bytes.ptr, file_bytes.len, @intCast(max_source_pixels), &px, &w, &h);
-        return finishC(rc, px, w, h, filename, max_dim, allocator);
+        var already_srgb: c_int = 0;
+        const is_heif: c_int = if (isoBrand(file_bytes) != null) 1 else 0;
+        const is_tiff: c_int = if (icc.isTiff(file_bytes)) 1 else 0;
+        const rc = wic.zuer_wic_rgba(file_bytes.ptr, file_bytes.len, @intCast(max_source_pixels), is_heif, is_tiff, &px, &w, &h, &already_srgb);
+        return .{ .img = try finishC(rc, px, w, h, filename, max_dim, allocator), .color_managed = already_srgb != 0 };
     } else if (comptime is_macos) {
         const r = try imageio.decode(allocator, file_bytes, max_dim, max_source_pixels);
         defer allocator.free(r.rgba);
-        return resizeToFit(r.rgba.ptr, 4, r.width, r.height, 1, filename, max_dim, allocator);
+        return .{ .img = try resizeToFit(r.rgba.ptr, 4, r.width, r.height, 1, filename, max_dim, allocator), .color_managed = true };
     } else return error.UnsupportedImageFormat;
 }
 
@@ -578,12 +592,13 @@ fn ppmToken(bytes: []const u8, pos: *usize) ![]const u8 {
     return bytes[start..pos.*];
 }
 
-fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
+fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const u8, max_dim: usize, hdr_cicp: ?icc.Cicp, allocator: std.mem.Allocator) !ImageData {
     // Coder imposto (vedi `magickCoder`) + path assoluto + selettore `[0]`
     // esplicito. Un solo processo (`convert … -resize WxH> ppm:-`) sostituisce
     // la vecchia coppia `identify` + `convert … rgb:-`: il `>` riduce solo se
     // l'immagine supera `max_dim` mantenendo le proporzioni e l'header P6 porta
-    // direttamente larghezza e altezza reali.
+    // direttamente larghezza e altezza reali. Per PQ/HLG chiediamo 16 bit così
+    // la curva PQ non schiaccia le ombre prima della mappatura dei toni.
     const abs_path = try absPath(allocator, path);
     defer allocator.free(abs_path);
     const first_frame = try std.fmt.allocPrint(allocator, "{s}:{s}[0]", .{ coder, abs_path });
@@ -591,10 +606,11 @@ fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const 
 
     var resize_buf: [32]u8 = undefined;
     const resize_str = try std.fmt.bufPrint(&resize_buf, "{d}x{d}>", .{ max_dim, max_dim });
+    const depth_arg = if (hdr_cicp != null) "16" else "8";
 
     // `ppm:-` scarta l'alpha: senza flatten esplicito il trasparente diventa
     // nero. Stesso sfondo bianco del percorso rsvg.
-    var convert_result = try decoder.runCapture(allocator, &.{ "convert", first_frame, "-background", "white", "-alpha", "remove", "-depth", "8", "-resize", resize_str, "ppm:-" });
+    var convert_result = try decoder.runCapture(allocator, &.{ "convert", first_frame, "-background", "white", "-alpha", "remove", "-depth", depth_arg, "-resize", resize_str, "ppm:-" });
     defer convert_result.deinit(allocator);
     if (convert_result.exit_code != 0) return error.ConvertProcessFailed;
 
@@ -604,16 +620,25 @@ fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const 
     const width = std.fmt.parseInt(usize, try ppmToken(convert_result.stdout, &pos), 10) catch return error.InvalidImageMetadata;
     const height = std.fmt.parseInt(usize, try ppmToken(convert_result.stdout, &pos), 10) catch return error.InvalidImageMetadata;
     const maxval = std.fmt.parseInt(usize, try ppmToken(convert_result.stdout, &pos), 10) catch return error.InvalidImageMetadata;
-    if (maxval != 255 or width == 0 or height == 0) return error.EmptyResizedImage;
+    const want_maxval: usize = if (hdr_cicp != null) 65535 else 255;
+    if (maxval != want_maxval or width == 0 or height == 0) return error.EmptyResizedImage;
     if (width * height > max_source_pixels) return error.ImageTooLarge;
     pos += 1; // un solo byte di whitespace dopo maxval separa header e pixel
-    const expected_bytes = width * height * 3;
+    const bytes_per_px: usize = if (hdr_cicp != null) 6 else 3;
+    const expected_bytes = width * height * bytes_per_px;
     if (pos > convert_result.stdout.len or convert_result.stdout.len - pos < expected_bytes) return error.IncompleteImagePixels;
 
     const name = try allocator.dupe(u8, filename);
     errdefer allocator.free(name);
 
-    const pixels = try allocator.dupe(u8, convert_result.stdout[pos .. pos + expected_bytes]);
+    const pixels = if (hdr_cicp) |c| blk: {
+        const hdr = try allocator.create(icc.HdrTransform);
+        defer allocator.destroy(hdr);
+        if (!hdr.init(c)) return error.InvalidImageMetadata;
+        const out = try allocator.alloc(u8, width * height * 3);
+        hdr.apply16BeTo8(convert_result.stdout[pos .. pos + expected_bytes], out);
+        break :blk out;
+    } else try allocator.dupe(u8, convert_result.stdout[pos .. pos + expected_bytes]);
 
     return .{
         .width = width,

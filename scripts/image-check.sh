@@ -17,6 +17,8 @@ case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) OS=windows ;;
   *) OS=linux ;;
 esac
+DARLING=0
+if [[ $OS == macos && -d /Volumes/SystemRoot ]]; then DARLING=1; fi
 W() { if [[ $OS == windows ]]; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
 PY=python3; command -v python3 >/dev/null || PY=python
 FAIL=0
@@ -63,28 +65,41 @@ must pixel "$(W "$IMG/orient3.jpg")" 0.2 0.5 0 0 255        # 180°: blu a sinis
 # valori grezzi il rosso sbaglierebbe di 60-70; convertiti due volte (se un codec
 # di sistema convertisse già) il verde di 30. Per questo la tolleranza è ±12, non
 # ±48 (i file con perdita scartano da lcms al più di 7).
-for f in prophoto.tiff prophoto.png prophoto.jpg prophoto.webp; do
-  # Su macOS il TIFF passa da ImageIO, che converte da sé verso DeviceRGB (non
-  # per forza sRGB): lì si controlla solo che si apra.
-  if [[ $OS == macos && $f == *.tiff ]]; then must doc "$(W "$IMG/$f")"; continue; fi
+for f in prophoto.tiff prophoto-float.tiff prophoto.png prophoto.jpg prophoto.webp; do
+  # Sotto Darling CoreGraphics/Onyx2D non applica i profili ICC ai TIFF: lì si
+  # controlla solo l'apertura. Su macOS vero ImageIO disegna in kCGColorSpaceSRGB
+  # e deve rispettare i valori sRGB (±12) come Linux e Windows (#24).
+  if [[ $DARLING == 1 && $f == *.tiff ]]; then must doc "$(W "$IMG/$f")"; continue; fi
   must pixel "$(W "$IMG/$f")" 0.25 0.5 0 169 208 12
   must pixel "$(W "$IMG/$f")" 0.75 0.5 0 180 45 12
 done
 # HEIC e AVIF (4:2:0, con perdita): lo stesso ProPhoto come profilo, e un Display
 # P3 dichiarato coi codici CICP (nclx 12/13/6) invece che con un profilo, metà
 # sinistra 90,200,60, destra 60,160,230 (attesi da lcms con un profilo P3
-# equivalente; coi valori grezzi il rosso sbaglierebbe di 60-90). Su macOS li
-# decodifica ImageIO, che converte da sé: si controlla solo che si aprano.
+# equivalente; coi valori grezzi il rosso sbaglierebbe di 60-90). Su macOS vero
+# ImageIO converte in kCGColorSpaceSRGB; su Windows senza le estensioni dello
+# Store restano opzionali.
 heif_check() {
   local f=$1; shift
   case $OS in
-    macos) must doc "$(W "$IMG/$f")"; return ;;
+    macos) if [[ $DARLING == 1 ]]; then must doc "$(W "$IMG/$f")"; return; fi ;;
     windows) if ! run doc "$(W "$IMG/$f")" >/dev/null; then optional "$IMG/$f"; return; fi ;;
   esac
   while (($#)); do must pixel "$(W "$IMG/$f")" "$1" "$2" "$3" "$4" "$5" 12; shift 5; done
 }
 for f in prophoto.heic prophoto.avif; do heif_check $f 0.25 0.5 0 169 208 0.75 0.5 0 180 45; done
 for f in p3.heic p3.avif; do heif_check $f 0.25 0.5 0 203 7 0.75 0.5 0 163 236; done
+# HDR 10 bit (BT.2020 PQ e HLG): mappatura dei toni BT.2390 / BT.2408 (203 nit).
+# Senza mappatura pq.avif resterebbe grigio slavato (148,148,148 a sinistra) e
+# hlg.avif a 191,191,191 invece del bianco diffuso 229. Su macOS ImageIO usa la
+# propria curva di tone mapping Apple: lì si controlla l'apertura.
+if [[ $OS == macos ]]; then
+  must doc "$(W "$IMG/pq.avif")"
+  must doc "$(W "$IMG/hlg.avif")"
+else
+  heif_check pq.avif 0.25 0.5 229 229 229 0.75 0.5 220 94 33
+  heif_check hlg.avif 0.25 0.5 229 229 229 0.75 0.5 137 137 137
+fi
 # PSD (risorsa 1039, decodificato da stb ovunque): lo stesso ProPhoto. PNG col
 # chunk cICP (Display P3, 12/13/0), che vale più di un eventuale iCCP. JPEG in
 # scala di grigi con profilo GRAY a curva lineare: 32 → 99, 128 → 188 (lcms);

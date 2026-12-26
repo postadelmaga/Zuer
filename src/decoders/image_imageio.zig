@@ -55,7 +55,15 @@ const Thumb = struct {
     kCGImageSourceThumbnailMaxPixelSize: *const CFTypeRef,
 };
 
-const Api = struct { core: Core, thumb: ?Thumb };
+/// Spazio colore sRGB esplicito: preferito a `DeviceRGB` così su macOS
+/// CoreGraphics converte verso sRGB definito (uguale a Linux e Windows) invece
+/// che verso lo spazio del dispositivo. Facoltativo per tollerare runtime parziali.
+const Srgb = struct {
+    CGColorSpaceCreateWithName: *const fn (CFTypeRef) callconv(.c) CFTypeRef,
+    kCGColorSpaceSRGB: *const CFTypeRef,
+};
+
+const Api = struct { core: Core, thumb: ?Thumb, srgb: ?Srgb };
 
 const kCFNumberSInt64Type: isize = 4;
 
@@ -80,6 +88,7 @@ fn getApi() !*const Api {
     api = .{
         .core = lookupAll(Core, &handles) orelse return error.ImageIoUnavailable,
         .thumb = lookupAll(Thumb, &handles),
+        .srgb = lookupAll(Srgb, &handles),
     };
     api_failed = false;
     return &api.?;
@@ -134,7 +143,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, max_dim: usize, max_pix
 
     const rgba = try gpa.alloc(u8, w * h * 4);
     errdefer gpa.free(rgba);
-    const cs = a.CGColorSpaceCreateDeviceRGB() orelse return error.ImageIoFailed;
+    const cs = (if (api_.srgb) |*s| s.CGColorSpaceCreateWithName(s.kCGColorSpaceSRGB.*) else null) orelse
+        a.CGColorSpaceCreateDeviceRGB() orelse return error.ImageIoFailed;
     defer a.CGColorSpaceRelease(cs);
     const ctx = a.CGBitmapContextCreate(rgba.ptr, w, h, 8, w * 4, cs, kCGImageAlphaPremultipliedLast) orelse
         return error.ImageIoFailed;

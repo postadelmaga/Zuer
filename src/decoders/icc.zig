@@ -4,9 +4,10 @@
 //! fanno i visualizzatori con la gestione del colore. Senza conversione
 //! un'immagine ProPhoto mostrata come sRGB ha colori spenti e falsati. HEIF, AVIF
 //! e PNG possono dichiarare il colore anche coi codici CICP di ITU-T H.273 (box
-//! `nclx`, chunk `cICP`) invece che con un profilo. Puro Zig, senza
-//! lcms: i profili a tabelle (solo A2B0), quelli non RGB, l'HDR (PQ, HLG) e i
-//! colori già sRGB restano senza conversione, come prima.
+//! `nclx`, chunk `cICP`) invece che con un profilo, inclusi i segnali HDR (PQ e
+//! HLG, mappati in sRGB secondo ITU-R BT.2390 / BT.2408 a 203 nit). Puro Zig,
+//! senza lcms: i profili a tabelle (solo A2B0), quelli non RGB e i colori già
+//! sRGB restano senza conversione, come prima.
 
 const std = @import("std");
 
@@ -178,8 +179,8 @@ fn rgbToXyz(xy: [4][2]f64) ?[3][3]f64 {
     return p;
 }
 
-/// Come `init`, per un colore CICP. false (e `t` indefinito) se è già sRGB o non
-/// è gestito.
+/// Come `init`, per un colore CICP SDR. false (e `t` indefinito) se è già sRGB,
+/// HDR (vedi `HdrTransform`) o non è gestito.
 pub fn initCicp(t: *Transform, c: Cicp) bool {
     const prim = cicpPrimaries(c.primaries) orelse return false;
     const curve = cicpCurve(c.transfer) orelse return false;
@@ -187,6 +188,235 @@ pub fn initCicp(t: *Transform, c: Cicp) bool {
     // Bianco D65 da tutte e due le parti: niente adattamento cromatico.
     return build(t, rgbToXyz(prim) orelse return false, rgbToXyz(srgb_xy) orelse return false, @splat(curve));
 }
+
+// ── HDR CICP (PQ / HLG → sRGB, ITU-R BT.2390 + BT.2408) ─────────────────────
+
+/// Voci delle tabelle HDR (12 bit + estremo superiore): copre con margine 4× i
+/// campioni a 10 bit di HEIC/AVIF e interpola linearmente quelli a 16 bit.
+const hdr_lut_n = 4097;
+/// Luminanza di riferimento del bianco diffuso SDR (ITU-R BT.2408, nit;
+/// `PL_COLOR_SDR_WHITE = 203.0f` in libplacebo 7.387.0, `colorspace.h:307`).
+const hdr_sdr_white_nits: f64 = 203.0;
+/// Picco di riferimento assunto senza metadati `mdcv`/`clli` (nit): per HLG è
+/// lo schermo di riferimento nominale da 1000 nit (ITU-R BT.2100 / BT.2408;
+/// `PL_COLOR_HLG_PEAK = 1000.0f` in libplacebo 7.387.0, `colorspace.h:336`);
+/// per PQ senza metadati è una scelta di Zuer (comprime le alte luci fino a
+/// 1000 nit verso i 203 nit SDR).
+const hdr_peak_nits: f64 = 1000.0;
+
+// Costanti SMPTE ST 2084 (PQ).
+const pq_m1: f64 = 2610.0 / 16384.0;
+const pq_m2: f64 = (2523.0 / 4096.0) * 128.0;
+const pq_c1: f64 = 3424.0 / 4096.0;
+const pq_c2: f64 = (2413.0 / 4096.0) * 32.0;
+const pq_c3: f64 = (2392.0 / 4096.0) * 32.0;
+
+// Costanti ARIB STD-B67 / ITU-R BT.2100 (HLG).
+const hlg_a: f64 = 0.17883277;
+const hlg_b: f64 = 1.0 - 4.0 * hlg_a;
+const hlg_c: f64 = 0.5 - hlg_a * @log(4.0 * hlg_a);
+
+/// PQ EOTF: segnale in [0, 1] → luminanza normalizzata [0, 1] (= 10000 nit).
+fn pqEotf(e: f64) f64 {
+    if (e <= 0) return 0;
+    if (e >= 1) return 1;
+    const p = std.math.pow(f64, e, 1.0 / pq_m2);
+    const num = @max(p - pq_c1, 0.0);
+    const den = pq_c2 - pq_c3 * p;
+    if (den <= 0) return 1;
+    return std.math.pow(f64, num / den, 1.0 / pq_m1);
+}
+
+/// PQ OETF inversa (luminanza normalizzata [0, 1] → segnale PQ [0, 1]).
+fn pqOetf(y: f64) f64 {
+    if (y <= 0) return 0;
+    if (y >= 1) return 1;
+    const ym1 = std.math.pow(f64, y, pq_m1);
+    return std.math.pow(f64, (pq_c1 + pq_c2 * ym1) / (1.0 + pq_c3 * ym1), pq_m2);
+}
+
+/// HLG OETF inversa: segnale in [0, 1] → luce di scena lineare in [0, 1].
+fn hlgInvOetf(e: f64) f64 {
+    if (e <= 0) return 0;
+    if (e <= 0.5) return (e * e) / 3.0;
+    return (@exp((e - hlg_c) / hlg_a) + hlg_b) / 12.0;
+}
+
+/// Curva EETF di ITU-R BT.2390: luminanza in ingresso (nit) → luminanza
+/// compressa verso il bersaglio SDR (`hdr_sdr_white_nits` = 203 nit) partendo
+/// da un picco `hdr_peak_nits` (1000 nit). Sotto il ginocchio `ks` è identità.
+fn bt2390OutNits(in_nits: f64) f64 {
+    if (in_nits <= 0) return 0;
+    const e_lw = pqOetf(hdr_peak_nits / 10000.0);
+    const max_lum = pqOetf(hdr_sdr_white_nits / 10000.0) / e_lw;
+    const ks = 1.5 * max_lum - 0.5;
+    const e1 = @min(1.0, pqOetf(@min(in_nits, hdr_peak_nits) / 10000.0) / e_lw);
+    const e2 = if (e1 < ks) e1 else blk: {
+        const t = (e1 - ks) / (1.0 - ks);
+        const t2 = t * t;
+        const t3 = t2 * t;
+        break :blk (2.0 * t3 - 3.0 * t2 + 1.0) * ks +
+            (t3 - 2.0 * t2 + t) * (1.0 - ks) +
+            (-2.0 * t3 + 3.0 * t2) * max_lum;
+    };
+    return pqEotf(e2 * e_lw) * 10000.0;
+}
+
+/// Vero se `c` dichiara un trasferimento HDR gestito (PQ = 16, HLG = 18) con
+/// primari noti: il decoder può chiedere 16 bit al codec (es. ImageMagick) e
+/// applicare `HdrTransform`.
+pub fn isHdr(c: Cicp) bool {
+    return (c.transfer == 16 or c.transfer == 18) and cicpPrimaries(c.primaries) != null;
+}
+
+/// Mappatura dei toni HDR (PQ o HLG) verso sRGB 8 bit. Grande (~49 KB): allocare
+/// sullo heap come `Transform`.
+pub const HdrTransform = struct {
+    is_hlg: bool,
+    /// Lineare nei primari sorgente → lineare sRGB (stesso bianco D65).
+    m: [3][3]f32,
+    /// Pesi di luminanza Y dei primari sorgente (per l'OOTF di HLG).
+    luma_w: [3]f32,
+    /// PQ: codice → nit in [0, 10000]. HLG: codice → luce di scena [0, 1].
+    lin_lut: [hdr_lut_n]f32,
+    /// PQ: codice di max(R,G,B) → fattore `out_sdr / in_nits`.
+    /// HLG: `(m_nits - ks_nits) / (peak - ks_nits)` → fattore `out_sdr / m_nits`.
+    gain_lut: [hdr_lut_n]f32,
+    /// Inizio del ginocchio BT.2390 in nit (~75,5 nit).
+    ks_nits: f32,
+    enc: [enc_n]u8,
+
+    pub fn init(t: *HdrTransform, c: Cicp) bool {
+        if (c.transfer != 16 and c.transfer != 18) return false;
+        const prim = cicpPrimaries(c.primaries) orelse return false;
+        const pm = rgbToXyz(prim) orelse return false;
+        const sm = rgbToXyz(srgb_xy) orelse return false;
+        const si = invert(sm) orelse return false;
+
+        t.is_hlg = (c.transfer == 18);
+        for (0..3) |row| for (0..3) |col| {
+            var s: f64 = 0;
+            for (0..3) |k| s += si[row][k] * pm[k][col];
+            t.m[row][col] = @floatCast(s);
+        };
+        t.luma_w = .{ @floatCast(pm[1][0]), @floatCast(pm[1][1]), @floatCast(pm[1][2]) };
+
+        const e_lw = pqOetf(hdr_peak_nits / 10000.0);
+        const max_lum = pqOetf(hdr_sdr_white_nits / 10000.0) / e_lw;
+        const ks = 1.5 * max_lum - 0.5;
+        const ks_n = pqEotf(ks * e_lw) * 10000.0;
+        t.ks_nits = @floatCast(ks_n);
+
+        for (0..hdr_lut_n) |i| {
+            const x = @as(f64, @floatFromInt(i)) / @as(f64, hdr_lut_n - 1);
+            if (!t.is_hlg) {
+                const nits = pqEotf(x) * 10000.0;
+                t.lin_lut[i] = @floatCast(nits);
+                t.gain_lut[i] = if (nits > 0) @floatCast((bt2390OutNits(nits) / hdr_sdr_white_nits) / nits) else 0;
+            } else {
+                t.lin_lut[i] = @floatCast(hlgInvOetf(x));
+                const nits = ks_n + x * (hdr_peak_nits - ks_n);
+                t.gain_lut[i] = @floatCast((bt2390OutNits(nits) / hdr_sdr_white_nits) / nits);
+            }
+        }
+        for (&t.enc, 0..) |*e, j| {
+            const x = @as(f64, @floatFromInt(j)) / (enc_n - 1);
+            e.* = @intFromFloat(@round(std.math.clamp(linearToSrgb(x), 0, 1) * 255));
+        }
+        return true;
+    }
+
+    inline fn lookupU16(lut: *const [hdr_lut_n]f32, v: u16) f32 {
+        // 65535 → 4096 esattamente: `pos = v * 4096 / 65535`.
+        const pos = @as(f32, @floatFromInt(v)) * (@as(f32, hdr_lut_n - 1) / 65535.0);
+        const idx: usize = @min(@as(usize, @intFromFloat(pos)), hdr_lut_n - 2);
+        const frac = pos - @as(f32, @floatFromInt(idx));
+        return lut[idx] + (lut[idx + 1] - lut[idx]) * frac;
+    }
+
+    inline fn mapPixel(t: *const HdrTransform, r16: u16, g16: u16, b16: u16) [3]u8 {
+        var r_sdr: f32 = undefined;
+        var g_sdr: f32 = undefined;
+        var b_sdr: f32 = undefined;
+        if (!t.is_hlg) {
+            // PQ: EOTF monotona → max(EOTF(c)) = EOTF(max(c)), zero pow nel loop.
+            const rn = lookupU16(&t.lin_lut, r16);
+            const gn = lookupU16(&t.lin_lut, g16);
+            const bn = lookupU16(&t.lin_lut, b16);
+            const m16 = @max(r16, @max(g16, b16));
+            const gain = lookupU16(&t.gain_lut, m16);
+            r_sdr = rn * gain;
+            g_sdr = gn * gain;
+            b_sdr = bn * gain;
+        } else {
+            // HLG: OETF inversa → OOTF BT.2100 (1000 nit, γ = 1,2) → EETF BT.2390.
+            // Con γ = 1,2 a 1000 nit il segnale al 75% cade a ~203 nit (BT.2408).
+            const rs = lookupU16(&t.lin_lut, r16);
+            const gs = lookupU16(&t.lin_lut, g16);
+            const bs = lookupU16(&t.lin_lut, b16);
+            const ys = t.luma_w[0] * rs + t.luma_w[1] * gs + t.luma_w[2] * bs;
+            if (ys <= 0) {
+                return .{ 0, 0, 0 };
+            }
+            const ootf: f32 = @as(f32, @floatCast(hdr_peak_nits)) * std.math.pow(f32, ys, 0.2);
+            const rn = rs * ootf;
+            const gn = gs * ootf;
+            const bn = bs * ootf;
+            const m_nits = @max(rn, @max(gn, bn));
+            const gain: f32 = if (m_nits <= t.ks_nits)
+                @as(f32, @floatCast(1.0 / hdr_sdr_white_nits))
+            else if (m_nits >= @as(f32, @floatCast(hdr_peak_nits)))
+                1.0 / m_nits
+            else blk: {
+                const u = (m_nits - t.ks_nits) / (@as(f32, @floatCast(hdr_peak_nits)) - t.ks_nits);
+                const pos = u * @as(f32, hdr_lut_n - 1);
+                const idx: usize = @min(@as(usize, @intFromFloat(pos)), hdr_lut_n - 2);
+                const frac = pos - @as(f32, @floatFromInt(idx));
+                break :blk t.gain_lut[idx] + (t.gain_lut[idx + 1] - t.gain_lut[idx]) * frac;
+            };
+            r_sdr = rn * gain;
+            g_sdr = gn * gain;
+            b_sdr = bn * gain;
+        }
+        const m = t.m;
+        var out: [3]u8 = undefined;
+        inline for (0..3) |c| {
+            const lin = m[c][0] * r_sdr + m[c][1] * g_sdr + m[c][2] * b_sdr;
+            const clamped = std.math.clamp(lin, 0.0, 1.0);
+            const idx: usize = @intFromFloat(@round(clamped * @as(f32, enc_n - 1)));
+            out[c] = t.enc[idx];
+        }
+        return out;
+    }
+
+    /// Converte pixel RGB a 16 bit big-endian (come PPM P6 a 65535) in RGB sRGB
+    /// a 8 bit. `out_rgb8.len` deve essere almeno `(rgb16_be.len / 6) * 3`.
+    pub fn apply16BeTo8(t: *const HdrTransform, rgb16_be: []const u8, out_rgb8: []u8) void {
+        @setRuntimeSafety(false);
+        const n_px = @min(rgb16_be.len / 6, out_rgb8.len / 3);
+        var p: usize = 0;
+        while (p < n_px) : (p += 1) {
+            const src = p * 6;
+            const r16 = std.mem.readInt(u16, rgb16_be[src..][0..2], .big);
+            const g16 = std.mem.readInt(u16, rgb16_be[src + 2 ..][0..2], .big);
+            const b16 = std.mem.readInt(u16, rgb16_be[src + 4 ..][0..2], .big);
+            out_rgb8[p * 3 ..][0..3].* = t.mapPixel(r16, g16, b16);
+        }
+    }
+
+    /// Ripiego a 8 bit sul posto (quando il codec non espone 16 bit, es. PNG
+    /// `cICP` o WIC).
+    pub fn apply8(t: *const HdrTransform, rgb8: []u8) void {
+        @setRuntimeSafety(false);
+        var i: usize = 0;
+        while (i + 3 <= rgb8.len) : (i += 3) {
+            const r16: u16 = (@as(u16, rgb8[i]) << 8) | rgb8[i];
+            const g16: u16 = (@as(u16, rgb8[i + 1]) << 8) | rgb8[i + 1];
+            const b16: u16 = (@as(u16, rgb8[i + 2]) << 8) | rgb8[i + 2];
+            rgb8[i..][0..3].* = t.mapPixel(r16, g16, b16);
+        }
+    }
+};
 
 // ── Lettura del profilo ──────────────────────────────────────────────────────
 
@@ -1063,11 +1293,12 @@ test "HEIF/AVIF: colore dell'immagine principale" {
     // Colore solo su un altro elemento e nessun riferimento: niente.
     const other = try testHeif(a, pitm1, "", props, "\x00\x00\x00\x00\x00\x00\x00\x02\x00\x02\x01\x03\x00\x01\x01\x01");
     try testing.expect(extract(a, other) == null and cicp(other) == null);
-    // HDR (BT.2020 PQ): letto, ma non convertito.
+    // HDR (BT.2020 PQ): letto, rifiutato da `initCicp` SDR ma gestito da `HdrTransform`.
     const pq = try testHeif(a, pitm1, "", props, "\x00\x00\x00\x00\x00\x00\x00\x01\x00\x01\x01\x04");
     const t = try a.create(Transform);
     try testing.expectEqual(Cicp{ .primaries = 9, .transfer = 16 }, cicp(pq).?);
     try testing.expect(!initCicp(t, cicp(pq).?));
+    try testing.expect(isHdr(cicp(pq).?));
 
     // `meta` con dimensione a 64 bit, `mdat` fino alla fine del file (dimensione 0).
     const meta_body = try std.mem.concat(a, u8, &.{
@@ -1280,4 +1511,78 @@ test "file troncati o corrotti: niente panic" {
             if (cicp(buf)) |c| if (initCicp(t, c)) t.apply(&px);
         }
     }
+}
+
+test "HDR CICP (PQ e HLG): mappatura BT.2390 / BT.2408 verso sRGB" {
+    const gpa = testing.allocator;
+    const hdr = try gpa.create(HdrTransform);
+    defer gpa.destroy(hdr);
+
+    // Solo PQ (16) e HLG (18) con primari noti sono HDR gestiti.
+    try testing.expect(isHdr(.{ .primaries = 9, .transfer = 16 }));
+    try testing.expect(isHdr(.{ .primaries = 9, .transfer = 18 }));
+    try testing.expect(isHdr(.{ .primaries = 12, .transfer = 16 }));
+    try testing.expect(!isHdr(.{ .primaries = 9, .transfer = 13 }));
+    try testing.expect(!isHdr(.{ .primaries = 99, .transfer = 16 }));
+
+    // PQ (BT.2020): nero = 0, grigio 18% (36,5 nit → 118), 100 nit (186),
+    // bianco diffuso 203 nit (229), picco 1000 nit (255), oltre 1000 nit (255).
+    try testing.expect(hdr.init(.{ .primaries = 9, .transfer = 16 }));
+    const pq_cases = [_]struct { nits: f64, want: u8 }{
+        .{ .nits = 0.0, .want = 0 },
+        .{ .nits = 10.0, .want = 63 },
+        .{ .nits = 36.5, .want = 118 },
+        .{ .nits = 100.0, .want = 186 },
+        .{ .nits = 203.0, .want = 229 },
+        .{ .nits = 400.0, .want = 250 },
+        .{ .nits = 1000.0, .want = 255 },
+        .{ .nits = 4000.0, .want = 255 },
+    };
+    var prev: u8 = 0;
+    for (pq_cases) |k| {
+        const v16: u16 = @intFromFloat(@round(pqOetf(k.nits / 10000.0) * 65535.0));
+        var in16: [6]u8 = undefined;
+        std.mem.writeInt(u16, in16[0..2], v16, .big);
+        std.mem.writeInt(u16, in16[2..4], v16, .big);
+        std.mem.writeInt(u16, in16[4..6], v16, .big);
+        var out8: [3]u8 = undefined;
+        hdr.apply16BeTo8(&in16, &out8);
+        for (out8) |c| try testing.expect(@abs(@as(i16, c) - k.want) <= 1);
+        try testing.expect(out8[0] >= prev);
+        prev = out8[0];
+
+        // Ripiego a 8 bit: coerente entro 2 livelli (quantizzazione a 8 bit).
+        var p8 = [3]u8{ @intCast(v16 >> 8), @intCast(v16 >> 8), @intCast(v16 >> 8) };
+        hdr.apply8(&p8);
+        try testing.expect(@abs(@as(i16, p8[0]) - k.want) <= 2);
+    }
+
+    // HLG (BT.2020): segnale 0 = 0, 50% ≈ 137, 75% (= 203 nit BT.2408) = 229, 100% = 255.
+    try testing.expect(hdr.init(.{ .primaries = 9, .transfer = 18 }));
+    const hlg_cases = [_]struct { sig: f64, want: u8 }{
+        .{ .sig = 0.0, .want = 0 },
+        .{ .sig = 0.25, .want = 61 },
+        .{ .sig = 0.50, .want = 137 },
+        .{ .sig = 0.75, .want = 229 },
+        .{ .sig = 1.0, .want = 255 },
+    };
+    prev = 0;
+    for (hlg_cases) |k| {
+        const v16: u16 = @intFromFloat(@round(k.sig * 65535.0));
+        var in16: [6]u8 = undefined;
+        std.mem.writeInt(u16, in16[0..2], v16, .big);
+        std.mem.writeInt(u16, in16[2..4], v16, .big);
+        std.mem.writeInt(u16, in16[4..6], v16, .big);
+        var out8: [3]u8 = undefined;
+        hdr.apply16BeTo8(&in16, &out8);
+        for (out8) |c| try testing.expect(@abs(@as(i16, c) - k.want) <= 1);
+        try testing.expect(out8[0] >= prev);
+        prev = out8[0];
+    }
+
+    // Rosso puro BT.2020 in HLG: canale rosso saturato, verde/blu a 0 (nessun NaN/clipping invertito).
+    var red16 = [6]u8{ 0xFF, 0xFF, 0, 0, 0, 0 };
+    var red8: [3]u8 = undefined;
+    hdr.apply16BeTo8(&red16, &red8);
+    try testing.expectEqual([3]u8{ 255, 0, 0 }, red8);
 }
