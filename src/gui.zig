@@ -1279,12 +1279,15 @@ fn renderWorker(
                     // mostra la mesh, e qui sopra restano solo label/overlay.
                     @memset(composited_rgba.*[0 .. @as(usize, cur_w) * cur_h * 4], 0);
                     if (!win.presentDmabuf(0, d.fd, d.width, d.height, d.stride, d.fourcc, d.modifier)) {
-                        // Compositor senza supporto linux-dmabuf/subcompositor:
-                        // niente piano da mostrare finché non arriva un frame CPU.
-                        // Rientrare sul path CPU per QUESTO frame userebbe `mr`
-                        // stantio — meglio riarmare e aspettare il prossimo giro
-                        // (in pratica non succede: dmabuf_capable già lo implica).
-                        std.debug.print("[gui] presentDmabuf rifiutato dal compositor\n", .{});
+                        // Il compositor ha rifiutato il piano dmabuf (modifier o
+                        // protocollo): disattiva il path dmabuf e forza il fallback
+                        // readback CPU al frame successivo.
+                        std.debug.print("[gui] presentDmabuf rifiutato dal compositor: fallback readback CPU\n", .{});
+                        state.renderer_mutex.lockUncancelable(state.io);
+                        if (state.renderer_ready) state.renderer.disableDmabuf();
+                        state.renderer_mutex.unlock(state.io);
+                        last_mesh_dmabuf = false;
+                        mesh_settle = true;
                     }
                 } else {
                     // Il readback appartiene al renderer (2 slot pipelined) e il

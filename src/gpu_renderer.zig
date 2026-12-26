@@ -1312,6 +1312,17 @@ pub const Renderer = struct {
         };
     }
 
+    /// Disattiva il path `dmabuf` se il compositor lo rifiuta a runtime e forza
+    /// la ricreazione del target in modalità readback CPU al prossimo `render()`.
+    pub fn disableDmabuf(self: *Renderer) void {
+        if (!self.dmabuf_capable and !self.mesh_dmabuf_requested) return;
+        self.dmabuf_capable = false;
+        self.mesh_dmabuf_requested = false;
+        _ = vkDeviceWaitIdle(self.device);
+        self.destroyTarget();
+        self.frame_index = 0;
+    }
+
     /// Renderizza la mesh corrente su un target `width`×`height` e ne fa il
     /// readback: ritorna i pixel RGBA (validi fino alla prossima chiamata).
     /// Ottimizzato con double buffering per non bloccare la CPU (asynchronous readback).

@@ -4,6 +4,7 @@ const zicro = @import("zicro");
 const state_mod = @import("state.zig");
 const AppAction = state_mod.AppAction;
 const decoder_mod = @import("decoder.zig");
+const scheduler = @import("scheduler.zig");
 const Decoded = decoder_mod.Decoded;
 
 const page_align = std.heap.page_size_min;
@@ -165,16 +166,12 @@ pub fn stageToGpu(gpa: std.mem.Allocator, decoded: *const Decoded) ?GpuStage {
             const index_bytes = std.math.mul(usize, m.faces.len, 3 * @sizeOf(u32)) catch return null;
             const total = std.math.add(usize, vertex_bytes, index_bytes) catch return null;
 
-            // Normali: si usano quelle autorali del file se presenti e coerenti col
-            // conteggio vertici (rispettano gli smoothing group); altrimenti si
-            // ricostruiscono per-vertice come media pesata per area (il prodotto
-            // vettoriale non normalizzato scala con l'area della faccia).
-            const authored = m.normals.len == m.vertices.len;
-            const normals = gpa.alloc([3]f32, m.vertices.len) catch return null;
-            defer gpa.free(normals);
-            if (authored) {
-                @memcpy(normals, m.normals);
-            } else {
+            // Normali: se autorali e coerenti si leggono direttamente da `m.normals`
+            // (zero allocazione/copia); altrimenti si ricostruiscono per-vertice.
+            const authored_nrm = m.normals.len == m.vertices.len;
+            const computed_nrm: ?[][3]f32 = if (authored_nrm) null else (gpa.alloc([3]f32, m.vertices.len) catch return null);
+            defer if (computed_nrm) |cn| gpa.free(cn);
+            if (computed_nrm) |normals| {
                 @memset(normals, .{ 0, 0, 0 });
                 for (m.faces) |face| {
                     if (face.v1 >= m.vertices.len or face.v2 >= m.vertices.len or face.v3 >= m.vertices.len) continue;
@@ -201,21 +198,16 @@ pub fn stageToGpu(gpa: std.mem.Allocator, decoded: *const Decoded) ?GpuStage {
                         nrm[1] /= len;
                         nrm[2] /= len;
                     }
-                    // Normale nulla lasciata a zero: lo shader ripiega sulla geometrica.
                 }
             }
+            const normals_ro: []const [3]f32 = if (computed_nrm) |cn| cn else m.normals;
 
             const has_uv = m.uvs.len == m.vertices.len;
-
-            // Tangenti (vec4: xyz + w handedness) per il normal mapping. Autorali
-            // se presenti; altrimenti ricostruite da UV/posizioni (Lengyel) con
-            // ortogonalizzazione di Gram-Schmidt rispetto alla normale. Senza UV
-            // restano un default innocuo (la normal map comunque non si campiona).
-            const tangents = gpa.alloc([4]f32, m.vertices.len) catch return null;
-            defer gpa.free(tangents);
-            if (m.tangents.len == m.vertices.len) {
-                @memcpy(tangents, m.tangents);
-            } else if (has_uv) {
+            const authored_tan = m.tangents.len == m.vertices.len;
+            // Tangenti: se autorali o senza UV nessuna allocazione temporanea!
+            const computed_tan: ?[][4]f32 = if (!authored_tan and has_uv) (gpa.alloc([4]f32, m.vertices.len) catch return null) else null;
+            defer if (computed_tan) |ct| gpa.free(ct);
+            if (computed_tan) |tangents| {
                 const tan = gpa.alloc([3]f32, m.vertices.len) catch return null;
                 defer gpa.free(tan);
                 const bit = gpa.alloc([3]f32, m.vertices.len) catch return null;
@@ -254,9 +246,8 @@ pub fn stageToGpu(gpa: std.mem.Allocator, decoded: *const Decoded) ?GpuStage {
                     }
                 }
                 for (tangents, 0..) |*out, i| {
-                    const n = normals[i];
+                    const n = normals_ro[i];
                     const t = tan[i];
-                    // Gram-Schmidt: t' = normalize(t - n·(n·t))
                     const nd = n[0] * t[0] + n[1] * t[1] + n[2] * t[2];
                     var tx = t[0] - n[0] * nd;
                     var ty = t[1] - n[1] * nd;
@@ -271,28 +262,59 @@ pub fn stageToGpu(gpa: std.mem.Allocator, decoded: *const Decoded) ?GpuStage {
                         ty = 0;
                         tz = 0;
                     }
-                    // Handedness: segno di (n × t')·bitangente accumulata.
                     const cx = n[1] * tz - n[2] * ty;
                     const cy = n[2] * tx - n[0] * tz;
                     const cz = n[0] * ty - n[1] * tx;
                     const hd = cx * bit[i][0] + cy * bit[i][1] + cz * bit[i][2];
                     out.* = .{ tx, ty, tz, if (hd < 0.0) -1.0 else 1.0 };
                 }
-            } else {
-                @memset(tangents, .{ 1, 0, 0, 1 });
             }
+            const tangents_ro: ?[]const [4]f32 = if (computed_tan) |ct| ct else if (authored_tan) m.tangents else null;
 
             var buffer = stageAlloc(gpa, total, "zuer/mesh-vtx-idx") catch return null;
 
             // Scrittura interleaved: 12 pos + 12 normale + 8 uv + 16 tangente.
+            // Parallelizzata a blocchi sulle mesh grandi (>= 65k vertici).
             const vbuf = buffer.asMut();
-            for (m.vertices, 0..) |v, i| {
-                const off = i * 48;
-                @memcpy(vbuf[off..][0..12], std.mem.asBytes(&v));
-                @memcpy(vbuf[off + 12 ..][0..12], std.mem.asBytes(&normals[i]));
-                const uv: [2]f32 = if (has_uv) m.uvs[i] else .{ 0, 0 };
-                @memcpy(vbuf[off + 24 ..][0..8], std.mem.asBytes(&uv));
-                @memcpy(vbuf[off + 32 ..][0..16], std.mem.asBytes(&tangents[i]));
+            const InterleaveCtx = struct {
+                verts: []const [3]f32,
+                nrms: []const [3]f32,
+                uvs: []const [2]f32,
+                tans: ?[]const [4]f32,
+                has_uv: bool,
+                vbuf: []u8,
+                const chunk: usize = 8192;
+
+                fn run(ctx_ptr: ?*anyopaque, bi: usize) callconv(.c) void {
+                    const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+                    const start = bi * chunk;
+                    const end = @min(start + chunk, self.verts.len);
+                    const def_tan = [4]f32{ 1, 0, 0, 1 };
+                    const def_uv = [2]f32{ 0, 0 };
+                    for (start..end) |i| {
+                        const off = i * 48;
+                        @memcpy(self.vbuf[off..][0..12], std.mem.asBytes(&self.verts[i]));
+                        @memcpy(self.vbuf[off + 12 ..][0..12], std.mem.asBytes(&self.nrms[i]));
+                        const uv: [2]f32 = if (self.has_uv) self.uvs[i] else def_uv;
+                        @memcpy(self.vbuf[off + 24 ..][0..8], std.mem.asBytes(&uv));
+                        const tan_v: [4]f32 = if (self.tans) |t| t[i] else def_tan;
+                        @memcpy(self.vbuf[off + 32 ..][0..16], std.mem.asBytes(&tan_v));
+                    }
+                }
+            };
+            var ictx = InterleaveCtx{
+                .verts = m.vertices,
+                .nrms = normals_ro,
+                .uvs = m.uvs,
+                .tans = tangents_ro,
+                .has_uv = has_uv,
+                .vbuf = vbuf,
+            };
+            const n_chunks = (m.vertices.len + InterleaveCtx.chunk - 1) / InterleaveCtx.chunk;
+            if (m.vertices.len >= 65536) {
+                scheduler.parallelForGlobal(n_chunks, &ictx, InterleaveCtx.run);
+            } else {
+                for (0..n_chunks) |bi| InterleaveCtx.run(&ictx, bi);
             }
 
             // Gli indici sono `usize` nel decoder e i file possono dichiararne di
