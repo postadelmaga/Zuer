@@ -1306,47 +1306,16 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
         state.shared.mutex.lockUncancelable(state.io);
         defer state.shared.mutex.unlock(state.io);
 
-        // yt-dlp e l'apertura hanno preso secondi: se intanto l'utente ha aperto
-        // altro (frecce, esploratore, un altro file) questo stream è superato e
-        // non si installa sopra. Stesso controllo, sotto lo stesso lock, del
-        // loader in `applyDecoded`.
-        if (nav.navSuperseded(state, gen)) {
-            local.deinit();
-            state.gpa.free(first.rgba);
-            state.gpa.free(title);
+        // Commit unico dello stream tramite `nav.commitStreamLocked` (Fase A3):
+        // verifica la generazione sotto lock, rilascia tutte le risorse uscenti
+        // (inclusi `decoded`, `stage_opt`, `mips` e `text_doc`) e installa player,
+        // poster e `display_name`.
+        if (!nav.commitStreamLocked(state, local, first, vurl, title, gen)) {
             state.gpa.free(sub_urls);
             state.shared.yt.opening = false;
             state.shared.file_changed = true;
             return;
         }
-
-        // Stessa sequenza della navigazione verso un video (applyDecoded): ferma il
-        // player precedente PRIMA di installare il nuovo, sotto lo stesso mutex del
-        // worker che chiama advanceVideo/advanceAudio.
-        state.video.deinit();
-        state.video = local;
-        // Cambio qualità: la sessione è già aperta alla posizione a cui si era
-        // (`setupStream` con `resume_s`), in pausa finché non è installata.
-
-        // Sorgenti correnti per il toggle 'v' (video ↔ solo audio con oscilloscopio).
-        gui_state_mod.setAvSrc(state, vurl, true);
-
-        state.gpa.free(state.shared.static_rgba);
-        state.shared.static_serial +%= 1;
-        state.shared.static_rgba = first.rgba;
-        state.shared.static_w = first.w;
-        state.shared.static_h = first.h;
-
-        // Uno stream non ha un percorso: il titolo va nel nome da mostrare.
-        // `current_file_index` e la lista restano dove erano, così le frecce
-        // ripartono dal file che si guardava prima.
-        state.gpa.free(state.shared.current_file_path);
-        state.shared.current_file_path = &.{};
-        state.gpa.free(state.shared.display_name);
-        state.shared.display_name = title; // possesso trasferito
-        state.shared.is_text = false;
-        state.shared.is_table = false;
-        state.shared.sel_active = false;
 
         const yt = &state.shared.yt;
         // Id corrente (tasto `o`, sottotitoli, cambio qualità). Se è lo STESSO

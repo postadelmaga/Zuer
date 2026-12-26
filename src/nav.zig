@@ -502,6 +502,97 @@ fn coarseAcceptable(coarse: *const decoder_mod.Decoded, path: []const u8) bool {
     return coarse.* == .mesh or (coarse.* == .image and isPdfPath(path));
 }
 
+/// Rilascia (o parcheggia in cache se `allow_park`) le risorse del contenuto
+/// uscente: player video, `decoded` (rispettando `decoded_pinned`), `stage_opt`
+/// + mesh GPU, mip, layout testo e tab bar. Con `shared.mutex` acquisito.
+/// Usato sia da `applyDecoded` sia da `commitStreamLocked` (Fase A3).
+fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_park: bool) void {
+    if (has_video and state.video.isActive()) state.video.deinit();
+
+    // Libera le vecchie risorse decodificate. Se il render worker sta
+    // rasterizzando fuori lock su questo valore (pin), parcheggialo in
+    // `decoded_retired` — lo libererà il worker al de-pin.
+    if (state.shared.decoded_pinned and state.shared.decoded_retired == null) {
+        state.shared.decoded_retired = state.shared.decoded;
+    } else if (!allow_park or !parkOutgoingLocked(state, new_path)) {
+        state.shared.decoded.deinit(state.gpa);
+    }
+    state.shared.decoded = .{ .text = "" };
+    state.shared.decoded_is_message = false;
+    state.shared.decoded_is_coarse = false;
+
+    if (state.shared.stage_opt) |*s| {
+        if (native) {
+            state.renderer_mutex.lockUncancelable(state.io);
+            if (state.renderer_ready) state.renderer.releaseMesh();
+            state.renderer_mutex.unlock(state.io);
+        }
+        s.buffer.deinit(state.gpa);
+        state.shared.stage_opt = null;
+    }
+    state.shared.mips.release(state.gpa);
+    freeTextLines(state);
+    gui_state_mod.freeTextDoc(state);
+    state.gpa.free(state.shared.tab_bar.rgba);
+    state.shared.tab_bar = .{};
+}
+
+/// Punto unico di commit per l'installazione di uno stream YouTube (Fase A3):
+/// verifica la generazione sotto `shared.mutex`, rilascia tutto il contenuto
+/// uscente (`decoded`, `stage_opt`, mesh GPU, mip, `text_doc`) e installa
+/// player, poster e `display_name`. Ritorna false se la generazione è stata
+/// superata (in quel caso libera `local`, `first.rgba` e `title`).
+/// Da chiamare con `shared.mutex` acquisito.
+pub fn commitStreamLocked(
+    state: *GuiAppState,
+    local: videomod.VideoState,
+    first: videomod.VideoFirst,
+    vurl: []const u8,
+    title: []u8,
+    gen: u32,
+) bool {
+    if (navSuperseded(state, gen)) {
+        var loc = local;
+        if (has_video) loc.deinit();
+        state.gpa.free(first.rgba);
+        state.gpa.free(title);
+        return false;
+    }
+
+    clearOutgoingContentLocked(state, "", false);
+    state.video = local;
+    gui_state_mod.setAvSrc(state, vurl, true);
+
+    state.gpa.free(state.shared.static_rgba);
+    state.shared.static_serial +%= 1;
+    state.shared.static_rgba = first.rgba;
+    state.shared.static_w = first.w;
+    state.shared.static_h = first.h;
+
+    state.gpa.free(state.shared.current_file_path);
+    state.shared.current_file_path = &.{};
+    state.gpa.free(state.shared.display_name);
+    state.shared.display_name = title;
+    state.shared.is_mesh = false;
+    state.shared.is_text = false;
+    state.shared.is_table = false;
+    state.shared.table_sel_row = -1;
+    state.shared.sel_active = false;
+    state.shared.sel_selecting = false;
+    state.shared.follow_off = 0;
+    state.shared.voxel_mode = false;
+    state.shared.voxel_dim = 0;
+    state.shared.rotation = 0;
+    state.shared.scroll_y = 0;
+    state.shared.scroll_x = 0;
+    resetScroll(&state.shared.sc);
+    state.shared.load_seq +%= 1;
+    state.shared.ui_idle_s = 0;
+    state.shared.loading = false;
+    state.shared.file_changed = true;
+    return true;
+}
+
 /// Installa un contenuto già decodificato nello stato condiviso (swap sotto
 /// lock). Prende possesso di `new_decoded` e di `pre_in` (staging GPU, RGBA,
 /// player: già calcolati fuori lock dal prefetch/loader, vedi `Prepared`).
@@ -547,16 +638,7 @@ pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_i
         return e;
     };
 
-    // Navigazione via da un video: ferma e chiudi il player precedente PRIMA
-    // di installare il nuovo contenuto, altrimenti il render worker vedrebbe
-    // ancora `video.isActive()` e `advanceVideo` sovrascriverebbe il nuovo
-    // `static_rgba` coi frame del VECCHIO video (con l'audio che continua a
-    // suonare). Thread-safety: siamo sotto `mutex`, lo stesso lock sotto cui
-    // il worker tocca il Player in `advanceVideo` → il deinit è serializzato.
-    if (has_video and state.video.isActive()) state.video.deinit();
-
-    // Il player corrente non è più uno stream YouTube: id corrente e
-    // sottotitoli non valgono per il nuovo contenuto (tasto `o`, cue).
+    // 1. Ferma stream YouTube e rilascia/parcheggia il contenuto uscente (Fase A3).
     yt_search.clearCurrentStream(state);
 
     // Refine progressivo: se il file è lo STESSO (fase full che rimpiazza la
@@ -568,31 +650,7 @@ pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_i
     const same_doc = std.mem.eql(u8, stripFragment(new_path), stripFragment(state.shared.current_file_path));
     if (!same_doc) state.shared.rotation = 0;
 
-    // 2. Libera le vecchie risorse decodificate. La geometria Vulkan è
-    // importata zero-copy dal memfd dello stage: va rilasciata PRIMA del
-    // munmap del buffer (vedi `releaseMesh` in gpu_renderer), altrimenti la
-    // GPU legge memoria unmappata. ECCEZIONE: se il render worker sta
-    // rasterizzando FUORI lock su questo valore (pin), il valore va
-    // parcheggiato in `decoded_retired` — lo libererà il worker al de-pin.
-    // Con retired già occupato il valore uscente NON è quello pinnato
-    // (secondo swap nella stessa finestra): si libera subito.
-    if (state.shared.decoded_pinned and state.shared.decoded_retired == null) {
-        state.shared.decoded_retired = state.shared.decoded;
-    } else if (!parkOutgoingLocked(state, new_path)) {
-        state.shared.decoded.deinit(state.gpa);
-    }
-    if (state.shared.stage_opt) |*s| {
-        if (native) {
-            // Il renderer non è più serializzato da `mutex`: il worker può stare
-            // dentro `render()` fuori dal lock condiviso — il rilascio va sotto
-            // il suo lock dedicato (vedi `renderer_mutex` in GuiAppState).
-            state.renderer_mutex.lockUncancelable(state.io);
-            if (state.renderer_ready) state.renderer.releaseMesh();
-            state.renderer_mutex.unlock(state.io);
-        }
-        s.buffer.deinit(state.gpa);
-        state.shared.stage_opt = null;
-    }
+    clearOutgoingContentLocked(state, new_path, true);
 
     // 3. Aggiorna decoded
     state.shared.decoded = new_decoded;
@@ -624,6 +682,11 @@ pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_i
     // rasterizzati qui: lo fa il thread di rendering alla larghezza
     // corrente della finestra, per una resa 1:1 nitida.
     if (state.shared.is_mesh) {
+        state.gpa.free(state.shared.static_rgba);
+        state.shared.static_serial +%= 1;
+        state.shared.static_rgba = &.{};
+        state.shared.static_w = 0;
+        state.shared.static_h = 0;
         const m = state.shared.decoded.mesh;
         // Se staging o upload falliscono il render loop NON deve campionare
         // una mesh stantia/unmappata (quella vecchia è già stata rilasciata):
