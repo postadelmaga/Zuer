@@ -527,35 +527,33 @@ pub fn imageAspectLocked(s: anytype) u64 {
 }
 
 /// Percorso della pagina `page` (1-based) del PDF `clean_path` (senza frammento).
-/// L'unico punto che scrive il frammento di pagina: navigazione e prefetch devono
-/// produrre la stessa stringa, perché è la chiave della cache.
+/// Delega al formatter canonico `DocTarget` così navigazione e prefetch producono
+/// sempre la stessa chiave cache.
 pub fn pdfPagePath(gpa: std.mem.Allocator, clean_path: []const u8, page: usize) ![]u8 {
-    // La prima pagina è il file stesso: un PDF aperto dalla cartella ha il percorso
-    // senza frammento, e tornandoci da pagina 2 si deve ritrovare quella voce.
-    if (page <= 1) return gpa.dupe(u8, clean_path);
-    return std.fmt.allocPrint(gpa, "{s}#{d}", .{ clean_path, page });
+    return (decoder_mod.DocTarget{ .path = clean_path, .sel = .{ .page = page } }).formatAlloc(gpa);
 }
 
 pub fn isPdfPath(path: []const u8) bool {
-    const clean_path = decoder_mod.stripFragment(path);
+    const clean_path = decoder_mod.DocTarget.parse(path).path;
     return std.mem.endsWith(u8, clean_path, ".pdf") or std.mem.endsWith(u8, clean_path, ".PDF");
 }
 
 /// Vero se il path (ignorando l'eventuale frammento `#voce`) è un archivio
 /// navigabile (zip/tar/…).
 pub fn isArchivePath(path: []const u8) bool {
-    return decoder_mod.isArchiveExt(decoder_mod.getExtension(decoder_mod.stripFragment(path)));
+    return decoder_mod.isArchiveExt(decoder_mod.getExtension(decoder_mod.DocTarget.parse(path).path));
 }
 
 /// Vero quando è mostrato il LISTATO di un archivio (nessuna voce selezionata nel
 /// path): abilita selezione di riga + Invio per aprire la voce.
 pub fn isArchiveListing(path: []const u8) bool {
-    return decoder_mod.fragmentIndex(path) == null and isArchivePath(path);
+    const t = decoder_mod.DocTarget.parse(path);
+    return t.sel == .none and decoder_mod.isArchiveExt(decoder_mod.getExtension(t.path));
 }
 
 /// Vero quando si è DENTRO un archivio (`archivio#voce`): Esc torna al listato.
 pub fn isInsideArchive(path: []const u8) bool {
-    return decoder_mod.fragmentIndex(path) != null and isArchivePath(path);
+    return decoder_mod.DocTarget.parse(path).archiveEntry() != null;
 }
 
 /// Zoom "contain": scala il frame così che stia interamente nella finestra

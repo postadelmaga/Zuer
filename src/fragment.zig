@@ -61,6 +61,102 @@ pub fn of(path: []const u8) ?[]const u8 {
     return if (i + 1 < path.len) path[i + 1 ..] else null;
 }
 
+/// Selezione strutturata di una sotto-unità di un documento (Fase A2):
+/// un solo parser e un solo formatter per tutto il codebase (host, GUI e plugin).
+pub const Selection = union(enum) {
+    none,
+    /// Pagina PDF (1-based).
+    page: usize,
+    /// Foglio di un workbook (1-based).
+    sheet: usize,
+    /// Voce di un archivio (`archivio.zip#dir/file.txt`).
+    entry: []const u8,
+};
+
+/// Riferimento canonico `percorso + selezione`. Le slice puntano nel testo originale.
+pub const DocTarget = struct {
+    path: []const u8,
+    sel: Selection = .none,
+
+    pub fn parse(raw: []const u8) DocTarget {
+        const h = index(raw) orelse return .{ .path = raw, .sel = .none };
+        const clean = raw[0..h];
+        if (h + 1 >= raw.len) return .{ .path = clean, .sel = .none };
+        const frag = raw[h + 1 ..];
+        const ext = extension(clean);
+        if (isArchiveExt(ext)) return .{ .path = clean, .sel = .{ .entry = frag } };
+        if (std.ascii.eqlIgnoreCase(ext, "pdf")) {
+            const s = if (std.mem.startsWith(u8, frag, "page=")) frag["page=".len..] else frag;
+            const n = std.fmt.parseInt(usize, s, 10) catch return .{ .path = clean, .sel = .none };
+            return .{ .path = clean, .sel = if (n >= 1) .{ .page = n } else .none };
+        }
+        // xlsx / xlsm / ods
+        const s = if (std.mem.startsWith(u8, frag, "sheet=")) frag["sheet=".len..] else frag;
+        const n = std.fmt.parseInt(usize, s, 10) catch return .{ .path = clean, .sel = .none };
+        return .{ .path = clean, .sel = if (n >= 1) .{ .sheet = n } else .none };
+    }
+
+    pub fn pageNumber(self: DocTarget) usize {
+        return switch (self.sel) {
+            .page => |n| n,
+            else => 1,
+        };
+    }
+
+    pub fn sheetNumber(self: DocTarget) ?usize {
+        return switch (self.sel) {
+            .sheet => |n| n,
+            else => null,
+        };
+    }
+
+    pub fn archiveEntry(self: DocTarget) ?[]const u8 {
+        return switch (self.sel) {
+            .entry => |e| e,
+            else => null,
+        };
+    }
+
+    /// Formatta il target nella forma canonica usata come chiave della cache:
+    /// pagina 1 senza frammento (coincide col percorso aperto dalla cartella),
+    /// pagina N > 1 come `#N`, foglio come `#sheet=N`, voce come `#nome`.
+    pub fn formatAlloc(self: DocTarget, gpa: std.mem.Allocator) ![]u8 {
+        return switch (self.sel) {
+            .none => gpa.dupe(u8, self.path),
+            .page => |n| if (n <= 1) gpa.dupe(u8, self.path) else std.fmt.allocPrint(gpa, "{s}#{d}", .{ self.path, n }),
+            .sheet => |n| std.fmt.allocPrint(gpa, "{s}#sheet={d}", .{ self.path, n }),
+            .entry => |e| std.fmt.allocPrint(gpa, "{s}#{s}", .{ self.path, e }),
+        };
+    }
+};
+
+test "DocTarget: parse e format canonici" {
+    const gpa = std.testing.allocator;
+
+    const p1 = DocTarget.parse("doc.pdf#page=3");
+    try std.testing.expectEqualStrings("doc.pdf", p1.path);
+    try std.testing.expectEqual(@as(usize, 3), p1.pageNumber());
+    const f1 = try p1.formatAlloc(gpa);
+    defer gpa.free(f1);
+    try std.testing.expectEqualStrings("doc.pdf#3", f1);
+
+    const p_first = DocTarget{ .path = "doc.pdf", .sel = .{ .page = 1 } };
+    const f_first = try p_first.formatAlloc(gpa);
+    defer gpa.free(f_first);
+    try std.testing.expectEqualStrings("doc.pdf", f_first);
+
+    const s1 = DocTarget.parse("conti.xlsx#sheet=2");
+    try std.testing.expectEqualStrings("conti.xlsx", s1.path);
+    try std.testing.expectEqual(@as(?usize, 2), s1.sheetNumber());
+    const fs1 = try s1.formatAlloc(gpa);
+    defer gpa.free(fs1);
+    try std.testing.expectEqualStrings("conti.xlsx#sheet=2", fs1);
+
+    const e1 = DocTarget.parse("foto.zip#2024/Track #3.mp3");
+    try std.testing.expectEqualStrings("foto.zip", e1.path);
+    try std.testing.expectEqualStrings("2024/Track #3.mp3", e1.archiveEntry().?);
+}
+
 test "un # nel nome non è un frammento" {
     try std.testing.expectEqual(@as(?usize, null), index("nota #3.txt"));
     try std.testing.expectEqual(@as(?usize, null), index("/musica/Track #3.mp3"));

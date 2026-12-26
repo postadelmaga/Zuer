@@ -42,14 +42,9 @@ fn decodeTextutil(path: []const u8, allocator: std.mem.Allocator) Decoded {
     return .{ .text = run.stdout };
 }
 
-/// Foglio richiesto dal frammento `#sheet=N` del percorso (N 1-based). Null se
-/// il frammento manca o non è un riferimento a foglio: allora si mostra il primo.
+/// Foglio richiesto dal frammento `#sheet=N` del percorso (N 1-based), via `DocTarget`.
 pub fn sheetFromPath(path: []const u8) ?usize {
-    const hash = decoder.fragmentIndex(path) orelse return null;
-    const frag = path[hash + 1 ..];
-    if (!std.mem.startsWith(u8, frag, "sheet=")) return null;
-    const n = std.fmt.parseInt(usize, frag["sheet=".len..], 10) catch return null;
-    return if (n == 0) null else n;
+    return decoder.DocTarget.parse(path).sheetNumber();
 }
 
 /// `filename` è il nome del file SENZA frammento (vedi `zuer_decode`);

@@ -726,16 +726,6 @@ fn probeLooksBinary(sample: []const u8) bool {
 /// `decoders/text.zig` guarderebbe, così host e plugin danno lo stesso verdetto.
 const binary_probe_bytes = 8192;
 
-/// Foglio richiesto dal frammento del percorso: `foglio.xlsx#sheet=N`, con N
-/// 1-based come il `#page=N` dei PDF. Null se il frammento è assente o di altra
-/// natura (voce d'archivio, pagina). Vedi `decoders/office.zig`, che interpreta
-/// lo stesso frammento per decidere quale foglio decodificare per intero.
-fn sheetFromFragment(fragment: []const u8) ?usize {
-    if (!std.mem.startsWith(u8, fragment, "sheet=")) return null;
-    const n = std.fmt.parseInt(usize, fragment["sheet=".len..], 10) catch return null;
-    return if (n == 0) null else n;
-}
-
 pub fn decode(path: []const u8, io: std.Io, allocator: std.mem.Allocator) Decoded {
     // Il messaggio va duplicato sull'allocator: `Decoded.deinit` libera `err`
     // incondizionatamente e un free su un letterale statico è UB.
@@ -762,6 +752,8 @@ pub const isArchiveExt = pathfrag.isArchiveExt;
 
 /// Il frammento `#…` in coda a un percorso (pagina, foglio, voce d'archivio): vedi
 /// fragment.zig. Un `#` nel nome di un file o di una cartella non è un frammento.
+pub const Selection = pathfrag.Selection;
+pub const DocTarget = pathfrag.DocTarget;
 pub const fragmentIndex = pathfrag.index;
 pub const stripFragment = pathfrag.strip;
 
@@ -1025,8 +1017,8 @@ fn ensureValidText(d: *Decoded, allocator: std.mem.Allocator) void {
 }
 
 fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse: bool) ?Decoded {
-    const clean_path = pathfrag.strip(path);
-    const entry_frag = pathfrag.of(path);
+    const target = DocTarget.parse(path);
+    const clean_path = target.path;
 
     // Limite di dimensione proporzionale alla memoria disponibile; ZUER_MAX_MB lo
     // forza a un valore assoluto. Pre-check via stat per rifiutare i file troppo
@@ -1038,14 +1030,10 @@ fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse
         } else |_| {}
     }
 
-    // Anteprima di un file DENTRO un archivio: `archivio.zip#voce`. Gate sull'ext
-    // dell'archivio così lo `#N` dei PDF e lo `#foglio` degli XLSX restano ai loro
-    // plugin. La voce viene estratta in cache (streaming) e ridecodificata dal
-    // decoder giusto per la sua estensione → immagini/testo/pdf/… interni si aprono
-    // col loro viewer nativo. In fase coarse si salta: l'host farà il full decode.
+    // Anteprima di un file DENTRO un archivio: `archivio.zip#voce`.
     if (!coarse) {
-        if (entry_frag) |entry| {
-            if (entry.len > 0 and isArchiveExt(getExtension(clean_path)))
+        if (target.archiveEntry()) |entry| {
+            if (entry.len > 0)
                 return decodeArchiveEntry(clean_path, entry, io, allocator, max_size);
         }
     }
@@ -1244,17 +1232,11 @@ fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse
     // valido (il plugin `text` sanifica da sé) è una sola passata senza copie.
     ensureValidText(&decoded_data, allocator);
 
-    // Foglio attivo di un workbook: `DecodedC` non lo trasporta (`toDecoded`
-    // mette sempre 0), viaggia nel frammento `#sheet=N` del percorso. Il plugin
-    // lo usa per decidere QUALE foglio decodificare per intero, l'host per
-    // sapere quale linguetta è selezionata. Indice clampato ai fogli davvero
-    // presenti: un frammento fuori range non deve mai sfondare `activeCsv`.
+    // Foglio attivo di un workbook: dal target canonico `DocTarget` (Fase A2).
     if (decoded_data == .workbook) {
-        if (entry_frag) |f| {
-            if (sheetFromFragment(f)) |n| {
-                const wb = &decoded_data.workbook;
-                if (n - 1 < wb.sheets.len) wb.active = n - 1;
-            }
+        if (target.sheetNumber()) |n| {
+            const wb = &decoded_data.workbook;
+            if (n - 1 < wb.sheets.len) wb.active = n - 1;
         }
     }
 

@@ -81,26 +81,17 @@ pub fn schedulePrefetchAround(state: *GuiAppState) void {
     requestPrefetch(state, buf[0], buf[1]);
 }
 
-/// Riempie `buf` con `path#page=N±1` se il contenuto corrente è una pagina di un
-/// PDF con più pagine. Sotto `shared.mutex`. false = non è un PDF paginato.
+/// Riempie `buf` con le pagine ±1 se il contenuto corrente è un PDF multipagina.
+/// Sotto `shared.mutex`. false = non è un PDF paginato.
 fn pdfPageNeighborsLocked(state: *GuiAppState, buf: *[2]?[]u8) bool {
     const cur = state.shared.current_file_path;
     if (!isPdfPath(cur) or state.shared.decoded != .image) return false;
     const total = state.shared.decoded.image.total_pages;
     if (total <= 1) return false;
-    var clean = cur;
-    var page: usize = 1;
-    if (decoder_mod.fragmentIndex(cur)) |h| {
-        clean = cur[0..h];
-        var s = cur[h + 1 ..];
-        if (std.mem.startsWith(u8, s, "page=")) s = s["page=".len..];
-        page = std.fmt.parseInt(usize, s, 10) catch 1;
-    }
-    // Stessa forma che scrive il cambio pagina (`gui_state.pdfPagePath`): le chiavi
-    // della cache si confrontano come stringhe, e con `#page=N` qui e `#N` là le
-    // pagine vicine venivano decodificate, tenute in RAM e mai trovate.
-    if (page > 1) buf[0] = gui_state_mod.pdfPagePath(state.gpa, clean, page - 1) catch null;
-    if (page < total) buf[1] = gui_state_mod.pdfPagePath(state.gpa, clean, page + 1) catch null;
+    const target = decoder_mod.DocTarget.parse(cur);
+    const page = target.pageNumber();
+    if (page > 1) buf[0] = gui_state_mod.pdfPagePath(state.gpa, target.path, page - 1) catch null;
+    if (page < total) buf[1] = gui_state_mod.pdfPagePath(state.gpa, target.path, page + 1) catch null;
     return true;
 }
 

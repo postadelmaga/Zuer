@@ -106,17 +106,9 @@ fn decodeTier(path: []const u8, io: std.Io, filename: []const u8, allocator: std
         }
     }
 
-    var clean_path = path;
-    var page_num: usize = 1;
-    if (decoder.fragmentIndex(path)) |hash_idx| {
-        clean_path = path[0..hash_idx];
-        const suffix = path[hash_idx + 1 ..];
-        var page_str = suffix;
-        if (std.mem.startsWith(u8, suffix, "page=")) {
-            page_str = suffix["page=".len..];
-        }
-        page_num = std.fmt.parseInt(usize, page_str, 10) catch 1;
-    }
+    const target = decoder.DocTarget.parse(path);
+    const clean_path = target.path;
+    const page_num: usize = target.pageNumber();
 
     const clean_filename = decoder.stripFragment(filename);
 

@@ -71,16 +71,17 @@ pub fn build(state: *GuiAppState) void {
     var link_buf: [96]u8 = undefined;
     const stream = state.shared.display_name.len > 0;
     const path = if (stream) streamLink(state, &link_buf) else state.shared.current_file_path;
-    const hash = decoder_mod.fragmentIndex(path);
-    const clean = if (hash) |h| path[0..h] else path;
+    const target = decoder_mod.DocTarget.parse(path);
+    const clean = target.path;
     const url = stream or std.mem.indexOf(u8, path, "://") != null;
-    const in_archive = gui_state_mod.isInsideArchive(path);
+    const entry_opt = target.archiveEntry();
+    const in_archive = entry_opt != null;
     const ext = decoder_mod.getExtension(clean);
     var ext_up: [12]u8 = undefined;
     const EXT = std.ascii.upperString(ext_up[0..@min(ext.len, ext_up.len)], ext[0..@min(ext.len, ext_up.len)]);
 
     // Titolo: il nome del file (della voce, dentro un archivio).
-    const name = if (stream) state.shared.display_name else if (in_archive) std.fs.path.basename(path[hash.? + 1 ..]) else if (url) path else std.fs.path.basename(clean);
+    const name = if (stream) state.shared.display_name else if (entry_opt) |e| std.fs.path.basename(e) else if (url) path else std.fs.path.basename(clean);
     card.title.set("{s}", .{name});
 
     // Tipo e dettagli del contenuto.
@@ -112,7 +113,7 @@ pub fn build(state: *GuiAppState) void {
         .image => |img| {
             if (gui_state_mod.isPdfPath(path)) {
                 card.add("Tipo", "Documento PDF", .{});
-                const page = if (hash) |h| parsePage(path[h + 1 ..]) else 1;
+                const page = target.pageNumber();
                 if (img.total_pages > 0) {
                     card.add("Pagina", "{d} di {d}", .{ page, img.total_pages });
                 }
@@ -242,12 +243,6 @@ fn isOffice(ext: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(ext, e)) return true;
     }
     return false;
-}
-
-/// `N` o `page=N` (frammento del percorso dei PDF); 1 se assente o illeggibile.
-fn parsePage(frag: []const u8) usize {
-    const s = if (std.mem.startsWith(u8, frag, "page=")) frag["page=".len..] else frag;
-    return std.fmt.parseInt(usize, s, 10) catch 1;
 }
 
 /// I primi campi di `struct tm`, uguali su glibc, macOS e MSVCRT; il resto
