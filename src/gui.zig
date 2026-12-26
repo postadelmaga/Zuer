@@ -308,18 +308,40 @@ fn followPoll(state: *GuiAppState, viewport_h: u32) bool {
 /// Schermata di caricamento: sfondo completamente trasparente (si vede il vetro
 /// della finestra / blur del compositore) con lo **spinner** di zicro al centro —
 /// un arco rotante che "respira", identico a egui. `frame` (contatore a ~60 Hz)
-/// fornisce la fase temporale in secondi.
-fn drawLoader(buf: []u8, W: u32, H: u32, frame: u32) void {
-    const n_px: usize = @as(usize, W) * H;
-    // Sfondo trasparente: solo lo spinner resta visibile sul pannello di vetro.
-    @memset(buf[0 .. n_px * 4], 0);
-
-    const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
-    var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
+/// fornisce la fase temporale in secondi. Quando `bbox_only` è vero il resto del
+/// framebuffer è già trasparente (stessa taglia, nessun overlay): si azzera solo
+/// il riquadro dello spinner invece dell'intero buffer a 60 Hz.
+fn drawLoader(buf: []u8, W: u32, H: u32, frame: u32, bbox_only: bool) void {
     const cx: f32 = @as(f32, @floatFromInt(W)) / 2.0;
     const cy: f32 = @as(f32, @floatFromInt(H)) / 2.0;
     const radius: f32 = @max(@as(f32, @floatFromInt(@min(W, H))) / 14.0, 18.0);
     const width: f32 = @max(radius / 4.0, 3.0);
+
+    if (bbox_only) {
+        const pad: i32 = @intFromFloat(@ceil(radius + width) + 4.0);
+        const ix: i32 = @intFromFloat(cx);
+        const iy: i32 = @intFromFloat(cy);
+        const x0: usize = @intCast(@max(0, ix - pad));
+        const y0: usize = @intCast(@max(0, iy - pad));
+        const x1: usize = @intCast(@min(@as(i32, @intCast(W)), ix + pad + 1));
+        const y1: usize = @intCast(@min(@as(i32, @intCast(H)), iy + pad + 1));
+        if (x1 > x0) {
+            const stride: usize = @as(usize, W) * 4;
+            const span: usize = (x1 - x0) * 4;
+            var y = y0;
+            while (y < y1) : (y += 1) {
+                const off = y * stride + x0 * 4;
+                @memset(buf[off .. off + span], 0);
+            }
+        }
+    } else {
+        const n_px: usize = @as(usize, W) * H;
+        // Sfondo trasparente: solo lo spinner resta visibile sul pannello di vetro.
+        @memset(buf[0 .. n_px * 4], 0);
+    }
+
+    const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
+    var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
     const phase: f32 = @as(f32, @floatFromInt(frame)) / 60.0; // clock ~60 Hz → secondi
     canvas.drawSpinner(cx, cy, radius, width, phase, paint.Color.rgba(205, 210, 230, 1.0));
 }
@@ -335,6 +357,65 @@ const blendLabelPx = compose.blendPixel;
 fn labelAlpha(idle_s: f32) f32 {
     if (idle_s < 2.5) return 1.0;
     return std.math.clamp(1.0 - (idle_s - 2.5) / 0.3, 0.0, 1.0);
+}
+
+/// Riquadro in pixel occupato dall'etichetta nome-file (e dall'eventuale
+/// pulsante di stampa) nel frame `W × H`, con 2 px di margine per l'AA dei
+/// bordi arrotondati: usato come dirty-rect in `presentRgbaRegion` durante la
+/// dissolvenza così il compositor aggiorna solo quell'angolo invece del frame intero.
+fn filenameLabelRect(W: u32, H: u32, raster: *glyph.Raster, name: []const u8, has_print_btn: bool) ?zrame.Rect {
+    if (name.len == 0 or W == 0 or H == 0) return null;
+    var view = std.unicode.Utf8View.init(name) catch return null;
+    const cell = raster.advance;
+    var n: i32 = 0;
+    {
+        var it = view.iterator();
+        while (it.nextCodepoint()) |_| n += 1;
+    }
+    if (n == 0 or cell <= 0) return null;
+    const line_h = raster.ascent - raster.descent;
+    const pad_x: i32 = 8;
+    const pad_y: i32 = 3;
+    const margin: i32 = 12;
+    const box_w = n * cell + pad_x * 2;
+    const box_h = line_h + pad_y * 2;
+    const wi: i32 = @intCast(W);
+    const hi: i32 = @intCast(H);
+    const box_y: i32 = margin;
+    const btn_s: i32 = box_h + 8;
+    const right = if (has_print_btn) wi - margin - btn_s - 6 else wi - margin;
+    var x0 = right - box_w;
+    if (x0 < margin) x0 = margin;
+    var y0 = box_y;
+    var x1 = x0 + box_w;
+    var y1 = box_y + box_h;
+    if (has_print_btn) {
+        const bx = wi - margin - btn_s;
+        const by = box_y + @divTrunc(box_h - btn_s, 2);
+        if (bx > x0 + box_w) {
+            x1 = @max(x1, bx + btn_s);
+            y0 = @min(y0, by);
+            y1 = @max(y1, by + btn_s);
+        }
+    }
+    const rx0: u32 = @intCast(@max(0, x0 - 2));
+    const ry0: u32 = @intCast(@max(0, y0 - 2));
+    const rx1: u32 = @intCast(@min(wi, x1 + 2));
+    const ry1: u32 = @intCast(@min(hi, y1 + 2));
+    if (rx1 <= rx0 or ry1 <= ry0) return null;
+    return .{ .x = rx0, .y = ry0, .w = rx1 - rx0, .h = ry1 - ry0 };
+}
+
+/// Azzera un rettangolo del framebuffer RGBA (per il solo dirty-rect sul piano
+/// dmabuf trasparente durante la dissolvenza dell'etichetta).
+fn clearRectRgba(buf: []u8, W: u32, r: zrame.Rect) void {
+    const stride: usize = @as(usize, W) * 4;
+    const span: usize = @as(usize, r.w) * 4;
+    var y: usize = r.y;
+    while (y < @as(usize, r.y) + r.h) : (y += 1) {
+        const off = y * stride + @as(usize, r.x) * 4;
+        @memset(buf[off .. off + span], 0);
+    }
 }
 
 /// `print_btn`: il contenuto si può stampare; il pulsante della stampa sta
@@ -496,6 +577,14 @@ fn renderWorker(
     var resize_quiet_s: f32 = 0;
     var last_text_zoom: f32 = 0;
     var last_label_alpha: f32 = 1;
+    // Taglia del framebuffer già azzerato dal loader (senza overlay): finché
+    // resta la stessa si pulisce solo il riquadro dello spinner.
+    var loader_clean_w: u32 = 0;
+    var loader_clean_h: u32 = 0;
+    // Taglia dell'ultimo frame intero presentato (non video/loader/dmabuf):
+    // consente di consegnare il solo rettangolo dell'etichetta durante il fade.
+    var full_frame_w: u32 = 0;
+    var full_frame_h: u32 = 0;
     // ZUER_TRACE=1: stampa ogni secondo quante ricomposizioni e per quale motivo.
     const trace_on = getenv("ZUER_TRACE") != null;
     var tr_acc: f32 = 0;
@@ -631,15 +720,23 @@ fn renderWorker(
             const overlay_open = state.shared.fx.isActive() or state.shared.yt.isActive();
             if (!overlay_open) state.shared.mutex.unlock(state.io);
             if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "loader")) {
+                loader_clean_w = 0;
                 if (overlay_open) state.shared.mutex.unlock(state.io);
                 frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
                 continue;
             }
-            drawLoader(composited_rgba.*, cur_w, cur_h, spin_frame);
+            const bbox_only = !overlay_open and loader_clean_w == cur_w and loader_clean_h == cur_h;
+            drawLoader(composited_rgba.*, cur_w, cur_h, spin_frame, bbox_only);
             if (overlay_open) {
+                loader_clean_w = 0;
+                full_frame_w = 0;
                 var ov_spin = spin_frame;
                 drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &ov_spin, false);
                 state.shared.mutex.unlock(state.io);
+            } else {
+                loader_clean_w = cur_w;
+                loader_clean_h = cur_h;
+                full_frame_w = 0;
             }
             win.presentRgba(cur_w, cur_h, composited_rgba.*);
             spin_frame +%= 1;
@@ -652,6 +749,8 @@ fn renderWorker(
         // sopra i controlli overlay stile YouTube, poi presenta e ricomincia.
         // `has_video` only: the player is libav-backed, gated out when video is off.
         if (has_video and state.video.isActive()) {
+            loader_clean_w = 0;
+            full_frame_w = 0;
             const vs = &state.video;
             if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "video")) {
                 state.shared.mutex.unlock(state.io);
@@ -727,6 +826,8 @@ fn renderWorker(
             // visibili, misurato).
             const only_tick = ovl_tick and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch);
             const band_only = only_tick and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info;
+            const only_label = label_ch and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or gpu_ch or ovl_tick);
+            const label_only_vid = gpu_video and only_label and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info and state.shared.print.phase == .none;
             var pres_dirty: ?zrame.Rect = null;
             if (do_present) last_label_alpha = label_alpha;
             var pres_w: u32 = 0;
@@ -737,41 +838,61 @@ fn renderWorker(
                 // gli angoli col solito content_radius — stesso frame di ogni altro tipo
                 // di file (nessun percorso speciale per il video).
                 const fr = videomod.videoFitRect(cur_w, cur_h, state.shared.static_w, state.shared.static_h);
-                if (audio_only) {
-                    // Oscilloscopio disegnato a piena finestra (fr = cur_w×cur_h):
-                    // niente static_rgba/composeFrame, si dipinge diretto nel buffer.
-                    videomod.drawOscilloscope(composited_rgba.*, fr.w, fr.h, vs);
-                } else if (gpu_video and band_only and fr.w == vid_full_w and fr.h == vid_full_h) {
-                    const rows = videomod.controlsBandRows(fr.h);
-                    @memset(composited_rgba.*[@as(usize, fr.w) * (fr.h - rows) * 4 .. @as(usize, fr.w) * fr.h * 4], 0);
-                    pres_dirty = .{ .x = 0, .y = fr.h - rows, .w = fr.w, .h = rows };
-                } else if (gpu_video) {
-                    // Il frame è già a schermo (subsurface dmabuf, sotto la finestra):
-                    // qui solo trasparenza, su cui vanno controlli e overlay.
-                    @memset(composited_rgba.*[0 .. @as(usize, fr.w) * fr.h * 4], 0);
-                } else {
-                    // composeFrame copre l'intero buffer fr.w×fr.h (interno + margini
-                    // azzerati riga per riga): nessun memset preventivo.
-                    compose.composeFrame(composited_rgba.*, fr.w, fr.h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, 1.0, 0.0, 0.0, null);
-                }
-                const raster: ?*glyph.Raster = if (name_raster) |*r| r else null;
-                // Sottotitoli YouTube (toggle `c`): cue corrente sopra i controlli,
-                // sotto ogni overlay. Stato letto sotto lock (siamo dentro `mutex`).
-                if (!audio_only and state.shared.yt.subs_on) {
-                    if (yt_search.currentSubText(state, vs.pos_s)) |sub_txt| {
-                        if (sub_raster) |*r| videomod.drawSubtitle(composited_rgba.*, fr.w, fr.h, r, sub_txt);
+                var label_only_done = false;
+                if (label_only_vid and fr.w == vid_full_w and fr.h == vid_full_h) {
+                    if (name_raster) |*r| {
+                        const lname = gui_state_mod.labelName(state);
+                        if (filenameLabelRect(fr.w, fr.h, r, lname, false)) |lr| {
+                            // Se il frame video è basso e il riquadro dell'etichetta
+                            // invade la fascia dei controlli visibili, ridisegna il
+                            // frame intero per non cancellare un pezzo dei controlli.
+                            const ctrl_top = if (vs.controls > 0.01) fr.h -| videomod.controlsBandRows(fr.h) else fr.h;
+                            if (lr.y + lr.h <= ctrl_top) {
+                                clearRectRgba(composited_rgba.*, fr.w, lr);
+                                drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, lname, label_alpha, null);
+                                pres_dirty = lr;
+                                label_only_done = true;
+                            }
+                        }
                     }
                 }
-                // Fascia trasparente sotto i controlli: piano dmabuf e nessun sottotitolo
-                // (disegnato prima, può cadere nelle righe dello scrim).
-                videomod.drawVideoControls(composited_rgba.*, fr.w, fr.h, vs, raster, gpu_video and !state.shared.yt.subs_on);
-                // Fuori dalla fascia dei controlli il buffer è già quello buono.
-                if (pres_dirty == null) {
-                    if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, gui_state_mod.labelName(state), label_alpha, null);
-                    vid_full_w = fr.w;
-                    vid_full_h = fr.h;
+                if (!label_only_done) {
+                    if (audio_only) {
+                        // Oscilloscopio disegnato a piena finestra (fr = cur_w×cur_h):
+                        // niente static_rgba/composeFrame, si dipinge diretto nel buffer.
+                        videomod.drawOscilloscope(composited_rgba.*, fr.w, fr.h, vs);
+                    } else if (gpu_video and band_only and fr.w == vid_full_w and fr.h == vid_full_h) {
+                        const rows = videomod.controlsBandRows(fr.h);
+                        @memset(composited_rgba.*[@as(usize, fr.w) * (fr.h - rows) * 4 .. @as(usize, fr.w) * fr.h * 4], 0);
+                        pres_dirty = .{ .x = 0, .y = fr.h - rows, .w = fr.w, .h = rows };
+                    } else if (gpu_video) {
+                        // Il frame è già a schermo (subsurface dmabuf, sotto la finestra):
+                        // qui solo trasparenza, su cui vanno controlli e overlay.
+                        @memset(composited_rgba.*[0 .. @as(usize, fr.w) * fr.h * 4], 0);
+                    } else {
+                        // composeFrame copre l'intero buffer fr.w×fr.h (interno + margini
+                        // azzerati riga per riga): nessun memset preventivo.
+                        compose.composeFrame(composited_rgba.*, fr.w, fr.h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, 1.0, 0.0, 0.0, null);
+                    }
+                    const raster: ?*glyph.Raster = if (name_raster) |*r| r else null;
+                    // Sottotitoli YouTube (toggle `c`): cue corrente sopra i controlli,
+                    // sotto ogni overlay. Stato letto sotto lock (siamo dentro `mutex`).
+                    if (!audio_only and state.shared.yt.subs_on) {
+                        if (yt_search.currentSubText(state, vs.pos_s)) |sub_txt| {
+                            if (sub_raster) |*r| videomod.drawSubtitle(composited_rgba.*, fr.w, fr.h, r, sub_txt);
+                        }
+                    }
+                    // Fascia trasparente sotto i controlli: piano dmabuf e nessun sottotitolo
+                    // (disegnato prima, può cadere nelle righe dello scrim).
+                    videomod.drawVideoControls(composited_rgba.*, fr.w, fr.h, vs, raster, gpu_video and !state.shared.yt.subs_on);
+                    // Fuori dalla fascia dei controlli il buffer è già quello buono.
+                    if (pres_dirty == null) {
+                        if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, gui_state_mod.labelName(state), label_alpha, null);
+                        vid_full_w = fr.w;
+                        vid_full_h = fr.h;
+                    }
+                    drawOverlaysLocked(state, composited_rgba.*, fr.w, fr.h, &name_raster, &ui_body, &ui_small, &spin_frame, true);
                 }
-                drawOverlaysLocked(state, composited_rgba.*, fr.w, fr.h, &name_raster, &ui_body, &ui_small, &spin_frame, true);
                 vid_pw = cur_w;
                 vid_ph = cur_h;
                 vid_prev_ctrl = vs.controls;
@@ -845,6 +966,11 @@ fn renderWorker(
         // Spinner dell'overlay YouTube: anima finché ricerca/apertura sono in corso.
         if (state.shared.yt.isActive() and (state.shared.yt.searching or state.shared.yt.opening)) need_render = true;
         var text_animating = false;
+        // Se il solo motivo del ridisegno è la dissolvenza dell'etichetta nome-file,
+        // possiamo passare il suo riquadro come dirty-rect a `presentRgbaRegion`:
+        // `stageFrameRegion` copia comunque il frame nel mailbox, ma il backend
+        // finestra ricompone e danneggia solo quel rettangolo a 60 Hz.
+        var non_label_render = need_render;
         // Dissolvenza dell'etichetta: ridisegna (a 60 Hz) finché l'alpha cambia.
         if (label_ch) {
             need_render = true;
@@ -911,6 +1037,7 @@ fn renderWorker(
                 pending_text_w = cur_w;
                 resize_quiet_s = 0;
                 need_render = true;
+                non_label_render = true;
             }
             // La scrollbar flottante egui possiede l'offset di scroll: la geometria
             // viene da viewport (finestra) e contenuto (testo rasterizzato); `tick`
@@ -926,9 +1053,11 @@ fn renderWorker(
                 state.shared.sc.offset[1] = max_off;
                 state.shared.sc.vel[1] = 0;
                 need_render = true;
+                non_label_render = true;
             }
             if (state.shared.sc.tick(frame_dt)) {
                 need_render = true;
+                non_label_render = true;
                 text_animating = true;
                 if (trace_on) tr[6] += 1;
             }
@@ -936,16 +1065,28 @@ fn renderWorker(
             state.shared.scroll_x = state.shared.sc.scrollX();
         }
 
+        var frame_dirty: ?zrame.Rect = null;
         if (need_render) {
+            loader_clean_w = 0;
             state.shared.file_changed = false;
             last_w = cur_w;
             last_h = cur_h;
 
             if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "frame")) {
+                full_frame_w = 0;
                 state.shared.file_changed = true;
                 state.shared.mutex.unlock(state.io);
                 frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
                 continue;
+            }
+
+            if (!non_label_render and label_ch and full_frame_w == cur_w and full_frame_h == cur_h and
+                !last_mesh_dmabuf and !state.shared.fx.isActive() and !state.shared.yt.isActive() and
+                !state.shared.help and !state.shared.info and state.shared.print.phase == .none)
+            {
+                if (name_raster) |*r| {
+                    frame_dirty = filenameLabelRect(cur_w, cur_h, r, gui_state_mod.labelName(state), !state.shared.is_mesh and print_mod.printable(state));
+                }
             }
 
             if (native and state.shared.is_mesh) {
@@ -1170,12 +1311,17 @@ fn renderWorker(
             }
         }
 
-        // Present FUORI dal lock: il frame è già composto nel buffer del worker
-        // (unico proprietario) e `presentRgba` lo COPIA subito nel mailbox di
-        // zrame (`chrome.stageFrame`, thread-safe) → i callback input non restano
-        // bloccati dietro la copia.
+        // Present FUORI dal lock: `presentRgbaRegion` copia comunque il frame nel
+        // mailbox di zrame (`stageFrameRegion`), ma segnala `frame_dirty` così il
+        // backend finestra ricompone e danneggia solo quel rettangolo (o tutto se null).
         if (did_compose) {
-            win.presentRgba(cur_w, cur_h, composited_rgba.*);
+            win.presentRgbaRegion(cur_w, cur_h, composited_rgba.*, frame_dirty);
+            if (last_mesh_dmabuf) {
+                full_frame_w = 0;
+            } else if (frame_dirty == null) {
+                full_frame_w = cur_w;
+                full_frame_h = cur_h;
+            }
             if (present_pulse > 0) present_pulse -= 1;
             last_label_alpha = label_alpha;
         }
