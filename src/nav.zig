@@ -462,6 +462,14 @@ pub fn decodedBytes(d: *const decoder_mod.Decoded) usize {
 }
 
 fn csvBytes(c: decoder_mod.CsvData) usize {
+    if (c.backing.len > 0) {
+        // Arena contigua (CSV zero-copy, XLSX, ODS): peso esatto in O(1) senza
+        // sovrastimare le stringhe condivise deduplicate o le celle ripetute.
+        const cols = if (c.rows.len > 0) @max(c.headers.len, c.rows[0].len) else c.headers.len;
+        return c.backing.len +
+            c.headers.len * @sizeOf([]const u8) +
+            c.rows.len * (@sizeOf([][]const u8) + cols * @sizeOf([]const u8));
+    }
     // Stima: somma delle prime 1000 righe estrapolata (evita O(celle) esatto).
     var n: usize = 0;
     for (c.headers) |h| n += h.len + 16;

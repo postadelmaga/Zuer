@@ -361,45 +361,91 @@ fn errMsg(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype)
     return .{ .err = msg };
 }
 
-const RowsBuilder = struct {
-    rows: std.ArrayList([][]const u8) = .empty,
+const Span = struct { off: usize, len: usize };
 
-    fn deinitAll(self: *RowsBuilder, allocator: std.mem.Allocator) void {
-        for (self.rows.items) |row| {
-            for (row) |cell| allocator.free(cell);
-            allocator.free(row);
-        }
-        self.rows.deinit(allocator);
+/// Costruttore di fogli su un unico buffer contiguo (`CsvData.backing`): evita
+/// una `malloc`/`free` per ogni singola cella (milioni sui fogli grandi) e riusa
+/// gli stessi offset per celle vuote, stringhe condivise e ripetizioni ODS.
+const RowsBuilder = struct {
+    rows: std.ArrayList([]Span) = .empty,
+    /// Parte con 1 byte sentinella così `backing.len > 0` sempre (anche se tutte
+    /// le celle sono vuote), rispettando il contratto di `CsvData.deinit`.
+    backing: std.ArrayList(u8) = .empty,
+
+    fn ensureSentinel(self: *RowsBuilder, allocator: std.mem.Allocator) !void {
+        if (self.backing.items.len == 0) try self.backing.append(allocator, 0);
     }
 
-    /// Consuma le righe accumulate in un CsvData (prima riga = intestazioni).
+    fn deinitAll(self: *RowsBuilder, allocator: std.mem.Allocator) void {
+        for (self.rows.items) |row| allocator.free(row);
+        self.rows.deinit(allocator);
+        self.backing.deinit(allocator);
+    }
+
+    fn appendBytes(self: *RowsBuilder, allocator: std.mem.Allocator, text: []const u8) !Span {
+        if (text.len == 0) return .{ .off = 0, .len = 0 };
+        try self.ensureSentinel(allocator);
+        const off = self.backing.items.len;
+        try self.backing.appendSlice(allocator, text);
+        return .{ .off = off, .len = text.len };
+    }
+
+    /// Consuma le righe accumulate in un `CsvData` con `backing` posseduto
+    /// (prima riga = intestazioni).
     fn toCsv(self: *RowsBuilder, allocator: std.mem.Allocator) Decoded {
         if (self.rows.items.len == 0) {
-            self.rows.deinit(allocator);
+            self.deinitAll(allocator);
             const msg = allocator.dupe(u8, "Foglio di calcolo vuoto.") catch "";
             return .{ .err = msg };
         }
-        const headers = self.rows.orderedRemove(0);
-        const final_rows = self.rows.toOwnedSlice(allocator) catch {
-            for (headers) |h| allocator.free(h);
-            allocator.free(headers);
-            self.deinitAll(allocator); // le altre righe sono ancora nella lista
+        self.ensureSentinel(allocator) catch {
+            self.deinitAll(allocator);
             return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
         };
-        return .{ .csv = .{ .headers = headers, .rows = final_rows } };
+        const backing = self.backing.toOwnedSlice(allocator) catch {
+            self.deinitAll(allocator);
+            return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
+        };
+        const h_spans = self.rows.items[0];
+        const headers = allocator.alloc([]const u8, h_spans.len) catch {
+            allocator.free(backing);
+            self.deinitAll(allocator);
+            return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
+        };
+        for (h_spans, 0..) |sp, i| headers[i] = backing[sp.off .. sp.off + sp.len];
+
+        const final_rows = allocator.alloc([][]const u8, self.rows.items.len - 1) catch {
+            allocator.free(headers);
+            allocator.free(backing);
+            self.deinitAll(allocator);
+            return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
+        };
+        var built: usize = 0;
+        for (self.rows.items[1..], 0..) |r_spans, ri| {
+            const row = allocator.alloc([]const u8, r_spans.len) catch {
+                for (final_rows[0..built]) |r| allocator.free(r);
+                allocator.free(final_rows);
+                allocator.free(headers);
+                allocator.free(backing);
+                self.deinitAll(allocator);
+                return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
+            };
+            for (r_spans, 0..) |sp, ci| row[ci] = backing[sp.off .. sp.off + sp.len];
+            final_rows[ri] = row;
+            built += 1;
+        }
+        self.deinitAll(allocator);
+        return .{ .csv = .{ .headers = headers, .rows = final_rows, .backing = backing } };
     }
 
-    /// Aggiunge come riga le celle accumulate in `cells`, che resta vuota. Se manca
-    /// la memoria libera le celle e ritorna false: la riga non è entrata e non è
-    /// più di nessuno.
-    fn pushRow(self: *RowsBuilder, allocator: std.mem.Allocator, cells: *std.ArrayList([]const u8)) bool {
+    /// Aggiunge come riga gli span accumulati in `cells`, che resta vuota. Se
+    /// manca la memoria svuota `cells` e ritorna false.
+    fn pushRow(self: *RowsBuilder, allocator: std.mem.Allocator, cells: *std.ArrayList(Span)) bool {
         const row = cells.toOwnedSlice(allocator) catch {
-            for (cells.items) |c| allocator.free(c);
             cells.clearAndFree(allocator);
             return false;
         };
         self.rows.append(allocator, row) catch {
-            for (row) |c| allocator.free(c);
             allocator.free(row);
             return false;
         };
@@ -926,20 +972,30 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
     errdefer builder.deinitAll(allocator);
     const ns = Ns.of(sheet_xml, "sheetData");
 
+    // Memo degli span già copiati in `builder.backing` per ciascuna stringa condivisa:
+    // una stessa stringa usata in migliaia di celle occupa i byte una volta sola.
+    const shared_spans: ?[]?Span = if (shared.len > 0) allocator.alloc(?Span, shared.len) catch null else null;
+    defer if (shared_spans) |ss| allocator.free(ss);
+    if (shared_spans) |ss| @memset(ss, null);
+
+    var scratch: std.Io.Writer.Allocating = .init(allocator);
+    defer scratch.deinit();
+
     var pos: usize = 0;
     while (ns.tag(sheet_xml, pos, "row")) |r_at| {
         if (builder.rows.items.len >= max_sheet_rows or budget.cellsExhausted()) break;
         const open_end = std.mem.indexOfScalarPos(u8, sheet_xml, r_at, '>') orelse break;
         if (sheet_xml[open_end - 1] == '/') {
             // riga vuota auto-chiusa
-            builder.rows.append(allocator, allocator.alloc([]const u8, 0) catch break) catch break;
+            builder.rows.append(allocator, allocator.alloc(Span, 0) catch break) catch break;
             pos = open_end + 1;
             continue;
         }
         const r_close = ns.close(sheet_xml, open_end, "row") orelse break;
         const inner = sheet_xml[open_end + 1 .. r_close[0]];
 
-        var cells = std.ArrayList([]const u8).empty;
+        var cells = std.ArrayList(Span).empty;
+        defer cells.deinit(allocator);
 
         var cpos: usize = 0;
         while (ns.tag(inner, cpos, "c")) |c_at| {
@@ -953,19 +1009,16 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
             else
                 cells.items.len;
 
-            // celle mancanti tra l'ultima e questa → vuote
+            // celle mancanti tra l'ultima e questa → vuote (span 0, nessuna allocazione)
             while (cells.items.len < @min(col, max_sheet_cols)) {
                 if (!budget.takeCell(0)) break;
-                cells.append(allocator, allocator.dupe(u8, "") catch break) catch break;
+                cells.append(allocator, .{ .off = 0, .len = 0 }) catch break;
             }
             if (budget.cellsExhausted()) break;
 
-            var value: []const u8 = allocator.dupe(u8, "") catch break;
+            var span: Span = .{ .off = 0, .len = 0 };
             if (!self_closing) {
-                const c_close = ns.close(inner, c_open_end, "c") orelse {
-                    allocator.free(value);
-                    break;
-                };
+                const c_close = ns.close(inner, c_open_end, "c") orelse break;
                 const cell_inner = inner[c_open_end + 1 .. c_close[0]];
                 const cell_type = attrValue(open_tag, "t") orelse "";
 
@@ -974,24 +1027,31 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
                         // indice nelle shared strings
                         if (std.fmt.parseInt(usize, raw, 10) catch null) |idx| {
                             if (idx < shared.len) {
-                                allocator.free(value);
                                 if (!budget.fits(shared[idx].len)) break;
-                                value = allocator.dupe(u8, shared[idx]) catch break;
+                                if (shared_spans) |ss| {
+                                    if (ss[idx]) |cached| {
+                                        span = cached;
+                                    } else {
+                                        span = builder.appendBytes(allocator, shared[idx]) catch break;
+                                        ss[idx] = span;
+                                    }
+                                } else {
+                                    span = builder.appendBytes(allocator, shared[idx]) catch break;
+                                }
                             }
                         }
                     } else {
-                        allocator.free(value);
-                        value = xmlTextDupe(allocator, raw) catch break;
+                        scratch.clearRetainingCapacity();
+                        appendXmlText(&scratch.writer, raw) catch break;
+                        if (!budget.fits(scratch.written().len)) break;
+                        span = builder.appendBytes(allocator, scratch.written()) catch break;
                     }
                 } else if (std.mem.eql(u8, cell_type, "inlineStr")) {
                     // `<is>` con uno o più run (`<r><t>…</t></r>`): tutti, in ordine.
-                    var buf: std.Io.Writer.Allocating = .init(allocator);
-                    defer buf.deinit();
-                    if (appendRuns(&buf.writer, ns, cell_inner)) |_| {
-                        if (buf.toOwnedSlice()) |txt| {
-                            allocator.free(value);
-                            value = txt;
-                        } else |_| {}
+                    scratch.clearRetainingCapacity();
+                    if (appendRuns(&scratch.writer, ns, cell_inner)) |_| {
+                        if (!budget.fits(scratch.written().len)) break;
+                        span = builder.appendBytes(allocator, scratch.written()) catch break;
                     } else |_| {}
                 }
                 cpos = c_close[1];
@@ -1001,14 +1061,8 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
 
             // Il budget conta la cella col suo testo: una stringa condivisa enorme
             // ripetuta in ogni cella è l'amplificazione che deve fermare.
-            if (!budget.takeCell(value.len)) {
-                allocator.free(value);
-                break;
-            }
-            cells.append(allocator, value) catch {
-                allocator.free(value);
-                break;
-            };
+            if (!budget.takeCell(span.len)) break;
+            cells.append(allocator, span) catch break;
         }
 
         if (!builder.pushRow(allocator, &cells)) break;
@@ -1056,6 +1110,8 @@ fn parseOdsTable(content: []const u8, allocator: std.mem.Allocator) Decoded {
 
     var builder = RowsBuilder{};
     errdefer builder.deinitAll(allocator);
+    var scratch: std.Io.Writer.Allocating = .init(allocator);
+    defer scratch.deinit();
 
     var pos: usize = 0;
     while (findTag(table, pos, "table:table-row")) |r_at| {
@@ -1068,15 +1124,13 @@ fn parseOdsTable(content: []const u8, allocator: std.mem.Allocator) Decoded {
         const r_end = std.mem.indexOfPos(u8, table, open_end, "</table:table-row>") orelse break;
         const inner = table[open_end + 1 .. r_end];
 
-        var cells = std.ArrayList([]const u8).empty;
+        var cells = std.ArrayList(Span).empty;
+        defer cells.deinit(allocator);
 
         var cpos: usize = 0;
-        while (nextOdsCell(inner, cpos, allocator)) |cell| {
+        while (nextOdsCell(inner, cpos, &scratch)) |cell| {
             cpos = cell.next_pos;
-            if (cells.items.len >= max_sheet_cols) {
-                allocator.free(cell.text); // `nextOdsCell` l'ha allocato per noi
-                break;
-            }
+            if (cells.items.len >= max_sheet_cols) break;
 
             // LibreOffice riempie la riga fino a 16k colonne con un'unica
             // cella vuota ripetuta: le ripetizioni vuote oltre poche unità
@@ -1087,22 +1141,20 @@ fn parseOdsTable(content: []const u8, allocator: std.mem.Allocator) Decoded {
             }
             if (cell.text.len == 0 and repeat > 8) repeat = 1;
             repeat = @min(repeat, max_sheet_cols - cells.items.len);
+            if (repeat == 0) continue;
 
+            if (!budget.fits(cell.text.len)) break;
+            const span = builder.appendBytes(allocator, cell.text) catch break;
             var r: usize = 0;
             while (r < repeat) : (r += 1) {
-                if (!budget.takeCell(cell.text.len)) break;
-                const dup = allocator.dupe(u8, cell.text) catch break;
-                cells.append(allocator, dup) catch {
-                    allocator.free(dup);
-                    break;
-                };
+                if (!budget.takeCell(span.len)) break;
+                cells.append(allocator, span) catch break;
             }
-            allocator.free(cell.text);
         }
 
         // Le celle vuote in coda non portano informazione
         while (cells.items.len > 0 and cells.items[cells.items.len - 1].len == 0) {
-            allocator.free(cells.pop().?);
+            _ = cells.pop();
         }
 
         if (!builder.pushRow(allocator, &cells)) break;
@@ -1114,11 +1166,11 @@ fn parseOdsTable(content: []const u8, allocator: std.mem.Allocator) Decoded {
 
 const OdsCell = struct {
     open_tag: []const u8,
-    text: []const u8, // allocata, di proprietà del chiamante
+    text: []const u8, // slice dentro `scratch`, valida fino alla prossima chiamata
     next_pos: usize,
 };
 
-fn nextOdsCell(inner: []const u8, from: usize, allocator: std.mem.Allocator) ?OdsCell {
+fn nextOdsCell(inner: []const u8, from: usize, scratch: *std.Io.Writer.Allocating) ?OdsCell {
     const plain_at = findTag(inner, from, "table:table-cell");
     const cov_at = findTag(inner, from, "table:covered-table-cell");
     // Prendi la più vicina tra cella normale e cella coperta
@@ -1130,9 +1182,9 @@ fn nextOdsCell(inner: []const u8, from: usize, allocator: std.mem.Allocator) ?Od
     const open_end = std.mem.indexOfScalarPos(u8, inner, cell_at, '>') orelse return null;
     const open_tag = inner[cell_at..open_end];
 
+    scratch.clearRetainingCapacity();
     if (inner[open_end - 1] == '/') {
-        const empty = allocator.dupe(u8, "") catch return null;
-        return .{ .open_tag = open_tag, .text = empty, .next_pos = open_end + 1 };
+        return .{ .open_tag = open_tag, .text = "", .next_pos = open_end + 1 };
     }
 
     const close_needle = "</table:table-cell>";
@@ -1140,8 +1192,6 @@ fn nextOdsCell(inner: []const u8, from: usize, allocator: std.mem.Allocator) ?Od
     const cell_inner = inner[open_end + 1 .. c_end];
 
     // Testo = contenuto dei <text:p>, uniti da spazio, tag interni ignorati
-    var buf: std.Io.Writer.Allocating = .init(allocator);
-    defer buf.deinit();
     var first = true;
     var ppos: usize = 0;
     while (findTag(cell_inner, ppos, "text:p")) |p_at| {
@@ -1151,14 +1201,13 @@ fn nextOdsCell(inner: []const u8, from: usize, allocator: std.mem.Allocator) ?Od
             continue;
         }
         const p_end = std.mem.indexOfPos(u8, cell_inner, p_open_end, "</text:p>") orelse break;
-        if (!first) buf.writer.writeByte(' ') catch break;
+        if (!first) scratch.writer.writeByte(' ') catch break;
         first = false;
-        stripTagsInto(&buf.writer, cell_inner[p_open_end + 1 .. p_end]) catch break;
+        stripTagsInto(&scratch.writer, cell_inner[p_open_end + 1 .. p_end]) catch break;
         ppos = p_end + "</text:p>".len;
     }
 
-    const text = buf.toOwnedSlice() catch return null;
-    return .{ .open_tag = open_tag, .text = text, .next_pos = c_end + close_needle.len };
+    return .{ .open_tag = open_tag, .text = scratch.written(), .next_pos = c_end + close_needle.len };
 }
 
 /// Testo di un frammento XML senza i tag, con entity decodificate.
