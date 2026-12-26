@@ -399,6 +399,69 @@ fn drawPopups(state: *GuiAppState, buf: []u8, W: u32, H: u32, raster: *glyph.Ras
     print_mod.draw(buf, W, H, raster, &state.shared.print);
 }
 
+/// Assicura che il framebuffer RGBA del worker (`composited_rgba`, 4-byte
+/// aligned per il `Canvas` di zicro) contenga almeno `cur_w × cur_h × 4` byte.
+/// Su OOM azzera lo slice (il vecchio è già liberato), logga e ritorna false
+/// così il worker salta il frame invece di terminare lasciando la finestra morta.
+fn ensureFramebuffer(gpa: std.mem.Allocator, composited_rgba: *[]align(4) u8, cur_w: u32, cur_h: u32, comptime tag: []const u8) bool {
+    const need = @as(usize, cur_w) * cur_h * 4;
+    if (composited_rgba.len >= need) return true;
+    gpa.free(composited_rgba.*);
+    composited_rgba.* = gpa.alignedAlloc(u8, .@"4", need) catch |e| {
+        composited_rgba.* = &.{};
+        std.debug.print("[gui] alloc framebuffer ({s}) fallita: {s}\n", .{ tag, @errorName(e) });
+        return false;
+    };
+    return true;
+}
+
+/// Disegna gli overlay comuni (esploratore file, ricerca YouTube e popup) sopra
+/// il frame `W × H`. Con `shared.mutex` acquisito.
+fn drawOverlaysLocked(
+    state: *GuiAppState,
+    buf: []u8,
+    W: u32,
+    H: u32,
+    name_raster: *?glyph.Raster,
+    ui_body: *?glyph.Raster,
+    ui_small: *?glyph.Raster,
+    spin_frame: *u32,
+    draw_popups: bool,
+) void {
+    if (state.shared.fx.active) {
+        if (uiFonts(ui_body, ui_small)) |f| file_explorer.drawOverlay(buf, W, H, state, f);
+    }
+    if (state.shared.yt.active) {
+        if (uiFonts(ui_body, ui_small)) |f| yt_search.drawOverlay(buf, W, H, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
+        spin_frame.* +%= 1;
+    }
+    if (draw_popups) {
+        if (name_raster.*) |*r| drawPopups(state, buf, W, H, r);
+    }
+}
+
+/// Aggiorna il blocco delle proporzioni della finestra sul contenuto corrente
+/// (video, immagini, pagine PDF; libero su testo, tabelle, mesh e audio-only).
+/// Con `shared.mutex` acquisito.
+fn updateWindowAspectLocked(state: *GuiAppState, win: *zrame.Window, win_aspect: *u64) void {
+    var want_aspect: u64 = 0;
+    var video_on = false;
+    if (comptime has_video) {
+        if (state.video.isActive()) {
+            video_on = true;
+            if (!state.video.audio_only) if (state.video.decoder) |dec| {
+                if (dec.src_w > 0 and dec.src_h > 0) want_aspect = @as(u64, dec.src_w) << 32 | dec.src_h;
+            };
+        }
+    }
+    if (!video_on) want_aspect = gui_state_mod.imageAspectLocked(&state.shared);
+    if (state.shared.loading) want_aspect = win_aspect.*;
+    if (want_aspect != win_aspect.*) {
+        win_aspect.* = want_aspect;
+        win.setContentAspect(@intCast(want_aspect >> 32), @intCast(want_aspect & 0xffff_ffff));
+    }
+}
+
 fn renderWorker(
     win: *zrame.Window,
     state: *GuiAppState,
@@ -515,28 +578,7 @@ fn renderWorker(
             state.shared.file_changed = true;
         }
 
-        // La finestra tiene le proporzioni del contenuto mentre la si ridimensiona
-        // (niente bande nere ai lati): video (sorgente), immagini e pagine PDF.
-        // Libera su testo, tabelle, mesh e audio-only (l'oscilloscopio riempie
-        // qualsiasi forma). Durante un caricamento resta quella di prima.
-        {
-            var want_aspect: u64 = 0;
-            var video_on = false;
-            if (comptime has_video) {
-                if (state.video.isActive()) {
-                    video_on = true;
-                    if (!state.video.audio_only) if (state.video.decoder) |dec| {
-                        if (dec.src_w > 0 and dec.src_h > 0) want_aspect = @as(u64, dec.src_w) << 32 | dec.src_h;
-                    };
-                }
-            }
-            if (!video_on) want_aspect = gui_state_mod.imageAspectLocked(&state.shared);
-            if (state.shared.loading) want_aspect = win_aspect;
-            if (want_aspect != win_aspect) {
-                win_aspect = want_aspect;
-                win.setContentAspect(@intCast(want_aspect >> 32), @intCast(want_aspect & 0xffff_ffff));
-            }
-        }
+        updateWindowAspectLocked(state, win, &win_aspect);
 
         // Traccia da quanto dura il caricamento per la soglia anti-flash.
         const now_loading = state.shared.loading;
@@ -564,29 +606,15 @@ fn renderWorker(
             // frecce e Invio agivano su una griglia che non si vedeva.
             const overlay_open = state.shared.fx.active or state.shared.yt.active;
             if (!overlay_open) state.shared.mutex.unlock(state.io);
-            if (composited_rgba.len < cur_w * cur_h * 4) {
-                state.gpa.free(composited_rgba.*);
-                // 4-byte aligned: la fase di compose lo rilegge come []u32 per il
-                // Canvas straight di zicro (scrollbar).
-                composited_rgba.* = state.gpa.alignedAlloc(u8, .@"4", cur_w * cur_h * 4) catch |e| {
-                    // Non uccidere il worker (finestra viva ma congelata per
-                    // sempre): azzera lo slice (il vecchio è già stato liberato),
-                    // logga, salta il frame e riprova al prossimo giro.
-                    composited_rgba.* = &.{};
-                    std.debug.print("[gui] alloc framebuffer (loader) fallita: {s}\n", .{@errorName(e)});
-                    if (overlay_open) state.shared.mutex.unlock(state.io);
-                    frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
-                    continue;
-                };
+            if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "loader")) {
+                if (overlay_open) state.shared.mutex.unlock(state.io);
+                frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
+                continue;
             }
             drawLoader(composited_rgba.*, cur_w, cur_h, spin_frame);
             if (overlay_open) {
-                if (state.shared.fx.active) {
-                    if (uiFonts(&ui_body, &ui_small)) |f| file_explorer.drawOverlay(composited_rgba.*, cur_w, cur_h, state, f);
-                }
-                if (state.shared.yt.active) {
-                    if (uiFonts(&ui_body, &ui_small)) |f| yt_search.drawOverlay(composited_rgba.*, cur_w, cur_h, state, f, @as(f32, @floatFromInt(spin_frame)) / 60.0);
-                }
+                var ov_spin = spin_frame;
+                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &ov_spin, false);
                 state.shared.mutex.unlock(state.io);
             }
             win.presentRgba(cur_w, cur_h, composited_rgba.*);
@@ -601,17 +629,10 @@ fn renderWorker(
         // `has_video` only: the player is libav-backed, gated out when video is off.
         if (has_video and state.video.isActive()) {
             const vs = &state.video;
-            if (composited_rgba.len < cur_w * cur_h * 4) {
-                state.gpa.free(composited_rgba.*);
-                composited_rgba.* = state.gpa.alignedAlloc(u8, .@"4", cur_w * cur_h * 4) catch |e| {
-                    // Come per il loader: niente `break` (worker morto = finestra
-                    // congelata), si salta il frame e si ritenta al giro dopo.
-                    composited_rgba.* = &.{};
-                    std.debug.print("[gui] alloc framebuffer (video) fallita: {s}\n", .{@errorName(e)});
-                    state.shared.mutex.unlock(state.io);
-                    frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
-                    continue;
-                };
+            if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "video")) {
+                state.shared.mutex.unlock(state.io);
+                frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
+                continue;
             }
             // Audio-only (mp3, wav…): nessun frame video da decodificare, il
             // "frame" è l'oscilloscopio disegnato più sotto direttamente nel buffer
@@ -726,14 +747,7 @@ fn renderWorker(
                     vid_full_w = fr.w;
                     vid_full_h = fr.h;
                 }
-                if (state.shared.fx.active) {
-                    if (uiFonts(&ui_body, &ui_small)) |f| file_explorer.drawOverlay(composited_rgba.*, fr.w, fr.h, state, f);
-                }
-                if (yt_active) {
-                    if (uiFonts(&ui_body, &ui_small)) |f| yt_search.drawOverlay(composited_rgba.*, fr.w, fr.h, state, f, @as(f32, @floatFromInt(spin_frame)) / 60.0);
-                    spin_frame +%= 1;
-                }
-                if (name_raster) |*r| drawPopups(state, composited_rgba.*, fr.w, fr.h, r);
+                drawOverlaysLocked(state, composited_rgba.*, fr.w, fr.h, &name_raster, &ui_body, &ui_small, &spin_frame, true);
                 vid_pw = cur_w;
                 vid_ph = cur_h;
                 vid_prev_ctrl = vs.controls;
@@ -882,20 +896,11 @@ fn renderWorker(
             last_w = cur_w;
             last_h = cur_h;
 
-            if (composited_rgba.len < cur_w * cur_h * 4) {
-                state.gpa.free(composited_rgba.*);
-                // 4-byte aligned: rilettura come []u32 per il Canvas straight (scrollbar).
-                composited_rgba.* = state.gpa.alignedAlloc(u8, .@"4", cur_w * cur_h * 4) catch |e| {
-                    // Niente `break`: si salta il frame e si ritenta. `file_changed`
-                    // viene riarmato (è appena stato azzerato qui sopra) così il
-                    // prossimo giro rientra in questo ramo e riprova il render.
-                    composited_rgba.* = &.{};
-                    state.shared.file_changed = true;
-                    std.debug.print("[gui] alloc framebuffer fallita: {s}\n", .{@errorName(e)});
-                    state.shared.mutex.unlock(state.io);
-                    frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
-                    continue;
-                };
+            if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "frame")) {
+                state.shared.file_changed = true;
+                state.shared.mutex.unlock(state.io);
+                frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
+                continue;
             }
 
             if (native and state.shared.is_mesh) {
@@ -1012,16 +1017,7 @@ fn renderWorker(
             // l'unlock: label e flag lì.
             if (mesh_push == null and mesh_voxel_push == null and !mesh_reuse) {
                 if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, gui_state_mod.labelName(state), label_alpha, if (print_mod.printable(state)) state.shared.print.hover else null);
-                // Esploratore file sotto l'eventuale overlay YouTube (siamo sotto lock).
-                if (state.shared.fx.active) {
-                    if (uiFonts(&ui_body, &ui_small)) |f| file_explorer.drawOverlay(composited_rgba.*, cur_w, cur_h, state, f);
-                }
-                // Overlay di ricerca YouTube, sopra tutto (siamo ancora sotto lock).
-                if (state.shared.yt.active) {
-                    if (uiFonts(&ui_body, &ui_small)) |f| yt_search.drawOverlay(composited_rgba.*, cur_w, cur_h, state, f, @as(f32, @floatFromInt(spin_frame)) / 60.0);
-                    spin_frame +%= 1;
-                }
-                if (name_raster) |*r| drawPopups(state, composited_rgba.*, cur_w, cur_h, r);
+                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true);
                 did_compose = true;
             }
         }
@@ -1111,14 +1107,7 @@ fn renderWorker(
                 // Overlay (esploratore file + YouTube) anche sulle mesh: qui il frame
                 // è composto fuori dal lock, quindi lo stato va riletto sotto mutex.
                 state.shared.mutex.lockUncancelable(state.io);
-                if (state.shared.fx.active) {
-                    if (uiFonts(&ui_body, &ui_small)) |f| file_explorer.drawOverlay(composited_rgba.*, cur_w, cur_h, state, f);
-                }
-                if (state.shared.yt.active) {
-                    if (uiFonts(&ui_body, &ui_small)) |f| yt_search.drawOverlay(composited_rgba.*, cur_w, cur_h, state, f, @as(f32, @floatFromInt(spin_frame)) / 60.0);
-                    spin_frame +%= 1;
-                }
-                if (name_raster) |*r| drawPopups(state, composited_rgba.*, cur_w, cur_h, r);
+                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true);
                 state.shared.mutex.unlock(state.io);
                 did_compose = true;
             } else if (mesh_reuse) {
