@@ -245,7 +245,9 @@ fn followPoll(state: *GuiAppState, viewport_h: u32) bool {
         @as(f32, @floatFromInt(state.shared.static_h)) - 2.0;
 
     if (st.size < off) {
-        // Troncato/ruotato: butta il testo vecchio e riparti dal file nuovo.
+        // Troncato/ruotato: alloca e leggi PRIMA di liberare `text_doc` così un
+        // OOM qui lascia intatto il layout corrente; una volta liberato `text_doc`,
+        // ogni uscita bumpa `load_seq` per forzare il re-layout.
         const fresh = state.gpa.alloc(u8, @intCast(st.size)) catch return false;
         const n = f.readPositionalAll(state.io, fresh, 0) catch 0;
         var kept: []u8 = fresh;
@@ -255,16 +257,34 @@ fn followPoll(state: *GuiAppState, viewport_h: u32) bool {
                 break :blk fresh;
             };
         }
+        gui_state_mod.freeTextDoc(state);
+        freeTextLines(state);
+        state.shared.sel_active = false;
+        state.shared.sel_selecting = false;
+        defer {
+            state.shared.load_seq +%= 1;
+            state.shared.file_changed = true;
+        }
         state.gpa.free(@constCast(state.shared.decoded.text));
         state.shared.decoded.text = kept;
         state.shared.follow_off = kept.len;
-        state.shared.load_seq +%= 1;
-        state.shared.file_changed = true;
         return pinned;
     }
 
     const add: usize = @intCast(st.size - off);
     const old_len = state.shared.decoded.text.len;
+    // Libera `text_doc` PRIMA del realloc: un realloc che sposta il buffer
+    // renderebbe pendenti i Run del layout ritenuto se il re-layout fallisse.
+    // Da qui in poi ogni uscita (realloc fallito, lettura fallita o 0 byte)
+    // deve rifare l'impaginazione, altrimenti la finestra resterebbe vuota.
+    gui_state_mod.freeTextDoc(state);
+    freeTextLines(state);
+    state.shared.sel_active = false;
+    state.shared.sel_selecting = false;
+    defer {
+        state.shared.load_seq +%= 1;
+        state.shared.file_changed = true;
+    }
     var buf = state.gpa.realloc(@constCast(state.shared.decoded.text), old_len + add) catch return false;
     // Dopo il realloc il vecchio slice non è più valido: aggiorna subito lo stato.
     state.shared.decoded.text = buf;
@@ -278,8 +298,6 @@ fn followPoll(state: *GuiAppState, viewport_h: u32) bool {
     }
     if (n == 0) return false;
     state.shared.follow_off = off + n;
-    state.shared.load_seq +%= 1;
-    state.shared.file_changed = true;
     return pinned;
 }
 
