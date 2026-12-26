@@ -38,6 +38,8 @@ caso facce_ok.glb mesh; caso facce.glb error
 caso texture.glb mesh; caso texture_grande.glb mesh; caso texture_tante.glb mesh
 # #34 — coordinate non finite: diventano 0, niente NaN nel modello.
 caso nan.obj mesh '[[,:]-?(nan|inf)[],]'; caso nan.stl mesh '[[,:]-?(nan|inf)[],]'; caso huge.obj mesh
+# PLY binario con elementi senza proprietà e conteggi enormi: nessun ciclo infinito.
+caso empty_elem.ply mesh
 # #30 — documenti che si gonfiano: troncati dal budget, non rifiutati.
 caso sano.xlsx csv; caso sano.ods csv; caso sano.pptx text
 caso condivisa.xlsx csv; caso riempimento.xlsx csv; caso ripetute.ods csv; caso alias.pptx text

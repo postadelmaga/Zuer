@@ -47,6 +47,7 @@ pub const Format = enum {
     bzip2,
     // modelli 3D
     glb,
+    ply,
     // audio / video
     mp4,
     matroska,
@@ -121,6 +122,7 @@ fn info(f: Format) Info {
         .zstd => .{ .plugin = "tar", .mime = "application/zstd", .label = "Zstandard" },
         .bzip2 => .{ .plugin = "tar", .mime = "application/x-bzip2", .label = "bzip2" },
         .glb => .{ .plugin = "glb", .mime = "model/gltf-binary", .label = "glTF binario", .min_len = 20 },
+        .ply => .{ .plugin = "mesh", .mime = "application/octet-stream", .label = "PLY", .min_len = 16 },
         .mp4 => .{ .plugin = "media", .mime = "video/mp4", .label = "MP4/QuickTime" },
         .matroska => .{ .plugin = "media", .mime = "video/x-matroska", .label = "Matroska/WebM" },
         .avi => .{ .plugin = "media", .mime = "video/x-msvideo", .label = "AVI" },
@@ -214,6 +216,7 @@ fn classify(b: []const u8) Format {
 
     // --- modelli 3D
     if (at(b, 0, "glTF") and (readU32Le(b, 4) orelse 0) == 2) return .glb;
+    if ((at(b, 0, "ply\n") or at(b, 0, "ply\r\n")) and std.mem.indexOf(u8, b[0..@min(b.len, 256)], "format ") != null) return .ply;
 
     // --- audio / video
     if (at(b, 0, "\x1a\x45\xdf\xa3")) return .matroska;

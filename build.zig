@@ -594,8 +594,24 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "decoder", .module = decoder_mod }},
+            .imports = &.{.{ .name = "decoder", .module = plugin_sdk_mod }},
         }) });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+    {
+        // Decoder glTF/GLB (data-URI, risoluzione URI relativi sicura).
+        const t = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/decoders/glb.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "decoder", .module = plugin_sdk_mod }},
+        }) });
+        t.root_module.addIncludePath(b.path("vendor/stb"));
+        t.root_module.addCSourceFile(.{
+            .file = b.path("vendor/stb/stb_image_impl.c"),
+            .flags = &.{ "-O2", "-fno-sanitize=undefined" },
+        });
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
     {

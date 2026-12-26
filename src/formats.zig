@@ -39,8 +39,8 @@ pub const plugins = [_]Entry{
     .{ .plugin = "markdown", .exts = "md,markdown" },
     .{ .plugin = "archive", .exts = "zip,jar,apk,cbz,epub,xpi,whl" },
     .{ .plugin = "tar", .exts = "tar,tgz,tar.gz,7z,rar,xz,txz,bz2,tbz,tbz2,zst,tzst,lz,lzma,tlz,iso,cab,cpio,xar,pkg,rpm,lha,lzh" },
-    .{ .plugin = "glb", .exts = "glb" },
-    .{ .plugin = "mesh", .exts = "obj,stl" },
+    .{ .plugin = "glb", .exts = "glb,gltf" },
+    .{ .plugin = "mesh", .exts = "obj,stl,ply" },
     // Su macOS anche i formati di `textutil`.
     .{ .plugin = "office", .exts = "docx,pptx,odt,odp,xlsx,xlsm,ods" ++ (if (builtin.os.tag == .macos) ",doc,dot,rtf,webarchive,wordml" else "") },
     .{ .plugin = "pdf", .exts = "pdf" },
@@ -54,15 +54,33 @@ pub fn extensionsOf(comptime plugin: []const u8) []const u8 {
     @compileError("formats.zig non conosce il plugin '" ++ plugin ++ "'");
 }
 
-/// Il plugin che apre `ext` (senza punto, maiuscole indifferenti), o null.
-pub fn pluginFor(ext: []const u8) ?[]const u8 {
-    for (&plugins) |*p| {
+const ext_map = blk: {
+    @setEvalBranchQuota(200_000);
+    var total: usize = 0;
+    for (plugins) |p| {
+        var it = std.mem.tokenizeScalar(u8, p.exts, ',');
+        while (it.next()) |_| total += 1;
+    }
+    const KV = struct { []const u8, []const u8 };
+    var kvs: [total]KV = undefined;
+    var idx: usize = 0;
+    for (plugins) |p| {
         var it = std.mem.tokenizeScalar(u8, p.exts, ',');
         while (it.next()) |e| {
-            if (std.ascii.eqlIgnoreCase(ext, e)) return p.plugin;
+            kvs[idx] = .{ e, p.plugin };
+            idx += 1;
         }
     }
-    return null;
+    break :blk std.StaticStringMap([]const u8).initComptime(kvs);
+};
+
+/// Il plugin che apre `ext` (senza punto, maiuscole indifferenti), o null.
+/// Ricerca O(1) sulla mappa generata a comptime da `plugins`.
+pub fn pluginFor(ext: []const u8) ?[]const u8 {
+    if (ext.len == 0 or ext.len > 24) return null;
+    var lower: [24]u8 = undefined;
+    for (ext, 0..) |c, i| lower[i] = std.ascii.toLower(c);
+    return ext_map.get(lower[0..ext.len]);
 }
 
 pub fn hasPlugin(name: []const u8) bool {
@@ -75,7 +93,7 @@ pub fn hasPlugin(name: []const u8) bool {
 // ── Forma della finestra per estensione ─────────────────────────────────────
 
 pub const shape_image = [_][]const u8{ "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "avif", "heic", "heif", "jxl", "jp2", "exr", "ico", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf" };
-pub const shape_mesh = [_][]const u8{ "obj", "stl", "glb", "gltf", "ply", "fbx", "dae", "3ds" };
+pub const shape_mesh = [_][]const u8{ "obj", "stl", "glb", "gltf", "ply" };
 pub const shape_video = [_][]const u8{ "mp4", "mkv", "webm", "mov", "qt", "avi", "divx", "m4v", "wmv", "asf", "flv", "f4v", "mpg", "mpeg", "mpe", "m1v", "m2v", "vob", "ts", "mts", "m2ts", "m2t", "3gp", "3g2", "ogv", "dv" };
 /// Audio: stessa strada del player (`.video`), che senza traccia video ripiega
 /// sull'oscilloscopio. mid/midi restano al loro synth, fuori da qui.
@@ -85,7 +103,7 @@ pub const shape_table = [_][]const u8{ "csv", "tsv", "xlsx", "xls", "ods", "zip"
 /// Estensioni delle liste qui sopra che la tabella dei plugin non conferma, e perché.
 const shape_exceptions = [_][]const u8{
     // Formati riconosciuti per la forma ma che nessun plugin apre.
-    "gltf", "ply", "fbx", "dae", "3ds", "xls",
+    "xls",
     // `.ts` è MPEG-TS per il player e TypeScript per il plugin `text`: il player
     // prova per primo, e se non è un video il decode per contenuto fa il resto.
     "ts",
@@ -111,6 +129,8 @@ test "pluginFor ed extensionsOf" {
     try std.testing.expectEqualStrings("csv", pluginFor("TSV").?);
     try std.testing.expectEqualStrings("tar", pluginFor("tar.gz").?);
     try std.testing.expectEqualStrings("media", pluginFor("Mp4").?);
+    try std.testing.expectEqualStrings("glb", pluginFor("GLTF").?);
+    try std.testing.expectEqualStrings("mesh", pluginFor("ply").?);
     try std.testing.expect(pluginFor("") == null);
     try std.testing.expect(pluginFor("xyz") == null);
     try std.testing.expectEqualStrings("csv,tsv", comptime extensionsOf("csv"));

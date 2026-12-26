@@ -13,7 +13,7 @@ le novità sono in [RELEASE.md](RELEASE.md).
 - **Documenti**: PDF, Word (`.docx`), PowerPoint (`.pptx`), OpenDocument (`.odt`, `.odp`)
 - **Immagini**: PNG, JPEG, WebP, GIF, SVG, HEIC, AVIF, TIFF, RAW delle fotocamere e altre
 - **Video e audio**: MP4, MKV, WebM, MOV, AVI, MP3, FLAC, WAV, Ogg, MIDI e molti altri
-- **Modelli 3D**: OBJ, STL, glTF/GLB, PLY, FBX
+- **Modelli 3D**: OBJ, STL, glTF/GLB, PLY
 - **Archivi**: ZIP, TAR (anche compressi), 7z, RAR, ISO e altri: ne mostra il contenuto
 
 Il formato si riconosce dal contenuto, anche se l'estensione manca o è sbagliata.

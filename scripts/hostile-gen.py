@@ -23,6 +23,16 @@ nanf = struct.pack('<f', float('nan')); inff = struct.pack('<f', float('inf'))
 tri = struct.pack('<3f',0,0,1) + nanf + struct.pack('<2f',0,0) + struct.pack('<3f',1,0,0) + struct.pack('<f',0)+inff+struct.pack('<f',0) + b'\0\0'
 tri2 = struct.pack('<12f',0,0,1, 0,0,0, 1,0,0, 0,1,0) + b'\0\0'
 open('nan.stl','wb').write(b'\0'*80 + struct.pack('<I',2) + tri + tri2)
+# PLY binario ostile: elementi `other` e `face` senza proprietà con conteggi enormi
+# (un ciclo non limitato dai byte del file girerebbe all'infinito).
+ply_hdr = (
+    b"ply\nformat binary_little_endian 1.0\n"
+    b"element empty 1000000000000\n"
+    b"element vertex 3\nproperty float x\nproperty float y\nproperty float z\n"
+    b"element face 40000000\n"
+    b"end_header\n"
+)
+open('empty_elem.ply','wb').write(ply_hdr + struct.pack('<9f', 0,0,0, 1,0,0, 0,1,0))
 # ---- #28: glb
 def glb(doc, binbuf, name):
     j = json.dumps(doc).encode(); j += b' '*((4-len(j)%4)%4)

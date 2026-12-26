@@ -56,8 +56,13 @@ const GltfAccessor = struct {
     type: []const u8,
 };
 
+const GltfBuffer = struct {
+    byteLength: usize = 0,
+    uri: ?[]const u8 = null,
+};
+
 const GltfBufferView = struct {
-    buffer: usize,
+    buffer: usize = 0,
     byteOffset: ?usize = null,
     byteLength: usize,
     byteStride: ?usize = null,
@@ -126,6 +131,7 @@ const GltfScene = struct {
 };
 
 const GltfStructure = struct {
+    buffers: ?[]GltfBuffer = null,
     accessors: ?[]GltfAccessor = null,
     bufferViews: ?[]GltfBufferView = null,
     meshes: ?[]GltfMesh = null,
@@ -136,6 +142,63 @@ const GltfStructure = struct {
     scenes: ?[]GltfScene = null,
     scene: ?usize = null,
 };
+
+/// Tetto per un singolo buffer o immagine esterna referenziata da un `.gltf`.
+const max_gltf_resource_bytes: usize = 256 * 1024 * 1024;
+
+/// Valida e percent-decodifica un URI relativo di `.gltf` (`.bin` o texture).
+/// Rifiuta path assoluti, drive Windows, byte nulli e componenti `..` sia prima
+/// che dopo il percent-decoding (niente traversal fuori dalla cartella del .gltf).
+fn resolveRelativeUri(gpa: std.mem.Allocator, base_dir: []const u8, uri: []const u8) ?[]u8 {
+    if (base_dir.len == 0 or uri.len == 0 or uri.len > 1024) return null;
+    var dec: [1024]u8 = undefined;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < uri.len) {
+        var ch = uri[i];
+        if (ch == '%' and i + 2 < uri.len) {
+            const hi = std.fmt.charToDigit(uri[i + 1], 16) catch return null;
+            const lo = std.fmt.charToDigit(uri[i + 2], 16) catch return null;
+            ch = (hi << 4) | lo;
+            i += 3;
+        } else {
+            i += 1;
+        }
+        if (ch == 0 or ch == '\\' or ch == ':') return null;
+        if (n >= dec.len) return null;
+        dec[n] = ch;
+        n += 1;
+    }
+    const rel = dec[0..n];
+    if (rel.len == 0 or rel[0] == '/') return null;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return null;
+    }
+    return std.fs.path.join(gpa, &.{ base_dir, rel }) catch null;
+}
+
+/// Decodifica una data-URI `data:<mime>;base64,<payload>` in un buffer `gpa`.
+fn decodeDataUri(gpa: std.mem.Allocator, uri: []const u8) ![]u8 {
+    if (!std.mem.startsWith(u8, uri, "data:")) return error.UnsupportedUri;
+    const marker = ";base64,";
+    const pos = std.mem.indexOf(u8, uri, marker) orelse return error.UnsupportedUri;
+    const payload = uri[pos + marker.len ..];
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(payload) catch return error.InvalidBase64;
+    if (dec_len > max_gltf_resource_bytes) return error.ResourceTooLarge;
+    const out = try gpa.alloc(u8, dec_len);
+    errdefer gpa.free(out);
+    std.base64.standard.Decoder.decode(out, payload) catch return error.InvalidBase64;
+    return out;
+}
+
+/// Carica un URI `.gltf` (data-URI base64 o file relativo in `base_dir`).
+fn loadGltfUri(gpa: std.mem.Allocator, base_dir: []const u8, uri: []const u8) ![]u8 {
+    if (std.mem.startsWith(u8, uri, "data:")) return decodeDataUri(gpa, uri);
+    const full = resolveRelativeUri(gpa, base_dir, uri) orelse return error.UnsafeUri;
+    defer gpa.free(full);
+    return decoder.readFileLibc(gpa, full, max_gltf_resource_bytes) catch error.ExternalResourceMissing;
+}
 
 // --- Matrici 4×4 column-major (convenzione glTF) -------------------------
 const Mat4 = [16]f32;
@@ -211,12 +274,13 @@ fn texSource(gltf: GltfStructure, tex_ref: GltfTextureRef) ?usize {
     return textures[tex_ref.index].source;
 }
 
-/// Decodifica in RGBA8 l'immagine sorgente `source` (PNG/JPEG embeddato nel chunk
-/// BIN via bufferView). Ritorna null per URI esterni/data-URI o formati non
-/// gestiti. Sottocampiona (box filter) oltre `max_tex_dim`.
+/// Decodifica in RGBA8 l'immagine sorgente `source` (PNG/JPEG embeddato via
+/// bufferView oppure URI data-base64 / file relativo per `.gltf`). Sottocampiona
+/// (box filter) oltre `max_tex_dim`.
 fn decodeImageSource(
     gltf: GltfStructure,
-    bin_data: []const u8,
+    buffers: []const []const u8,
+    base_dir: []const u8,
     source: usize,
     allocator: std.mem.Allocator,
     out_w: *usize,
@@ -228,15 +292,24 @@ fn decodeImageSource(
 ) ?[]u8 {
     const images = gltf.images orelse return null;
     if (source >= images.len) return null;
-    const bv_idx = images[source].bufferView orelse return null; // no URI esterni
-    const bufferViews = gltf.bufferViews orelse return null;
-    if (bv_idx >= bufferViews.len) return null;
-    const bv = bufferViews[bv_idx];
-    // Offset/lunghezze arrivano dal JSON (usize ostili): somma controllata.
-    const start = bv.byteOffset orelse 0;
-    const end = std.math.add(usize, start, bv.byteLength) catch return null;
-    if (end > bin_data.len) return null;
-    const encoded = bin_data[start..end];
+    var owned_encoded: ?[]u8 = null;
+    defer if (owned_encoded) |oe| allocator.free(oe);
+    const encoded: []const u8 = if (images[source].bufferView) |bv_idx| blk: {
+        const bufferViews = gltf.bufferViews orelse return null;
+        if (bv_idx >= bufferViews.len) return null;
+        const bv = bufferViews[bv_idx];
+        if (bv.buffer >= buffers.len) return null;
+        const bin_data = buffers[bv.buffer];
+        // Offset/lunghezze arrivano dal JSON (usize ostili): somma controllata.
+        const start = bv.byteOffset orelse 0;
+        const end = std.math.add(usize, start, bv.byteLength) catch return null;
+        if (end > bin_data.len) return null;
+        break :blk bin_data[start..end];
+    } else if (images[source].uri) |uri| blk: {
+        const loaded = loadGltfUri(allocator, base_dir, uri) catch return null;
+        owned_encoded = loaded;
+        break :blk loaded;
+    } else return null;
     if (encoded.len == 0 or encoded.len > std.math.maxInt(c_int)) return null;
 
     // Fase COARSE: SOLO lettura della cache 256² (nessun decode stbi). Un miss
@@ -284,7 +357,8 @@ const TexCache = std.AutoHashMapUnmanaged(usize, DecodedTex);
 
 const TexJob = struct {
     gltf: GltfStructure,
-    bin: []const u8,
+    buffers: []const []const u8,
+    base_dir: []const u8,
     srcs: []const usize,
     results: []?DecodedTex,
     next: std.atomic.Value(usize),
@@ -301,7 +375,7 @@ fn decodeTex(job: *TexJob, i: usize, parallel: bool) void {
     var w: usize = 0;
     var h: usize = 0;
     var too_big = false;
-    if (decodeImageSource(job.gltf, job.bin, job.srcs[i], std.heap.page_allocator, &w, &h, job.coarse, if (parallel) &too_big else null)) |px| {
+    if (decodeImageSource(job.gltf, job.buffers, job.base_dir, job.srcs[i], std.heap.page_allocator, &w, &h, job.coarse, if (parallel) &too_big else null)) |px| {
         const n: isize = @intCast(w * h);
         if (job.pixels_left.fetchSub(n, .monotonic) < n) {
             std.heap.page_allocator.free(px); // budget finito: questa texture si perde
@@ -401,7 +475,7 @@ fn freeTexCache(cache: *TexCache, allocator: std.mem.Allocator) void {
 
 /// Decodifica in parallelo tutte le texture (baseColor/diffuse + normal) uniche
 /// referenziate dai materiali, indicizzate per immagine sorgente.
-fn buildTexCache(gltf: GltfStructure, bin_data: []const u8, allocator: std.mem.Allocator, coarse: bool) !TexCache {
+fn buildTexCache(gltf: GltfStructure, buffers: []const []const u8, base_dir: []const u8, allocator: std.mem.Allocator, coarse: bool) !TexCache {
     var cache: TexCache = .empty;
     errdefer freeTexCache(&cache, allocator);
 
@@ -440,7 +514,7 @@ fn buildTexCache(gltf: GltfStructure, bin_data: []const u8, allocator: std.mem.A
     defer allocator.free(deferred);
     @memset(deferred, false);
 
-    var job = TexJob{ .gltf = gltf, .bin = bin_data, .srcs = srcs, .results = results, .next = .init(0), .coarse = coarse, .missed = .init(false), .deferred = deferred, .pixels_left = .init(max_tex_total_pixels) };
+    var job = TexJob{ .gltf = gltf, .buffers = buffers, .base_dir = base_dir, .srcs = srcs, .results = results, .next = .init(0), .coarse = coarse, .missed = .init(false), .deferred = deferred, .pixels_left = .init(max_tex_total_pixels) };
 
     // Spawn fino a un budget condiviso da TUTTE le decode in volo (contro
     // (core−1) thread PER CHIAMATA: il decode in primo piano e il prefetch dei
@@ -565,7 +639,7 @@ fn attributeIndex(attributes: std.json.Value, key: []const u8) ?usize {
 fn readFloatAccessor(
     comptime comps: usize,
     gltf: GltfStructure,
-    bin_data: []const u8,
+    buffers: []const []const u8,
     accessor_idx: usize,
     expected_count: usize,
     allocator: std.mem.Allocator,
@@ -586,6 +660,8 @@ fn readFloatAccessor(
     const bv_idx = acc.bufferView orelse return null;
     if (bv_idx >= bufferViews.len) return null;
     const bv = bufferViews[bv_idx];
+    if (bv.buffer >= buffers.len) return null;
+    const bin_data = buffers[bv.buffer];
     // Offset e stride arrivano dal JSON (usize ostili): l'aritmetica va fatta
     // con somme/moltiplicazioni controllate, e si valida a monte che l'ULTIMO
     // elemento stia dentro il BIN (così il loop non ha bisogno di controlli).
@@ -613,56 +689,97 @@ fn readFloatAccessor(
 }
 
 pub fn decode(bytes: []const u8, filename: []const u8, allocator: std.mem.Allocator, coarse: bool) Decoded {
+    return decodeAt(bytes, filename, "", allocator, coarse);
+}
+
+pub fn decodeAt(bytes: []const u8, filename: []const u8, base_dir: []const u8, allocator: std.mem.Allocator, coarse: bool) Decoded {
     defer allocator.free(bytes);
 
-    if (bytes.len < 20) return decoder.pluginError(allocator, "File GLB troppo piccolo", .{});
-    if (!std.mem.eql(u8, bytes[0..4], "glTF")) return decoder.pluginError(allocator, "Formato GLB non valido (magic header errato)", .{});
+    // GLB binario (magic "glTF") vs glTF JSON (.gltf) con buffer esterni o data-URI.
+    if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "glTF")) {
+        if (bytes.len < 20) return decoder.pluginError(allocator, "File GLB troppo piccolo", .{});
+        const version = std.mem.readInt(u32, bytes[4..8], .little);
+        if (version != 2) return decoder.pluginError(allocator, "Versione glTF non supportata (solo v2)", .{});
 
-    const version = std.mem.readInt(u32, bytes[4..8], .little);
-    if (version != 2) return decoder.pluginError(allocator, "Versione glTF non supportata (solo v2)", .{});
+        // Chunk 0: JSON. Le lunghezze arrivano dal file (u32 ostili): tutta
+        // l'aritmetica degli offset si fa in usize con controlli espliciti, così un
+        // GLB corrotto produce un errore e mai un overflow/OOB.
+        const chunk0_len: usize = std.mem.readInt(u32, bytes[12..16], .little);
+        const chunk0_type = std.mem.readInt(u32, bytes[16..20], .little);
+        if (chunk0_type != 0x4E4F534A) return decoder.pluginError(allocator, "Il primo chunk GLB deve essere JSON", .{});
+        const json_end = std.math.add(usize, 20, chunk0_len) catch return decoder.pluginError(allocator, "JSON chunk fuori dai limiti del file", .{});
+        if (json_end > bytes.len) return decoder.pluginError(allocator, "JSON chunk fuori dai limiti del file", .{});
+        const json_str = bytes[20..json_end];
 
-    // Chunk 0: JSON. Le lunghezze arrivano dal file (u32 ostili): tutta
-    // l'aritmetica degli offset si fa in usize con controlli espliciti, così un
-    // GLB corrotto produce un errore e mai un overflow/OOB.
-    const chunk0_len: usize = std.mem.readInt(u32, bytes[12..16], .little);
-    const chunk0_type = std.mem.readInt(u32, bytes[16..20], .little);
-    if (chunk0_type != 0x4E4F534A) return decoder.pluginError(allocator, "Il primo chunk GLB deve essere JSON", .{});
-    const json_end = std.math.add(usize, 20, chunk0_len) catch return decoder.pluginError(allocator, "JSON chunk fuori dai limiti del file", .{});
-    if (json_end > bytes.len) return decoder.pluginError(allocator, "JSON chunk fuori dai limiti del file", .{});
-    const json_str = bytes[20..json_end];
+        // Chunk 1: BIN
+        const chunk1_offset = json_end;
+        const chunk1_hdr_end = std.math.add(usize, chunk1_offset, 8) catch return decoder.pluginError(allocator, "Nessun chunk BIN trovato", .{});
+        if (chunk1_hdr_end > bytes.len) return decoder.pluginError(allocator, "Nessun chunk BIN trovato", .{});
+        const chunk1_len: usize = std.mem.readInt(u32, bytes[chunk1_offset..][0..4], .little);
+        const chunk1_type = std.mem.readInt(u32, bytes[chunk1_offset + 4 ..][0..4], .little);
+        if (chunk1_type != 0x004E4942) return decoder.pluginError(allocator, "Il secondo chunk GLB deve essere BIN", .{});
+        const bin_end = std.math.add(usize, chunk1_hdr_end, chunk1_len) catch return decoder.pluginError(allocator, "BIN chunk fuori dai limiti del file", .{});
+        if (bin_end > bytes.len) return decoder.pluginError(allocator, "BIN chunk fuori dai limiti del file", .{});
+        const bin_data = bytes[chunk1_hdr_end..bin_end];
 
-    // Chunk 1: BIN
-    const chunk1_offset = json_end;
-    const chunk1_hdr_end = std.math.add(usize, chunk1_offset, 8) catch return decoder.pluginError(allocator, "Nessun chunk BIN trovato", .{});
-    if (chunk1_hdr_end > bytes.len) return decoder.pluginError(allocator, "Nessun chunk BIN trovato", .{});
-    const chunk1_len: usize = std.mem.readInt(u32, bytes[chunk1_offset..][0..4], .little);
-    const chunk1_type = std.mem.readInt(u32, bytes[chunk1_offset + 4 ..][0..4], .little);
-    if (chunk1_type != 0x004E4942) return decoder.pluginError(allocator, "Il secondo chunk GLB deve essere BIN", .{});
-    const bin_end = std.math.add(usize, chunk1_hdr_end, chunk1_len) catch return decoder.pluginError(allocator, "BIN chunk fuori dai limiti del file", .{});
-    if (bin_end > bytes.len) return decoder.pluginError(allocator, "BIN chunk fuori dai limiti del file", .{});
-    const bin_data = bytes[chunk1_hdr_end..bin_end];
+        var parsed = std.json.parseFromSlice(GltfStructure, allocator, json_str, .{ .ignore_unknown_fields = true }) catch |err| {
+            const msg = std.fmt.allocPrint(allocator, "Errore parsing JSON glTF: {s}", .{@errorName(err)}) catch "";
+            return .{ .err = msg };
+        };
+        defer parsed.deinit();
 
-    // Parse JSON
-    var parsed = std.json.parseFromSlice(GltfStructure, allocator, json_str, .{ .ignore_unknown_fields = true }) catch |err| {
+        const bufs = [_][]const u8{bin_data};
+        const mesh_data = decodeGltfScene(parsed.value, &bufs, "", filename, allocator, coarse) catch |err| {
+            const msg = std.fmt.allocPrint(allocator, "Errore decodifica modello 3D GLB: {s}", .{@errorName(err)}) catch "";
+            return .{ .err = msg };
+        };
+        return .{ .mesh = mesh_data };
+    }
+
+    // glTF JSON (.gltf): parsa il JSON e carica i buffer (data-URI o file .bin relativi).
+    const trimmed = std.mem.trimStart(u8, bytes, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] != '{') {
+        return decoder.pluginError(allocator, "Formato glTF/GLB non valido", .{});
+    }
+    var parsed = std.json.parseFromSlice(GltfStructure, allocator, bytes, .{ .ignore_unknown_fields = true }) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "Errore parsing JSON glTF: {s}", .{@errorName(err)}) catch "";
         return .{ .err = msg };
     };
     defer parsed.deinit();
     const gltf = parsed.value;
 
-    // Decode meshes to MeshData
-    const mesh_data = decodeGltfScene(gltf, bin_data, filename, allocator, coarse) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "Errore decodifica modello 3D GLB: {s}", .{@errorName(err)}) catch "";
+    const buf_defs = gltf.buffers orelse return decoder.pluginError(allocator, "File glTF senza buffer", .{});
+    if (buf_defs.len == 0 or buf_defs.len > 256) return decoder.pluginError(allocator, "Numero buffer glTF non valido", .{});
+    const owned_bufs = allocator.alloc([]u8, buf_defs.len) catch return .{ .err = "" };
+    var loaded_count: usize = 0;
+    defer {
+        for (owned_bufs[0..loaded_count]) |ob| allocator.free(ob);
+        allocator.free(owned_bufs);
+    }
+    for (buf_defs, 0..) |bd, i| {
+        if (bd.byteLength > max_gltf_resource_bytes) return decoder.pluginError(allocator, "Buffer glTF troppo grande", .{});
+        const uri = bd.uri orelse return decoder.pluginError(allocator, "Buffer glTF senza URI", .{});
+        owned_bufs[i] = loadGltfUri(allocator, base_dir, uri) catch |err| {
+            const msg = std.fmt.allocPrint(allocator, "Errore caricamento buffer glTF: {s}", .{@errorName(err)}) catch "";
+            return .{ .err = msg };
+        };
+        loaded_count += 1;
+    }
+    const buf_views = allocator.alloc([]const u8, buf_defs.len) catch return .{ .err = "" };
+    defer allocator.free(buf_views);
+    for (owned_bufs, 0..) |ob, i| buf_views[i] = ob;
+
+    const mesh_data = decodeGltfScene(gltf, buf_views, base_dir, filename, allocator, coarse) catch |err| {
+        const msg = std.fmt.allocPrint(allocator, "Errore decodifica modello 3D glTF: {s}", .{@errorName(err)}) catch "";
         return .{ .err = msg };
     };
-
     return .{ .mesh = mesh_data };
 }
 
 /// Stato di fusione della scena: geometria unica + submesh per-materiale.
 const Builder = struct {
     gltf: GltfStructure,
-    bin: []const u8,
+    buffers: []const []const u8,
     allocator: std.mem.Allocator,
     tex_cache: TexCache,
     /// Copie (con b.allocator) memoizzate per immagine sorgente: i submesh che
@@ -711,7 +828,7 @@ fn addPrimitive(b: *Builder, prim: GltfPrimitive, world: Mat4) !void {
     const count = accessorCount(b.gltf, pos_idx) orelse return;
     if (count == 0) return;
     if (count > b.max_vertices - b.vertices.items.len) return error.SceneTooLarge;
-    const positions = (try readFloatAccessor(3, b.gltf, b.bin, pos_idx, count, b.allocator)) orelse return;
+    const positions = (try readFloatAccessor(3, b.gltf, b.buffers, pos_idx, count, b.allocator)) orelse return;
     defer b.allocator.free(positions);
 
     const vertex_offset = b.vertices.items.len;
@@ -736,7 +853,7 @@ fn addPrimitive(b: *Builder, prim: GltfPrimitive, world: Mat4) !void {
 
     // Normali autorali trasformate; se assenti, zeri e flag → ricostruzione a valle.
     if (attributeIndex(prim.attributes, "NORMAL")) |ni| {
-        if (try readFloatAccessor(3, b.gltf, b.bin, ni, count, b.allocator)) |ns| {
+        if (try readFloatAccessor(3, b.gltf, b.buffers, ni, count, b.allocator)) |ns| {
             defer b.allocator.free(ns);
             for (ns) |n| b.normals.appendAssumeCapacity(transformDir(world, n));
         } else {
@@ -751,7 +868,7 @@ fn addPrimitive(b: *Builder, prim: GltfPrimitive, world: Mat4) !void {
     // UV (sempre una per vertice: (0,0) se assenti).
     var had_uv = false;
     if (attributeIndex(prim.attributes, "TEXCOORD_0")) |ui| {
-        if (try readFloatAccessor(2, b.gltf, b.bin, ui, count, b.allocator)) |us| {
+        if (try readFloatAccessor(2, b.gltf, b.buffers, ui, count, b.allocator)) |us| {
             defer b.allocator.free(us);
             had_uv = true;
             // Non finite → 0: a valle le UV diventano indici di pixel.
@@ -766,7 +883,7 @@ fn addPrimitive(b: *Builder, prim: GltfPrimitive, world: Mat4) !void {
     // Tangenti autorali (vec4: xyz direzione + w handedness). xyz trasformate
     // dalla matrice di mondo; se assenti, zeri e flag → il loader le ricostruisce.
     if (attributeIndex(prim.attributes, "TANGENT")) |ti| {
-        if (try readFloatAccessor(4, b.gltf, b.bin, ti, count, b.allocator)) |ts| {
+        if (try readFloatAccessor(4, b.gltf, b.buffers, ti, count, b.allocator)) |ts| {
             defer b.allocator.free(ts);
             for (ts) |t| {
                 const wt = transformDir(world, .{ t[0], t[1], t[2] });
@@ -838,6 +955,8 @@ fn addFaces(b: *Builder, prim: GltfPrimitive, pos_count: usize, vertex_offset: u
         const bv_idx = acc.bufferView orelse return error.NoBufferViewForIndices;
         if (bv_idx >= bvs.len) return error.BufferViewOutOfBounds;
         const bv = bvs[bv_idx];
+        if (bv.buffer >= b.buffers.len) return error.BufferViewOutOfBounds;
+        const bin_data = b.buffers[bv.buffer];
         // Somma controllata: gli offset arrivano dal JSON (usize ostili).
         const ind_offset = std.math.add(usize, bv.byteOffset orelse 0, acc.byteOffset orelse 0) catch return error.OutOfBounds;
         // Numero di triangoli noto a priori dall'accessor: una riserva sola. Il
@@ -847,9 +966,9 @@ fn addFaces(b: *Builder, prim: GltfPrimitive, pos_count: usize, vertex_offset: u
         try b.faces.ensureUnusedCapacity(b.allocator, acc.count / 3);
         var j: usize = 0;
         while (j + 2 < acc.count) : (j += 3) {
-            const v1 = try readIndex(b.bin, ind_offset, j, acc.componentType);
-            const v2 = try readIndex(b.bin, ind_offset, j + 1, acc.componentType);
-            const v3 = try readIndex(b.bin, ind_offset, j + 2, acc.componentType);
+            const v1 = try readIndex(bin_data, ind_offset, j, acc.componentType);
+            const v2 = try readIndex(bin_data, ind_offset, j + 1, acc.componentType);
+            const v3 = try readIndex(bin_data, ind_offset, j + 2, acc.componentType);
             b.faces.appendAssumeCapacity(.{ .v1 = v1 + vertex_offset, .v2 = v2 + vertex_offset, .v3 = v3 + vertex_offset });
         }
     } else {
@@ -885,19 +1004,21 @@ fn addNode(b: *Builder, node_idx: usize, parent: Mat4, depth: u32) !void {
 /// Carica l'intera scena glTF: attraversa il grafo dei nodi applicando le
 /// trasformazioni, fonde tutte le mesh/primitive in un'unica geometria e
 /// produce un submesh per primitiva (materiale + texture propri).
-fn decodeGltfScene(gltf: GltfStructure, bin_data: []const u8, filename: []const u8, allocator: std.mem.Allocator, coarse: bool) !MeshData {
+fn decodeGltfScene(gltf: GltfStructure, buffers: []const []const u8, base_dir: []const u8, filename: []const u8, allocator: std.mem.Allocator, coarse: bool) !MeshData {
     // Texture decodificate in parallelo, una per immagine sorgente (vedi buildTexCache).
-    var tex_cache = try buildTexCache(gltf, bin_data, allocator, coarse);
+    var tex_cache = try buildTexCache(gltf, buffers, base_dir, allocator, coarse);
     defer freeTexCache(&tex_cache, allocator);
 
-    const max_vertices = @max(min_scene_vertices, bin_data.len / 12 * 2);
+    var total_bin_bytes: usize = 0;
+    for (buffers) |buf| total_bin_bytes +|= buf.len;
+    const max_vertices = @max(min_scene_vertices, total_bin_bytes / 12 * 2);
     const visited = try allocator.alloc(bool, if (gltf.nodes) |n| n.len else 0);
     defer allocator.free(visited);
     @memset(visited, false);
 
     var b = Builder{
         .gltf = gltf,
-        .bin = bin_data,
+        .buffers = buffers,
         .allocator = allocator,
         .tex_cache = tex_cache,
         .shared_tex = .empty,
@@ -1042,15 +1163,60 @@ fn readIndex(bin_data: []const u8, offset: usize, index: usize, component_type: 
 pub const plugin_name = "glb";
 
 pub fn pluginDecode(req: decoder.PluginRequest) decoder.Decoded {
-    return decode(req.content, std.fs.path.basename(req.path), req.allocator, false);
+    const clean = decoder.stripFragment(req.path);
+    return decodeAt(req.content, std.fs.path.basename(clean), std.fs.path.dirname(clean) orelse ".", req.allocator, false);
 }
 
 /// Prima fase progressiva: texture al tier coarse (256², da cache se presente →
 /// resa istantanea). L'host la usa opzionalmente prima del decode pieno.
 pub fn pluginDecodeCoarse(req: decoder.PluginRequest) decoder.Decoded {
-    return decode(req.content, std.fs.path.basename(req.path), req.allocator, true);
+    const clean = decoder.stripFragment(req.path);
+    return decodeAt(req.content, std.fs.path.basename(clean), std.fs.path.dirname(clean) orelse ".", req.allocator, true);
 }
 
 comptime {
     decoder.exportPlugin(@This());
+}
+
+test "resolveRelativeUri: rifiuta traversal e path assoluti" {
+    const a = std.testing.allocator;
+    const ok = resolveRelativeUri(a, "/tmp/model", "textures/albedo%201.png").?;
+    defer a.free(ok);
+    try std.testing.expectEqualStrings("/tmp/model/textures/albedo 1.png", ok);
+    try std.testing.expect(resolveRelativeUri(a, "/tmp/model", "../secret.bin") == null);
+    try std.testing.expect(resolveRelativeUri(a, "/tmp/model", "%2e%2e/secret.bin") == null);
+    try std.testing.expect(resolveRelativeUri(a, "/tmp/model", "/etc/passwd") == null);
+    try std.testing.expect(resolveRelativeUri(a, "/tmp/model", "C:\\foo.bin") == null);
+}
+
+test "decode .gltf con buffer data-URI base64" {
+    const a = std.testing.allocator;
+    // 3 vertici f32 (36 byte): (0,0,0), (1,0,0), (0,1,0) → base64
+    var raw: [36]u8 = undefined;
+    const pts = [_]f32{ 0, 0, 0, 1, 0, 0, 0, 1, 0 };
+    for (pts, 0..) |v, i| std.mem.writeInt(u32, raw[i * 4 ..][0..4], @bitCast(v), .little);
+    var b64_buf: [64]u8 = undefined;
+    const b64 = std.base64.standard.Encoder.encode(&b64_buf, &raw);
+    const json = try std.fmt.allocPrint(a,
+        \\{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":36,"uri":"data:application/octet-stream;base64,{s}"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}]}}
+    , .{b64});
+    var d = decode(json, "tri.gltf", a, false);
+    defer d.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), d.mesh.vertices.len);
+    try std.testing.expectEqual(@as(usize, 1), d.mesh.faces.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), d.mesh.bbox_max[0], 1e-6);
+
+    // .gltf con buffer esterno .bin nella stessa cartella.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "geom.bin", .data = &raw });
+    const base_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(base_dir);
+    const ext_json = try a.dupe(u8,
+        \\{"asset":{"version":"2.0"},"buffers":[{"byteLength":36,"uri":"geom.bin"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}
+    );
+    var d_ext = decodeAt(ext_json, "ext.gltf", base_dir, a, false);
+    defer d_ext.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), d_ext.mesh.vertices.len);
+    try std.testing.expectEqual(@as(usize, 1), d_ext.mesh.faces.len);
 }

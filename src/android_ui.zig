@@ -78,7 +78,7 @@ pub const Kind = enum {
         const formats = dec.formats;
         const ext = dec.extension(name);
         const plugin = formats.pluginFor(ext) orelse {
-            // Mesh riconosciute per forma ma senza decoder (gltf, ply, fbx…).
+            // Eventuali mesh riconosciute solo per forma in `formats.shape_mesh`.
             return if (inList(&formats.shape_mesh, ext)) .mesh else .other;
         };
         const eq = std.mem.eql;
