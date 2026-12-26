@@ -29,6 +29,7 @@ const crash_report = @import("crash_report.zig");
 const hwdec_caps = @import("hwdec_caps.zig");
 const ytdlp = @import("ytdlp.zig");
 const yt_queue = @import("yt_queue.zig");
+const yt_vtt = @import("yt_vtt.zig");
 
 /// Un risultato di ricerca (stringhe e miniatura possedute, vedi `freeResults`).
 pub const Result = struct {
@@ -51,7 +52,7 @@ pub const quality_heights = [_]u32{ 0, 360, 480, 720, 1080 };
 pub const quality_labels = [_][]const u8{ "Auto", "360p", "480p", "720p", "1080p" };
 
 /// Un sottotitolo: intervallo in secondi e testo (posseduto).
-pub const SubCue = struct { start: f64, end: f64, text: []u8 };
+pub const SubCue = yt_vtt.SubCue;
 
 /// Stato dell'overlay, dentro `Shared` (ogni accesso sotto `shared.mutex`).
 pub const YtState = struct {
@@ -1490,7 +1491,7 @@ fn fetchSubs(state: *GuiAppState, id: []const u8, urls: []const u8) ![]SubCue {
     defer gpa.free(path);
     const raw = try std.Io.Dir.cwd().readFileAlloc(state.io, path, gpa, .limited(8 << 20));
     defer gpa.free(raw);
-    return parseVtt(gpa, raw);
+    return yt_vtt.parse(gpa, raw);
 }
 
 /// Scarica il primo VTT disponibile fra gli URL "lingua=URL" (in ordine di
@@ -1549,117 +1550,13 @@ fn findSubFile(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, id: []const 
     return best;
 }
 
-/// Parser minimale del WebVTT di YouTube: cue "start --> end" seguito dal testo
-/// su una o più righe. I tag inline (`<c>`, `<00:00:00.000>`) vengono strippati;
-/// i cue "rolling" degli auto-sub (testo del cue precedente ripetuto in testa)
-/// vengono deduplicati tenendo solo la parte nuova.
-fn parseVtt(gpa: std.mem.Allocator, raw: []const u8) ![]SubCue {
-    var cues: std.ArrayList(SubCue) = .empty;
-    errdefer {
-        for (cues.items) |c| gpa.free(c.text);
-        cues.deinit(gpa);
-    }
-    var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |line0| {
-        const line = std.mem.trimEnd(u8, line0, "\r");
-        const arrow = std.mem.indexOf(u8, line, "-->") orelse continue;
-        const start = parseVttTs(std.mem.trim(u8, line[0..arrow], " \t")) orelse continue;
-        var end_part = std.mem.trim(u8, line[arrow + 3 ..], " \t");
-        // Dopo il timestamp possono esserci i cue settings (align:start …).
-        if (std.mem.indexOfScalar(u8, end_part, ' ')) |sp| end_part = end_part[0..sp];
-        const end = parseVttTs(end_part) orelse continue;
-
-        // Testo del cue: righe fino alla riga vuota, tag strippati, unite da spazio.
-        var text: std.ArrayList(u8) = .empty;
-        defer text.deinit(gpa);
-        while (lines.next()) |tl0| {
-            const tl = std.mem.trimEnd(u8, tl0, "\r");
-            if (tl.len == 0) break;
-            if (text.items.len > 0) try text.append(gpa, ' ');
-            try appendStripped(&text, gpa, tl);
-        }
-        const clean = std.mem.trim(u8, text.items, " ");
-        if (clean.len == 0) continue;
-
-        if (cues.items.len > 0) {
-            const prev = &cues.items[cues.items.len - 1];
-            if (std.mem.eql(u8, prev.text, clean)) {
-                prev.end = @max(prev.end, end);
-                continue;
-            }
-            // Auto-sub rolling: il cue nuovo ripete il precedente in testa.
-            if (clean.len > prev.text.len and std.mem.startsWith(u8, clean, prev.text)) {
-                const rest = std.mem.trim(u8, clean[prev.text.len..], " ");
-                if (rest.len > 0) {
-                    try cues.append(gpa, .{ .start = start, .end = end, .text = try gpa.dupe(u8, rest) });
-                }
-                continue;
-            }
-        }
-        try cues.append(gpa, .{ .start = start, .end = end, .text = try gpa.dupe(u8, clean) });
-        if (cues.items.len >= 20_000) break; // tetto di sanità
-    }
-    return cues.toOwnedSlice(gpa);
-}
-
-/// "HH:MM:SS.mmm" o "MM:SS.mmm" → secondi. null se malformato.
-fn parseVttTs(s: []const u8) ?f64 {
-    var parts = std.mem.splitScalar(u8, s, ':');
-    var vals: [3]f64 = .{ 0, 0, 0 };
-    var n: usize = 0;
-    while (parts.next()) |p| {
-        if (n >= 3) return null;
-        vals[n] = std.fmt.parseFloat(f64, p) catch return null;
-        n += 1;
-    }
-    return switch (n) {
-        2 => vals[0] * 60 + vals[1],
-        3 => vals[0] * 3600 + vals[1] * 60 + vals[2],
-        else => null,
-    };
-}
-
-/// Appende `s` a `out` senza i tag `<…>` e con le entity HTML comuni decodificate.
-fn appendStripped(out: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
-    var i: usize = 0;
-    while (i < s.len) {
-        const ch = s[i];
-        if (ch == '<') {
-            if (std.mem.indexOfScalarPos(u8, s, i + 1, '>')) |e| {
-                i = e + 1;
-                continue;
-            }
-            break; // '<' senza chiusura: scarta il resto
-        }
-        if (ch == '&') {
-            const ents = .{ .{ "&amp;", "&" }, .{ "&lt;", "<" }, .{ "&gt;", ">" }, .{ "&quot;", "\"" }, .{ "&#39;", "'" }, .{ "&nbsp;", " " } };
-            var matched = false;
-            inline for (ents) |ent| {
-                if (!matched and std.mem.startsWith(u8, s[i..], ent[0])) {
-                    try out.appendSlice(gpa, ent[1]);
-                    i += ent[0].len;
-                    matched = true;
-                }
-            }
-            if (matched) continue;
-        }
-        try out.append(gpa, ch);
-        i += 1;
-    }
-}
-
 /// Testo del sottotitolo attivo a `pos_s`, o null. L'indice dell'ultimo cue è
 /// cacheato: il lookup del frame successivo riparte da lì (i cue sono ordinati).
 /// Con `shared.mutex` acquisito; la slice è valida finché i sub non cambiano.
 pub fn currentSubText(state: *GuiAppState, pos_s: f64) ?[]const u8 {
     const yt = &state.shared.yt;
-    if (!yt.subs_on or yt.subs.len == 0) return null;
-    var i = @min(yt.sub_idx, yt.subs.len - 1);
-    while (i > 0 and yt.subs[i].start > pos_s) i -= 1;
-    while (i + 1 < yt.subs.len and yt.subs[i + 1].start <= pos_s) i += 1;
-    yt.sub_idx = i;
-    const c = yt.subs[i];
-    return if (pos_s >= c.start and pos_s <= c.end) c.text else null;
+    if (!yt.subs_on) return null;
+    return yt_vtt.findCue(yt.subs, &yt.sub_idx, pos_s);
 }
 
 // ── Geometria della griglia (condivisa da draw e hit-test) ───────────────────
