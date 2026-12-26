@@ -448,6 +448,13 @@ pub fn build(b: *std.Build) void {
     if (os_tag == .windows) probe.root_module.linkSystemLibrary("winmm", .{});
     b.step("feature-probe", "Installa feature-probe (prove headless per la CI)").dependOn(&b.addInstallArtifact(probe, .{}).step);
 
+    // SDK leggero per i plugin dinamici (senza registro host, meshcache,
+    // extract_cache, scheduler né estrattori ZIP/TAR dell'host).
+    const plugin_sdk_mod = b.createModule(.{
+        .root_source_file = b.path("src/plugin_sdk.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const decoder_mod = b.createModule(.{
         .root_source_file = b.path("src/decoder.zig"),
         .target = target,
@@ -465,7 +472,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .link_libc = true,
                 .imports = &.{
-                    .{ .name = "decoder", .module = decoder_mod },
+                    .{ .name = "decoder", .module = plugin_sdk_mod },
                 },
             }),
         });
@@ -562,7 +569,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true,
-                .imports = &.{.{ .name = "decoder", .module = decoder_mod }},
+                .imports = &.{.{ .name = "decoder", .module = plugin_sdk_mod }},
             }),
         });
         test_step.dependOn(&b.addRunArtifact(t).step);
@@ -575,7 +582,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true, // getenv
-                .imports = &.{.{ .name = "decoder", .module = decoder_mod }},
+                .imports = &.{.{ .name = "decoder", .module = plugin_sdk_mod }},
             }),
         });
         test_step.dependOn(&b.addRunArtifact(t).step);
