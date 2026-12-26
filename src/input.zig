@@ -584,6 +584,8 @@ fn toggleVoxel(app_state: *GuiAppState) void {
 /// nella griglia, ↑ dalla prima riga torna al campo. Shift/Ctrl+frecce, Home,
 /// End, Backspace e Canc lavorano sempre sul testo (zicro.line_edit).
 fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
+    var need_save_queue = false;
+    defer if (need_save_queue) yt_search.saveQueue(app_state);
     app_state.shared.mutex.lockUncancelable(app_state.io);
     defer app_state.shared.mutex.unlock(app_state.io);
     const yt = &app_state.shared.yt;
@@ -621,7 +623,7 @@ fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
             // (la `o` nuda è testo per la query, quindi serve il modificatore).
             KEY_O => yt_search.openPageLocked(app_state),
             // Ctrl+Invio: la card selezionata entra nella coda (o ne esce).
-            KEY_ENTER => yt_search.toggleQueueAt(app_state, yt.sel),
+            KEY_ENTER => need_save_queue = yt_search.toggleQueueAtLocked(app_state, yt.sel),
             else => {},
         }
         return true;

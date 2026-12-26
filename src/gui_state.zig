@@ -363,6 +363,12 @@ pub const GuiAppState = struct {
     /// Device persi finora: oltre `max_renderer_losses` il renderer resta spento.
     renderer_losses: u8 = 0,
     renderer_mutex: std.Io.Mutex = .init,
+    /// Serializza la lettura/scrittura del file coda YouTube (`ytqueue.tsv` +
+    /// `.tmp`). Ordine di lock fisso: `yt_queue_io_mutex` → `shared.mutex`
+    /// (mai acquisire `yt_queue_io_mutex` mentre si tiene `shared.mutex`), così
+    /// chi salva la coda serializza lo stato corrente DOPO aver acquisito il
+    /// mutex di scrittura e due salvataggi concorrenti non si sovrascrivono mai.
+    yt_queue_io_mutex: std.Io.Mutex = .init,
     // Player video nativo (posseduto; player null = nessun video). Lo stato
     // interno del player è condiviso col worker sotto `shared.mutex`
     // (`isActive()` è letto anche senza lock dal thread finestra — storico).

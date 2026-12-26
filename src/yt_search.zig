@@ -895,16 +895,19 @@ fn removeQueueAt(state: *GuiAppState, i: usize) void {
     }
 }
 
-/// Legge la coda dal disco la prima volta che serve. Con `shared.mutex` acquisito.
-pub fn ensureQueueLoaded(state: *GuiAppState) void {
-    const yt = &state.shared.yt;
-    if (yt.queue_loaded) return;
-    yt.queue_loaded = true;
-    const path = queuePath(state) orelse return;
+/// Legge i byte grezzi del file coda dal disco (recuperando l'eventuale
+/// cartella orfana). Può girare fuori da `shared.mutex`.
+fn readQueueFile(state: *GuiAppState) ?[]u8 {
+    const path = queuePath(state) orelse return null;
     defer state.gpa.free(path);
     recoverQueueFile(state, path);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(state.io, path, state.gpa, .limited(1 << 20)) catch return;
-    defer state.gpa.free(bytes);
+    return std.Io.Dir.cwd().readFileAlloc(state.io, path, state.gpa, .limited(1 << 20)) catch null;
+}
+
+/// Importa in memoria le righe già lette dal file coda (nessun I/O).
+/// Con `shared.mutex` acquisito.
+fn importQueueBytesLocked(state: *GuiAppState, bytes: []const u8) void {
+    const yt = &state.shared.yt;
     var it = std.mem.splitScalar(u8, bytes, '\n');
     while (it.next()) |line| {
         const f = yt_queue.parseLine(line) orelse continue;
@@ -912,6 +915,16 @@ pub fn ensureQueueLoaded(state: *GuiAppState) void {
         appendQueue(state, f, &.{}, 0, 0) catch break;
     }
     startQueueThumbs(state);
+}
+
+/// Legge la coda dal disco la prima volta che serve. Con `shared.mutex` acquisito.
+pub fn ensureQueueLoaded(state: *GuiAppState) void {
+    const yt = &state.shared.yt;
+    if (yt.queue_loaded) return;
+    yt.queue_loaded = true;
+    const bytes = readQueueFile(state) orelse return;
+    defer state.gpa.free(bytes);
+    importQueueBytesLocked(state, bytes);
 }
 
 /// Rimedia a un difetto rimasto fino al 25 novembre 2026: `saveQueue` creava una
@@ -928,8 +941,6 @@ fn recoverQueueFile(state: *GuiAppState, path: []const u8) void {
     cwd.rename(tmp, cwd, path, state.io) catch {};
 }
 
-/// Riscrive il file della coda (su un temporaneo, poi rinominato: un'uscita a
-/// metà non lascia un file troncato). Con `shared.mutex` acquisito.
 /// Serializza la coda in memoria (sotto `shared.mutex`): nessun I/O disco.
 fn serializeQueueLocked(state: *GuiAppState) ?[]u8 {
     var aw: std.Io.Writer.Allocating = .init(state.gpa);
@@ -942,8 +953,8 @@ fn serializeQueueLocked(state: *GuiAppState) ?[]u8 {
     return aw.toOwnedSlice() catch null;
 }
 
-/// Scrive i byte serializzati della coda in modo atomico (tmp + rename). Può
-/// girare fuori da `shared.mutex`.
+/// Scrive i byte serializzati della coda in modo atomico (tmp + rename).
+/// Chiamata solo con `yt_queue_io_mutex` acquisito e FUORI da `shared.mutex`.
 fn writeQueueBytes(state: *GuiAppState, data: []const u8) void {
     const path = queuePath(state) orelse return;
     defer state.gpa.free(path);
@@ -966,27 +977,40 @@ fn writeQueueBytes(state: *GuiAppState, data: []const u8) void {
     };
 }
 
-fn saveQueue(state: *GuiAppState) void {
-    const data = serializeQueueLocked(state) orelse return;
+/// Riscrive il file della coda (su un temporaneo, poi rinominato: un'uscita a
+/// metà non lascia un file troncato). Da chiamare FUORI da `shared.mutex`:
+/// acquisisce `yt_queue_io_mutex`, poi serializza lo stato CORRENTE sotto
+/// `shared.mutex` e scrive su disco fuori da `shared.mutex`, garantendo l'ordine
+/// tra salvataggi concorrenti senza mai sovrascrivere con snapshot vecchi.
+pub fn saveQueue(state: *GuiAppState) void {
+    state.yt_queue_io_mutex.lockUncancelable(state.io);
+    defer state.yt_queue_io_mutex.unlock(state.io);
+    const data = blk: {
+        state.shared.mutex.lockUncancelable(state.io);
+        defer state.shared.mutex.unlock(state.io);
+        break :blk serializeQueueLocked(state);
+    } orelse return;
     defer state.gpa.free(data);
     writeQueueBytes(state, data);
 }
 
 /// Aggiunge alla coda la card `i` della griglia, o la toglie se c'è già.
-/// Con `shared.mutex` acquisito.
-pub fn toggleQueueAt(state: *GuiAppState, i: i32) void {
+/// Con `shared.mutex` acquisito: non scrive su disco; restituisce `true` se la
+/// coda è cambiata e il chiamante deve invocare `saveQueue(state)` DOPO aver
+/// rilasciato `shared.mutex`.
+pub fn toggleQueueAtLocked(state: *GuiAppState, i: i32) bool {
     const yt = &state.shared.yt;
     ensureQueueLoaded(state);
     const cards = shown(yt);
-    if (i < 0 or i >= @as(i32, @intCast(cards.len))) return;
+    if (i < 0 or i >= @as(i32, @intCast(cards.len))) return false;
     const r = cards[@intCast(i)];
     if (queueIndex(yt, r.id)) |qi| {
         removeQueueAt(state, qi);
     } else {
-        appendQueue(state, .{ .id = r.id, .title = r.title, .duration = r.duration, .channel = r.channel }, r.thumb_rgba, r.thumb_w, r.thumb_h) catch return;
+        appendQueue(state, .{ .id = r.id, .title = r.title, .duration = r.duration, .channel = r.channel }, r.thumb_rgba, r.thumb_w, r.thumb_h) catch return false;
     }
-    saveQueue(state);
     state.shared.file_changed = true;
+    return true;
 }
 
 /// La griglia passa dai risultati alla coda e viceversa (chip "Coda").
@@ -1330,6 +1354,22 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
     var id_owned = id_copy;
     defer if (id_owned) |x| state.gpa.free(x);
 
+    // Se la coda non è ancora stata caricata (es. avvio diretto con
+    // `zuer-gui <link>`), la leggiamo dal disco FUORI da `shared.mutex` così al
+    // commit possiamo comunque togliere dalla coda il video appena aperto.
+    const pre_queue_bytes: ?[]u8 = blk: {
+        const already_loaded = lblk: {
+            state.shared.mutex.lockUncancelable(state.io);
+            defer state.shared.mutex.unlock(state.io);
+            break :lblk state.shared.yt.queue_loaded;
+        };
+        if (already_loaded) break :blk null;
+        state.yt_queue_io_mutex.lockUncancelable(state.io);
+        defer state.yt_queue_io_mutex.unlock(state.io);
+        break :blk readQueueFile(state);
+    };
+    defer if (pre_queue_bytes) |b| state.gpa.free(b);
+
     var same_vid = false;
     var release_pdf = false;
     var queue_dirty = false;
@@ -1360,13 +1400,16 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
                 yt.stream_h = height;
                 yt.raise_s = 0;
                 yt.prev_pos = -1;
-                // Se la coda è già in memoria rimuove subito l'entry aperta; il
-                // salvataggio su disco avviene dopo l'unlock (niente I/O sotto lock).
-                if (yt.queue_loaded) {
-                    if (queueIndex(yt, id)) |qi| {
-                        removeQueueAt(state, qi);
-                        queue_dirty = true;
-                    }
+                // Carica in memoria i byte già letti fuori lock se la coda non
+                // era ancora stata aperta, poi toglie l'entry appena avviata;
+                // il salvataggio atomico gira fuori lock via `saveQueue`.
+                if (!yt.queue_loaded) {
+                    yt.queue_loaded = true;
+                    if (pre_queue_bytes) |bytes| importQueueBytesLocked(state, bytes);
+                }
+                if (queueIndex(yt, id)) |qi| {
+                    removeQueueAt(state, qi);
+                    queue_dirty = true;
                 }
                 yt.opening = false;
                 yt.setActive(false); // overlay chiuso: si riapre con `y` (query/risultati restano)
@@ -1386,17 +1429,7 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
         return;
     }
     if (release_pdf) decoder_mod.releasePluginCache("pdf", state.io);
-    if (queue_dirty) {
-        const qdata = blk: {
-            state.shared.mutex.lockUncancelable(state.io);
-            defer state.shared.mutex.unlock(state.io);
-            break :blk serializeQueueLocked(state);
-        };
-        if (qdata) |d| {
-            defer state.gpa.free(d);
-            writeQueueBytes(state, d);
-        }
-    }
+    if (queue_dirty) saveQueue(state);
 
     // La finestra si adatta alle proporzioni reali del video appena aperto
     // (stessa euristica di `nav.resizeToContent`). Fuori dal lock: `requestResize`
@@ -1733,6 +1766,8 @@ pub fn handleWheel(state: *GuiAppState, win: *zrame.Window, axis: u32, value: f3
 /// Ritorna true se l'evento è consumato (a overlay aperto: sempre, tranne il leave).
 pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEvent) bool {
     if (!state.shared.yt.isActive()) return false;
+    var need_save_queue = false;
+    defer if (need_save_queue) saveQueue(state);
     state.shared.mutex.lockUncancelable(state.io);
     defer state.shared.mutex.unlock(state.io);
     const yt = &state.shared.yt;
@@ -1765,7 +1800,7 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
                 if (event.kind == .press) {
                     for (shown(yt), 0..) |_, i| {
                         if (cardHit(lay, yt.scroll.pos(), i, state.last_x, state.last_y)) {
-                            toggleQueueAt(state, @intCast(i));
+                            need_save_queue = toggleQueueAtLocked(state, @intCast(i));
                             break;
                         }
                     }
