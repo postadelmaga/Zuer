@@ -204,6 +204,7 @@ fn acquireDocLocked(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp) 
 }
 
 pub fn pageCount(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp) !usize {
+    defer doc_cache.ensureReaper();
     doc_cache.lock();
     defer doc_cache.unlock();
     const lease = try acquireDocLocked(gpa, abs_path, stamp);
@@ -219,6 +220,7 @@ pub fn pageCount(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp) !us
 /// Rende la pagina `page` (1-based). `max_bytes` e `max_side` sono i tetti di
 /// pdf.zig contro un MediaBox ostile: verificati PRIMA di allocare.
 pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page: usize, scale: Scale, max_side: usize, max_bytes: usize) !Raster {
+    defer doc_cache.ensureReaper();
     doc_cache.lock();
     defer doc_cache.unlock();
     const lease = try acquireDocLocked(gpa, abs_path, stamp);

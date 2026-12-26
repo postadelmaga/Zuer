@@ -63,6 +63,46 @@ pub const OsMutex = struct {
     }
 };
 
+/// Condition variable nativa OS accoppiata a `OsMutex` (usabile nei plugin
+/// dinamici senza `std.Io`). Permette attesa a scadenza con sveglia immediata
+/// al `clear()` prima del `dlclose` del plugin.
+const OsCond = struct {
+    inner: if (builtin.os.tag == .windows) CONDITION_VARIABLE else std.c.pthread_cond_t = .{},
+
+    const CONDITION_VARIABLE = extern struct { ptr: ?*anyopaque = null };
+    const win = if (builtin.os.tag == .windows) struct {
+        extern "kernel32" fn SleepConditionVariableSRW(
+            cond: *CONDITION_VARIABLE,
+            lock: *OsMutex.SRWLOCK,
+            timeout_ms: u32,
+            flags: u32,
+        ) callconv(.winapi) c_int;
+        extern "kernel32" fn WakeAllConditionVariable(cond: *CONDITION_VARIABLE) callconv(.winapi) void;
+    } else struct {};
+
+    fn broadcast(self: *OsCond) void {
+        if (comptime builtin.os.tag == .windows) {
+            win.WakeAllConditionVariable(&self.inner);
+        } else {
+            _ = std.c.pthread_cond_broadcast(&self.inner);
+        }
+    }
+
+    fn timedWait(self: *OsCond, mutex: *OsMutex, timeout_ms: u32) void {
+        if (comptime builtin.os.tag == .windows) {
+            _ = win.SleepConditionVariableSRW(&self.inner, &mutex.inner, timeout_ms, 0);
+        } else {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
+            const add_ns: u64 = @as(u64, timeout_ms) * 1_000_000;
+            const total_ns: u64 = @as(u64, @intCast(ts.nsec)) + add_ns;
+            ts.sec += @intCast(total_ns / 1_000_000_000);
+            ts.nsec = @intCast(total_ns % 1_000_000_000);
+            _ = std.c.pthread_cond_timedwait(&self.inner, &mutex.inner, &ts);
+        }
+    }
+};
+
 pub fn nowMs() i64 {
     if (comptime builtin.os.tag == .windows) {
         const w = struct {
@@ -159,6 +199,12 @@ pub fn DocCache(comptime Handle: type, comptime closeFn: fn (Handle) void, compt
         };
 
         mutex: OsMutex = .{},
+        cond: OsCond = .{},
+        /// Serializza spawn e join del reaper: sempre acquisito FUORI da `mutex`
+        /// (ordine fisso `reaper_join_mutex` → `mutex`), così `join()` avviene
+        /// sempre fuori da `mutex` e due `clear()` concorrenti attendono entrambe
+        /// l'uscita effettiva del thread prima che il chiamante possa fare `dlclose`.
+        reaper_join_mutex: OsMutex = .{},
         slots: [capacity]Slot = @splat(.{}),
         seq: u64 = 0,
         next_gen: u64 = 0,
@@ -285,7 +331,6 @@ pub fn DocCache(comptime Handle: type, comptime closeFn: fn (Handle) void, compt
                                 .last_used_ms = nowMs(),
                                 .use_seq = self.seq,
                             };
-                            self.ensureReaperLocked();
                             installed = .{ .handle = h, .slot = dst, .gen = gen };
                         }
                     }
@@ -293,7 +338,10 @@ pub fn DocCache(comptime Handle: type, comptime closeFn: fn (Handle) void, compt
             }
             evicted.closeAll();
 
-            if (installed) |l| return l;
+            if (installed) |l| {
+                self.ensureReaper();
+                return l;
+            }
             std.heap.c_allocator.free(path_copy);
             return .{ .handle = h, .slot = null, .gen = 0 };
         }
@@ -407,7 +455,6 @@ pub fn DocCache(comptime Handle: type, comptime closeFn: fn (Handle) void, compt
                 .last_used_ms = now,
                 .use_seq = self.seq,
             };
-            self.ensureReaperLocked();
             return .{ .handle = h, .slot = dst, .gen = gen };
         }
 
@@ -444,30 +491,22 @@ pub fn DocCache(comptime Handle: type, comptime closeFn: fn (Handle) void, compt
             }
         }
 
-        /// Chiude tutti gli slot non in uso e marca `retired` quelli attualmente
-        /// in uso (che verranno chiusi al rilascio del loro lease).
+        /// Chiude tutti gli slot non in uso, marca `retired` quelli attualmente
+        /// in uso, ferma immediatamente il thread reaper (via condition variable)
+        /// e lo attende fuori da `mutex` così il chiamante può fare `dlclose` in
+        /// sicurezza. Alla fine azzera `reaper_stop` così la cache può ripartire
+        /// (es. cambio contenuto nella GUI o rientro nello stesso processo Android).
         pub fn clear(self: *Self) void {
-            var to_close: CloseList = .{};
-            self.lock();
-            self.clear_epoch +%= 1;
-            for (0..capacity) |i| self.retireOrDetachLocked(i, &to_close);
-            if (comptime serialized) {
-                to_close.closeAll();
-                self.unlock();
-            } else {
-                self.unlock();
-                to_close.closeAll();
-            }
-        }
+            self.reaper_join_mutex.lock();
+            defer self.reaper_join_mutex.unlock();
 
-        /// Solo per test: svuota la cache e attende la chiusura pulita del reaper.
-        pub fn deinitForTest(self: *Self) void {
             var to_close: CloseList = .{};
             var join_t: ?std.Thread = null;
             self.lock();
             self.clear_epoch +%= 1;
             for (0..capacity) |i| self.retireOrDetachLocked(i, &to_close);
             self.reaper_stop = true;
+            self.cond.broadcast();
             join_t = self.reaper_thread;
             self.reaper_thread = null;
             if (comptime serialized) {
@@ -478,6 +517,14 @@ pub fn DocCache(comptime Handle: type, comptime closeFn: fn (Handle) void, compt
                 to_close.closeAll();
             }
             if (join_t) |t| t.join();
+            self.lock();
+            self.reaper_stop = false;
+            self.unlock();
+        }
+
+        /// Solo per test: sinonimo di `clear()` (ferma e joina sempre il reaper).
+        pub fn deinitForTest(self: *Self) void {
+            self.clear();
         }
 
         pub fn activeCount(self: *Self) usize {
@@ -538,53 +585,75 @@ pub fn DocCache(comptime Handle: type, comptime closeFn: fn (Handle) void, compt
             return victim;
         }
 
-        fn ensureReaperLocked(self: *Self) void {
-            if (self.reaper_running or self.reaper_stop) return;
-            if (self.reaper_thread) |old| {
-                old.detach();
-                self.reaper_thread = null;
+        fn hasActiveWatchableLocked(self: *const Self) bool {
+            for (&self.slots) |*s| {
+                if (s.occupied and !s.retired) return true;
             }
+            return false;
+        }
+
+        /// Avvia il thread reaper (non detached) se ci sono slot attivi da far
+        /// scadere. Da chiamare FUORI da `self.mutex`.
+        pub fn ensureReaper(self: *Self) void {
+            self.reaper_join_mutex.lock();
+            defer self.reaper_join_mutex.unlock();
+
+            var old_t: ?std.Thread = null;
+            self.lock();
+            if (self.reaper_running or self.reaper_stop or !self.hasActiveWatchableLocked()) {
+                self.unlock();
+                return;
+            }
+            old_t = self.reaper_thread;
+            self.reaper_thread = null;
+            self.unlock();
+
+            if (old_t) |t| t.join();
+
+            self.lock();
+            defer self.unlock();
+            if (self.reaper_running or self.reaper_stop or !self.hasActiveWatchableLocked()) return;
             const t = std.Thread.spawn(.{}, reaperMain, .{self}) catch return;
+            self.reaper_thread = t;
             self.reaper_running = true;
-            if (builtin.is_test) {
-                self.reaper_thread = t;
-            } else {
-                t.detach();
-            }
         }
 
         fn reaperMain(self: *Self) void {
+            self.lock();
             while (true) {
-                var to_close: CloseList = .{};
-                self.lock();
-                const stop = self.reaper_stop;
+                if (self.reaper_stop) {
+                    self.reaper_running = false;
+                    self.unlock();
+                    return;
+                }
                 const idle = self.idle_ms;
                 const now = nowMs();
+                var to_close: CloseList = .{};
                 self.evictExpiredLocked(now, null, &to_close);
-                var any = false;
-                for (&self.slots) |*s| if (s.occupied) {
-                    any = true;
-                };
-                if (stop or !any) {
-                    self.reaper_running = false;
+                if (to_close.len > 0) {
                     if (comptime serialized) {
                         to_close.closeAll();
-                        self.unlock();
                     } else {
                         self.unlock();
                         to_close.closeAll();
+                        self.lock();
+                        continue;
                     }
+                }
+                var min_rem: ?i64 = null;
+                for (&self.slots) |*s| {
+                    if (!s.occupied or s.retired) continue;
+                    const elapsed = now - s.last_used_ms;
+                    const rem = idle - elapsed;
+                    min_rem = if (min_rem) |m| @min(m, rem) else rem;
+                }
+                const rem_ms = min_rem orelse {
+                    self.reaper_running = false;
+                    self.unlock();
                     return;
-                }
-                if (comptime serialized) {
-                    to_close.closeAll();
-                    self.unlock();
-                } else {
-                    self.unlock();
-                    to_close.closeAll();
-                }
-                const step: u32 = @intCast(std.math.clamp(@divTrunc(idle, 3), 20, 1000));
-                sleepMs(step);
+                };
+                const wait_ms: u32 = @intCast(std.math.clamp(rem_ms, 10, 60_000));
+                self.cond.timedWait(&self.mutex, wait_ms);
             }
         }
     };
@@ -845,6 +914,41 @@ test "DocCache (serializzata PDFium): hit, invalidazione e clear sotto lock glob
     cache.invalidateLeaseLocked(l2);
     cache.unlock();
 
+    try std.testing.expectEqual(@as(usize, 0), cache.activeCount());
+    try std.testing.expect(!env.double_close_detected.load(.acquire));
+    try std.testing.expectEqual(env.opens.load(.acquire), env.closes.load(.acquire));
+}
+
+test "DocCache: clear ferma e joina subito il reaper e la cache riparte dopo la chiusura" {
+    var env: FakeEnv = .{};
+    FakeEnv.active_env = &env;
+    defer FakeEnv.active_env = null;
+
+    var cache: DocCache(FakeDoc, FakeEnv.close, false) = .{ .idle_ms = 60_000, .idle_env_checked = true };
+    defer cache.deinitForTest();
+
+    // 1) Con idle_ms = 60 s, clear() deve svegliare il reaper via condvar e
+    // tornare subito (ben sotto 1 s), senza lasciare thread vivi.
+    const l1 = try cache.acquire("/a.pdf", .{ .valid = true, .size = 10, .mtime_ns = 1 }, FakeEnv.open, .{&env});
+    cache.releaseLease(l1);
+    const t0 = nowMs();
+    cache.clear();
+    const dt = nowMs() - t0;
+    try std.testing.expect(dt < 500);
+    try std.testing.expectEqual(@as(usize, 0), cache.activeCount());
+    try std.testing.expect(!cache.reaper_running);
+    try std.testing.expect(cache.reaper_thread == null);
+
+    // 2) Riapertura dopo clear() (es. rientro Android o nuovo PDF in GUI):
+    // il reaper deve ripartire e far scadere lo slot dopo idle_ms.
+    cache.idle_ms = 60;
+    const l2 = try cache.acquire("/b.pdf", .{ .valid = true, .size = 20, .mtime_ns = 2 }, FakeEnv.open, .{&env});
+    cache.releaseLease(l2);
+    try std.testing.expectEqual(@as(usize, 1), cache.activeCount());
+    var tries: usize = 0;
+    while (tries < 40 and cache.activeCount() > 0) : (tries += 1) {
+        sleepMs(25);
+    }
     try std.testing.expectEqual(@as(usize, 0), cache.activeCount());
     try std.testing.expect(!env.double_close_detected.load(.acquire));
     try std.testing.expectEqual(env.opens.load(.acquire), env.closes.load(.acquire));
