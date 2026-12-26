@@ -4,6 +4,7 @@ const decoder = @import("decoder");
 const exif = @import("exif.zig");
 const fit = @import("fit.zig");
 const icc = @import("icc.zig");
+const fast = @import("image_fast.zig");
 const ImageData = decoder.ImageData;
 const Decoded = decoder.Decoded;
 
@@ -148,7 +149,7 @@ const is_macos = builtin.os.tag == .macos;
 /// sRGB, sui pixel già ridotti: senza, un'immagine ProPhoto appare spenta e con
 /// le tinte sbagliate (gli altri visualizzatori il profilo lo applicano). Best
 /// effort: senza profilo, con un profilo già sRGB o non gestito, o senza memoria,
-/// i pixel restano come sono. stb, libwebp, WIC e ImageMagick (con `rgb:-`, anche
+/// i pixel restano come sono. stb, libwebp, WIC e ImageMagick (con `ppm:-`, anche
 /// per HEIC e AVIF via libheif) danno tutti i valori del file senza conversione.
 fn toSrgb(img: ImageData, file_bytes: []const u8, filename: []const u8, allocator: std.mem.Allocator) ImageData {
     // I RAW su base TIFF (DNG, NEF, CR2, ARW…) li rende ImageMagick già in sRGB:
@@ -327,6 +328,17 @@ fn decodeSystem(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
 
 fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
     if (file_bytes.len == 0 or file_bytes.len > std.math.maxInt(c_int)) return error.UnsupportedImageFormat;
+
+    // Fast-path runtime (dlopen su Linux): TurboJPEG con IDCT scale-on-decode e
+    // libspng SIMD. Se la libreria manca o rifiuta il file si ripiega su stb_image.
+    if (try fast.decodeJpeg(allocator, file_bytes, max_dim, max_source_pixels)) |raw| {
+        defer allocator.free(raw.pixels);
+        return resizeToFit(raw.pixels.ptr, raw.channels, raw.width, raw.height, exif.orientation(file_bytes), filename, max_dim, allocator);
+    }
+    if (try fast.decodePng(allocator, file_bytes, max_source_pixels)) |raw| {
+        defer allocator.free(raw.pixels);
+        return resizeToFit(raw.pixels.ptr, raw.channels, raw.width, raw.height, 1, filename, max_dim, allocator);
+    }
 
     // Dimensioni dall'header PRIMA di decodificare: il tetto vale anche per stb.
     var w: c_int = 0;
@@ -551,63 +563,57 @@ fn magickCoder(file_bytes: []const u8, filename: []const u8) ?[]const u8 {
     return null;
 }
 
+fn ppmToken(bytes: []const u8, pos: *usize) ![]const u8 {
+    while (pos.* < bytes.len) {
+        const c = bytes[pos.*];
+        if (c == '#') {
+            while (pos.* < bytes.len and bytes[pos.*] != '\n') pos.* += 1;
+        } else if (std.ascii.isWhitespace(c)) {
+            pos.* += 1;
+        } else break;
+    }
+    const start = pos.*;
+    while (pos.* < bytes.len and !std.ascii.isWhitespace(bytes[pos.*])) pos.* += 1;
+    if (pos.* == start) return error.IncompleteImagePixels;
+    return bytes[start..pos.*];
+}
+
 fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
     // Coder imposto (vedi `magickCoder`) + path assoluto + selettore `[0]`
-    // esplicito: ImageMagick interpreta un suffisso `[N]` anche su path
-    // assoluti, quindi lo fissiamo noi al primo frame. La semantica non cambia:
-    // il codice sotto usava già solo il primo frame (primi due token di
-    // identify, primi expected_bytes di convert) — con `[0]` identify non
-    // concatena più le misure dei frame successivi e convert decodifica meno.
+    // esplicito. Un solo processo (`convert … -resize WxH> ppm:-`) sostituisce
+    // la vecchia coppia `identify` + `convert … rgb:-`: il `>` riduce solo se
+    // l'immagine supera `max_dim` mantenendo le proporzioni e l'header P6 porta
+    // direttamente larghezza e altezza reali.
     const abs_path = try absPath(allocator, path);
     defer allocator.free(abs_path);
     const first_frame = try std.fmt.allocPrint(allocator, "{s}:{s}[0]", .{ coder, abs_path });
     defer allocator.free(first_frame);
 
-    // 1. identify to get original size
-    var size_result = try decoder.runCapture(allocator, &.{ "identify", "-format", "%w %h", first_frame });
-    defer size_result.deinit(allocator);
-    if (size_result.exit_code != 0) return error.IdentifyProcessFailed;
-
-    var size_tokens = std.mem.tokenizeAny(u8, size_result.stdout, " \n\r\t");
-    const w_str = size_tokens.next() orelse return error.InvalidImageMetadata;
-    const h_str = size_tokens.next() orelse return error.InvalidImageMetadata;
-
-    const orig_w = try std.fmt.parseInt(usize, w_str, 10);
-    const orig_h = try std.fmt.parseInt(usize, h_str, 10);
-
-    // Compute resized dimensions to fit within max_dim x max_dim
-    const fmax: f32 = @floatFromInt(max_dim);
-    const scale_w = fmax / @as(f32, @floatFromInt(orig_w));
-    const scale_h = fmax / @as(f32, @floatFromInt(orig_h));
-    const scale = @min(1.0, @min(scale_w, scale_h));
-
-    const width = @as(usize, @intFromFloat(@round(@as(f32, @floatFromInt(orig_w)) * scale)));
-    const height = @as(usize, @intFromFloat(@round(@as(f32, @floatFromInt(orig_h)) * scale)));
-
-    if (width == 0 or height == 0) return error.EmptyResizedImage;
-
-    // 2. convert path -resize <width>x<height> rgb:-
     var resize_buf: [32]u8 = undefined;
-    // Il `!` impone ESATTAMENTE queste dimensioni: senza, ImageMagick rifà il suo
-    // adattamento e può arrotondare un pixel in meno (6000×4001 → 4095×2731 invece
-    // di 4096×2731), i byte non bastano più e un file valido non si apre.
-    const resize_str = try std.fmt.bufPrint(&resize_buf, "{d}x{d}!", .{ width, height });
+    const resize_str = try std.fmt.bufPrint(&resize_buf, "{d}x{d}>", .{ max_dim, max_dim });
 
-    // `rgb:-` scarta l'alpha: senza flatten esplicito il trasparente diventa
+    // `ppm:-` scarta l'alpha: senza flatten esplicito il trasparente diventa
     // nero. Stesso sfondo bianco del percorso rsvg.
-    var convert_result = try decoder.runCapture(allocator, &.{ "convert", first_frame, "-background", "white", "-alpha", "remove", "-depth", "8", "-resize", resize_str, "rgb:-" });
+    var convert_result = try decoder.runCapture(allocator, &.{ "convert", first_frame, "-background", "white", "-alpha", "remove", "-depth", "8", "-resize", resize_str, "ppm:-" });
     defer convert_result.deinit(allocator);
     if (convert_result.exit_code != 0) return error.ConvertProcessFailed;
 
+    var pos: usize = 0;
+    const magic = try ppmToken(convert_result.stdout, &pos);
+    if (!std.mem.eql(u8, magic, "P6")) return error.InvalidImageMetadata;
+    const width = std.fmt.parseInt(usize, try ppmToken(convert_result.stdout, &pos), 10) catch return error.InvalidImageMetadata;
+    const height = std.fmt.parseInt(usize, try ppmToken(convert_result.stdout, &pos), 10) catch return error.InvalidImageMetadata;
+    const maxval = std.fmt.parseInt(usize, try ppmToken(convert_result.stdout, &pos), 10) catch return error.InvalidImageMetadata;
+    if (maxval != 255 or width == 0 or height == 0) return error.EmptyResizedImage;
+    if (width * height > max_source_pixels) return error.ImageTooLarge;
+    pos += 1; // un solo byte di whitespace dopo maxval separa header e pixel
     const expected_bytes = width * height * 3;
-    if (convert_result.stdout.len < expected_bytes) return error.IncompleteImagePixels;
+    if (pos > convert_result.stdout.len or convert_result.stdout.len - pos < expected_bytes) return error.IncompleteImagePixels;
 
     const name = try allocator.dupe(u8, filename);
     errdefer allocator.free(name);
 
-    // Copia esatta dei pixel utili: liberare una slice diversa dall'allocazione
-    // originale corromperebbe l'allocator.
-    const pixels = try allocator.dupe(u8, convert_result.stdout[0..expected_bytes]);
+    const pixels = try allocator.dupe(u8, convert_result.stdout[pos .. pos + expected_bytes]);
 
     return .{
         .width = width,
