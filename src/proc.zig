@@ -134,8 +134,9 @@ pub fn runFeed(allocator: std.mem.Allocator, argv: []const []const u8, input: []
 // registro dell'HOST, che gli arriva come coppia di funzioni (`setGroupRegistry`,
 // chiamata dalla colla dei plugin con i `HostServices`).
 
-const max_live_groups = 64;
+const max_live_groups = 256;
 var live_groups: [max_live_groups]std.atomic.Value(c_int) = @splat(.init(0));
+var live_jobs: [max_live_groups]std.atomic.Value(usize) = @splat(.init(0));
 var hook_register: ?*const fn (pgid: c_int) callconv(.c) void = null;
 var hook_unregister: ?*const fn (pgid: c_int) callconv(.c) void = null;
 
@@ -169,10 +170,17 @@ fn forgetGroup(pgid: c_int) void {
     if (hook_unregister) |f| f(pgid) else unregisterGroup(pgid);
 }
 
-/// Termina tutti i gruppi annotati (SIGKILL). Solo letture atomiche e `kill`: si può
-/// chiamare da un gestore di segnali. Da chiamare nell'host quando sta per uscire.
+/// Termina tutti i gruppi annotati (SIGKILL su Unix, TerminateJobObject su
+/// Windows). Solo letture atomiche e chiamate async-signal-safe su Unix.
 pub fn killAll() void {
-    if (comptime builtin.os.tag == .windows or !spawn_available) return;
+    if (comptime !spawn_available) return;
+    if (comptime builtin.os.tag == .windows) {
+        for (&live_jobs) |*slot| {
+            const raw = slot.load(.acquire);
+            if (raw != 0) _ = sub.TerminateJobObject(@ptrFromInt(raw), 1);
+        }
+        return;
+    }
     for (&live_groups) |*slot| {
         const pgid = slot.load(.acquire);
         if (pgid > 0) _ = sub.kill(-pgid, 9);
@@ -206,6 +214,61 @@ const sub = switch (builtin.os.tag) {
             hStdError: HANDLE = null,
         };
         const PROCESS_INFORMATION = extern struct { hProcess: HANDLE, hThread: HANDLE, dwProcessId: u32, dwThreadId: u32 };
+        const JOBOBJECT_BASIC_LIMIT_INFORMATION = extern struct {
+            PerProcessUserTimeLimit: i64 = 0,
+            PerJobUserTimeLimit: i64 = 0,
+            LimitFlags: u32 = 0,
+            MinimumWorkingSetSize: usize = 0,
+            MaximumWorkingSetSize: usize = 0,
+            ActiveProcessLimit: u32 = 0,
+            Affinity: usize = 0,
+            PriorityClass: u32 = 0,
+            SchedulingClass: u32 = 0,
+        };
+        const IO_COUNTERS = extern struct {
+            ReadOperationCount: u64 = 0,
+            WriteOperationCount: u64 = 0,
+            OtherOperationCount: u64 = 0,
+            ReadTransferCount: u64 = 0,
+            WriteTransferCount: u64 = 0,
+            OtherTransferCount: u64 = 0,
+        };
+        const JOBOBJECT_EXTENDED_LIMIT_INFORMATION = extern struct {
+            BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION = .{},
+            IoInfo: IO_COUNTERS = .{},
+            ProcessMemoryLimit: usize = 0,
+            JobMemoryLimit: usize = 0,
+            PeakProcessMemoryUsed: usize = 0,
+            PeakJobMemoryUsed: usize = 0,
+        };
+        extern "kernel32" fn CreateJobObjectW(lpJobAttributes: ?*anyopaque, lpName: ?[*:0]const u16) callconv(.winapi) HANDLE;
+        extern "kernel32" fn SetInformationJobObject(hJob: HANDLE, infoClass: u32, lpInfo: *const anyopaque, cbInfo: u32) callconv(.winapi) i32;
+        extern "kernel32" fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) callconv(.winapi) i32;
+        extern "kernel32" fn TerminateJobObject(hJob: HANDLE, uExitCode: u32) callconv(.winapi) i32;
+        extern "kernel32" fn ResumeThread(hThread: HANDLE) callconv(.winapi) u32;
+        const CREATE_SUSPENDED: u32 = 0x00000004;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x00002000;
+        const JobObjectExtendedLimitInformation: u32 = 9;
+
+        fn noteJob(h: HANDLE) void {
+            const raw: usize = @intFromPtr(h orelse return);
+            for (&live_jobs) |*slot| {
+                if (slot.cmpxchgStrong(0, raw, .acq_rel, .acquire) == null) return;
+            }
+        }
+
+        fn forgetJob(h: HANDLE) void {
+            const raw: usize = @intFromPtr(h orelse return);
+            for (&live_jobs) |*slot| {
+                if (slot.cmpxchgStrong(raw, 0, .acq_rel, .acquire) == null) return;
+            }
+        }
+
+        fn killTree(job: HANDLE, proc: HANDLE) void {
+            if (job) |j| _ = TerminateJobObject(j, 1);
+            _ = TerminateProcess(proc, 1);
+            _ = WaitForSingleObject(proc, 5000);
+        }
         extern "kernel32" fn CreatePipe(hReadPipe: *HANDLE, hWritePipe: *HANDLE, lpPipeAttributes: ?*const SECURITY_ATTRIBUTES, nSize: u32) callconv(.winapi) i32;
         extern "kernel32" fn SetHandleInformation(hObject: HANDLE, dwMask: u32, dwFlags: u32) callconv(.winapi) i32;
         extern "kernel32" fn CreateProcessW(lpApplicationName: ?[*:0]const u16, lpCommandLine: ?[*:0]u16, lpProcessAttributes: ?*anyopaque, lpThreadAttributes: ?*anyopaque, bInheritHandles: i32, dwCreationFlags: u32, lpEnvironment: ?*anyopaque, lpCurrentDirectory: ?[*:0]const u16, lpStartupInfo: *const STARTUPINFOW, lpProcessInformation: *PROCESS_INFORMATION) callconv(.winapi) i32;
@@ -267,16 +330,43 @@ const sub = switch (builtin.os.tag) {
             defer _ = CloseHandle(h_read);
             _ = SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0); // parent end not inherited
 
+            // Job Object con KILL_ON_JOB_CLOSE: termina l'intero albero (figlio +
+            // nipoti, es. gs/deno) su timeout, annullamento, uscita o crash.
+            var job: HANDLE = CreateJobObjectW(null, null);
+            if (job != null) {
+                var jinfo: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = .{};
+                jinfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jinfo, @sizeOf(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)) == 0) {
+                    _ = CloseHandle(job);
+                    job = null;
+                }
+            }
+            defer if (job) |j| {
+                forgetJob(j);
+                _ = CloseHandle(j);
+            };
+
             // stderr NON sulla stessa pipe dello stdout parsato (un warning del
             // tool romperebbe il parse): con STARTF_USESTDHANDLES un handle null
             // equivale a "nessuno stderr" per il figlio.
             var si = STARTUPINFOW{ .cb = @sizeOf(STARTUPINFOW), .dwFlags = STARTF_USESTDHANDLES, .hStdOutput = h_write, .hStdError = null };
             var pi: PROCESS_INFORMATION = undefined;
-            const ok = CreateProcessW(null, cmd_w, null, null, 1, CREATE_NO_WINDOW, null, null, &si, &pi);
+            const flags = CREATE_NO_WINDOW | (if (job != null) CREATE_SUSPENDED else 0);
+            const ok = CreateProcessW(null, cmd_w, null, null, 1, flags, null, null, &si, &pi);
             _ = CloseHandle(h_write); // parent keeps only the read end
             if (ok == 0) return error.CommandNotFound;
             defer _ = CloseHandle(pi.hProcess);
             defer _ = CloseHandle(pi.hThread);
+
+            if (job) |j| {
+                if (AssignProcessToJobObject(j, pi.hProcess) != 0) {
+                    noteJob(j);
+                } else {
+                    _ = CloseHandle(j);
+                    job = null;
+                }
+                _ = ResumeThread(pi.hThread);
+            }
 
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(allocator);
@@ -290,13 +380,11 @@ const sub = switch (builtin.os.tag) {
             const deadline: u64 = GetTickCount64() + timeout_ms;
             while (true) {
                 if (cancel) |c| if (c.load(.acquire)) {
-                    _ = TerminateProcess(pi.hProcess, 1);
-                    _ = WaitForSingleObject(pi.hProcess, 5000);
+                    killTree(job, pi.hProcess);
                     return error.Canceled;
                 };
                 if (out.items.len > max_capture_bytes) {
-                    _ = TerminateProcess(pi.hProcess, 1);
-                    _ = WaitForSingleObject(pi.hProcess, 5000);
+                    killTree(job, pi.hProcess);
                     return error.OutputTooLarge;
                 }
                 var avail: u32 = 0;
@@ -321,8 +409,7 @@ const sub = switch (builtin.os.tag) {
                 // la deadline e si attende un attimo prima di risondare.
                 if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
                 if (GetTickCount64() >= deadline) {
-                    _ = TerminateProcess(pi.hProcess, 1);
-                    _ = WaitForSingleObject(pi.hProcess, 5000);
+                    killTree(job, pi.hProcess);
                     return error.Timeout;
                 }
                 Sleep(10);
@@ -332,8 +419,7 @@ const sub = switch (builtin.os.tag) {
             const now = GetTickCount64();
             const wait_ms: u32 = if (deadline > now) @intCast(@min(deadline - now, std.math.maxInt(u32))) else 0;
             if (WaitForSingleObject(pi.hProcess, wait_ms) == WAIT_TIMEOUT) {
-                _ = TerminateProcess(pi.hProcess, 1);
-                _ = WaitForSingleObject(pi.hProcess, 5000);
+                killTree(job, pi.hProcess);
                 return error.Timeout;
             }
             var code: u32 = 1;
