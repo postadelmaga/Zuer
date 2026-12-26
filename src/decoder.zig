@@ -7,6 +7,7 @@ const extract_cache = @import("extract_cache.zig");
 pub const detect = @import("detect.zig");
 const pathfrag = @import("fragment.zig");
 const rawfile = @import("rawfile.zig");
+const CappedAllocator = @import("capped_allocator.zig").CappedAllocator;
 const utf8_lossy = @import("utf8_lossy.zig");
 const scheduler = @import("scheduler.zig");
 
@@ -855,6 +856,19 @@ fn ensureValidText(d: *Decoded, allocator: std.mem.Allocator) void {
     text.* = clean;
 }
 
+/// Budget complessivo di heap per un singolo decode (Fase A1): protegge
+/// contro file ostili o formati nuovi senza tetti ad-hoc, convertendo picchi
+/// da decine di GB in `OutOfMemory` gestiti invece dell'OOM killer.
+/// Su desktop scala con la dimensione effettiva del contenuto (`content_len * 12`,
+/// con minimo 1 GiB e senza tetto fisso), così file grandi ma validi (es. PNG
+/// 11900×11900 RGBA o CSV da 62 MB a celle corte sotto `ZUER_MAX_MB=100`) non
+/// vengono rifiutati. Su Android resta il budget più stretto basato su `max_size`.
+fn decodeHeapBudget(content_len: usize, max_size: usize) usize {
+    if (comptime builtin.abi == .android) return @max(max_size *| 2, 128 * 1024 * 1024);
+    const floor: usize = 1024 * 1024 * 1024;
+    return @max(content_len *| 12, floor);
+}
+
 fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse: bool) ?Decoded {
     const target = DocTarget.parse(path);
     const clean_path = target.path;
@@ -1047,12 +1061,17 @@ fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse
         return .{ .err = msg };
     };
     // Da qui in poi `content` appartiene al plugin (vedi contratto in DecodeFn):
-    // lo libera lui, anche in caso di errore.
+    // lo libera lui, anche in caso di errore. Avvolgiamo `allocator` in un
+    // `CappedAllocator` (Fase A1): ogni allocazione dentro il plugin è contata
+    // contro il tetto di memoria del decode, ma i buffer restituiti appartengono
+    // direttamente a `allocator` e vengono liberati normalmente dall'host.
+    var capped = CappedAllocator.init(allocator, decodeHeapBudget(content.len, max_size), content.len);
+    const plugin_alloc = capped.allocator();
     const decoded_c = decode_fn_val(
         SliceC.fromSlice(path),
         SliceC.fromSlice(content),
         &io,
-        &allocator,
+        &plugin_alloc,
     );
 
     // Convert the C-compatible decoded structure back to Zig union
@@ -1096,3 +1115,23 @@ fn asciiEqualIgnoreCase(a: []const u8, b: []const u8) bool {
 }
 
 pub const getExtension = pathfrag.extension;
+
+test "decodeHeapBudget: calcolo da content_len su desktop (min 1 GiB, *12, senza tetto 3 GB)" {
+    const gib: usize = 1024 * 1024 * 1024;
+    const mib: usize = 1024 * 1024;
+    if (comptime builtin.abi == .android) {
+        try std.testing.expectEqual(@as(usize, 128 * mib), decodeHeapBudget(0, 32 * mib));
+        try std.testing.expectEqual(@as(usize, 200 * mib), decodeHeapBudget(0, 100 * mib));
+        return;
+    }
+    // Anche con ZUER_MAX_MB=100 il minimo su desktop resta 1 GiB (PNG 11900×11900 e CSV 62 MB).
+    try std.testing.expectEqual(gib, decodeHeapBudget(0, 100 * mib));
+    try std.testing.expectEqual(gib, decodeHeapBudget(62 * mib, 100 * mib));
+    // Oltre ~85.3 MiB prevale content_len * 12, senza il vecchio tetto fisso di 3 GB.
+    try std.testing.expectEqual(@as(usize, 100 * mib * 12), decodeHeapBudget(100 * mib, 100 * mib));
+    if (@sizeOf(usize) >= 8) {
+        try std.testing.expectEqual(@as(usize, 512 * mib * 12), decodeHeapBudget(512 * mib, 100 * mib));
+    }
+    // Nessun overflow su valori estremi.
+    try std.testing.expectEqual(std.math.maxInt(usize), decodeHeapBudget(std.math.maxInt(usize), 100 * mib));
+}

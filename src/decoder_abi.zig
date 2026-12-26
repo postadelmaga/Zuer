@@ -332,16 +332,122 @@ pub const Decoded = union(enum) {
 
     /// `toDecodedC` per l'uscita di un plugin: non fallisce. Se manca la memoria per
     /// i contenitori C, libera `self` e ritorna un `.err` (vuoto se non ce n'è
-    /// nemmeno per il messaggio).
+    /// nemmeno per il messaggio). Per `.csv` e `.workbook` libera ogni riga Zig
+    /// appena convertita in `RowC`, evitando di tenere in RAM i due alberi di
+    /// contenitori contemporaneamente (dimezza il picco sotto `CappedAllocator`).
     pub fn intoC(self: Decoded, allocator: std.mem.Allocator) DecodedC {
-        return self.toDecodedC(allocator) catch |err| {
-            var owned = self;
-            owned.deinit(allocator);
-            const msg = std.fmt.allocPrint(allocator, "Errore di conversione del risultato: {s}", .{@errorName(err)}) catch "";
-            return .{ .tag = .err, .payload = .{ .err = SliceC.fromSlice(msg) } };
-        };
+        switch (self) {
+            .csv => |c| {
+                const csv_c = csvMoveToC(allocator, c) catch |err| {
+                    const msg = std.fmt.allocPrint(allocator, "Errore di conversione del risultato: {s}", .{@errorName(err)}) catch "";
+                    return .{ .tag = .err, .payload = .{ .err = SliceC.fromSlice(msg) } };
+                };
+                return .{ .tag = .csv, .payload = .{ .csv = csv_c } };
+            },
+            .workbook => |w| {
+                const wb_c = workbookMoveToC(allocator, w) catch |err| {
+                    const msg = std.fmt.allocPrint(allocator, "Errore di conversione del risultato: {s}", .{@errorName(err)}) catch "";
+                    return .{ .tag = .err, .payload = .{ .err = SliceC.fromSlice(msg) } };
+                };
+                return .{ .tag = .workbook, .payload = .{ .workbook = wb_c } };
+            },
+            else => return self.toDecodedC(allocator) catch |err| {
+                var owned = self;
+                owned.deinit(allocator);
+                const msg = std.fmt.allocPrint(allocator, "Errore di conversione del risultato: {s}", .{@errorName(err)}) catch "";
+                return .{ .tag = .err, .payload = .{ .err = SliceC.fromSlice(msg) } };
+            },
+        }
     }
 };
+
+/// Converte `c` in `CsvDataC` consumandolo riga per riga: ogni `c.rows[r]`
+/// viene liberata subito dopo aver copiato le slice in `rows_c[r]`, così il
+/// picco di memoria extra resta O(righe) invece di O(celle). In caso di errore
+/// libera interamente sia quanto già spostato sia la parte residua di `c`.
+fn csvMoveToC(allocator: std.mem.Allocator, c: CsvData) !CsvDataC {
+    const owned_cells = c.backing.len == 0;
+    const headers_c = allocator.alloc(SliceC, c.headers.len) catch |err| {
+        var rem = c;
+        rem.deinit(allocator);
+        return err;
+    };
+    for (c.headers, 0..) |h, i| headers_c[i] = SliceC.fromSlice(h);
+
+    const rows_c = allocator.alloc(RowC, c.rows.len) catch |err| {
+        allocator.free(headers_c);
+        var rem = c;
+        rem.deinit(allocator);
+        return err;
+    };
+
+    var built: usize = 0;
+    for (c.rows, 0..) |row, r_idx| {
+        const row_cells_c = allocator.alloc(SliceC, row.len) catch |err| {
+            // Libera le righe già spostate in `rows_c[0..built]` (e le relative
+            // celle se non stanno dentro `backing`).
+            for (rows_c[0..built]) |rc| {
+                if (owned_cells) for (rc.ptr[0..rc.len]) |cell| allocator.free(cell.toSlice());
+                allocator.free(rc.ptr[0..rc.len]);
+            }
+            allocator.free(rows_c);
+            // Libera le righe residue in `c.rows[built..]`.
+            for (c.rows[built..]) |rem_row| {
+                if (owned_cells) for (rem_row) |cell| allocator.free(cell);
+                allocator.free(rem_row);
+            }
+            allocator.free(c.rows);
+            if (owned_cells) for (c.headers) |h| allocator.free(h);
+            allocator.free(c.headers);
+            allocator.free(headers_c);
+            if (c.backing.len > 0) allocator.free(c.backing);
+            return err;
+        };
+        for (row, 0..) |cell, c_idx| row_cells_c[c_idx] = SliceC.fromSlice(cell);
+        allocator.free(row);
+        rows_c[r_idx] = .{ .ptr = row_cells_c.ptr, .len = row_cells_c.len };
+        built = r_idx + 1;
+    }
+    allocator.free(c.headers);
+    allocator.free(c.rows);
+    return .{
+        .headers = .{ .ptr = headers_c.ptr, .len = headers_c.len },
+        .rows = .{ .ptr = rows_c.ptr, .len = rows_c.len },
+        .backing = SliceC.fromSlice(c.backing),
+    };
+}
+
+/// Come `csvMoveToC` per un `WorkbookData`: consuma un foglio alla volta.
+fn workbookMoveToC(allocator: std.mem.Allocator, w: WorkbookData) !WorkbookDataC {
+    const sheets_c = allocator.alloc(SheetC, w.sheets.len) catch |err| {
+        var rem = w;
+        rem.deinit(allocator);
+        return err;
+    };
+    var built: usize = 0;
+    for (w.sheets, 0..) |s, i| {
+        const data_c = csvMoveToC(allocator, s.data) catch |err| {
+            // `csvMoveToC` ha già liberato `s.data`; restano `s.name`, i fogli
+            // già spostati `sheets_c[0..built]` e quelli ancora intatti `w.sheets[i+1..]`.
+            allocator.free(s.name);
+            for (sheets_c[0..built]) |sc| {
+                allocator.free(sc.name.toSlice());
+                csvDeinitC(allocator, sc.data);
+            }
+            allocator.free(sheets_c);
+            for (w.sheets[i + 1 ..]) |*rem_s| {
+                allocator.free(rem_s.name);
+                rem_s.data.deinit(allocator);
+            }
+            allocator.free(w.sheets);
+            return err;
+        };
+        sheets_c[i] = .{ .name = SliceC.fromSlice(s.name), .data = data_c };
+        built = i + 1;
+    }
+    allocator.free(w.sheets);
+    return .{ .sheets = .{ .ptr = sheets_c.ptr, .len = sheets_c.len } };
+}
 
 /// Costruisce il layout C di una `CsvData`: alloca i container SliceC/RowC e non
 /// tocca l'originale (lo libera il chiamante con `csvFreeContainers`, quando non può
@@ -721,11 +827,17 @@ pub const abi_version: u32 = blk: {
     var h = std.hash.Fnv1a_32.init();
     h.update(std.mem.asBytes(&abi_contract));
     h.update(builtin.zig_version_string);
+    // `Allocator.VTable` e `std.Io.VTable` usano la calling convention interna
+    // `.auto` di Zig, che cambia fra Debug e Release: un `.so` compilato con un
+    // `-Doptimize` diverso dall'host va scartato subito invece di andare in crash.
+    h.update(@tagName(builtin.mode));
     for ([_]usize{
-        @sizeOf(std.mem.Allocator),        @alignOf(std.mem.Allocator),
-        @sizeOf(std.mem.Allocator.VTable), @sizeOf(std.Io),
-        @alignOf(std.Io),                  @sizeOf(std.Io.VTable),
-        @sizeOf(DecodedC),                 @alignOf(DecodedC),
+        @sizeOf(std.mem.Allocator),                  @alignOf(std.mem.Allocator),
+        @offsetOf(std.mem.Allocator, "ptr"),         @offsetOf(std.mem.Allocator, "vtable"),
+        @sizeOf(std.mem.Allocator.VTable),           @offsetOf(std.mem.Allocator.VTable, "alloc"),
+        @offsetOf(std.mem.Allocator.VTable, "free"), @sizeOf(std.Io),
+        @alignOf(std.Io),                            @sizeOf(std.Io.VTable),
+        @sizeOf(DecodedC),                           @alignOf(DecodedC),
         @sizeOf(HostServices),
     }) |n| {
         const v: u64 = n;
@@ -1094,11 +1206,27 @@ test "convertitori ABI: a memoria esaurita niente leak e niente doppie liberazio
 
 test "intoC: senza memoria libera il risultato e ritorna un errore" {
     const base = std.testing.allocator;
-    const d = try sampleDecodedForTest(base, 5);
-    var failing = std.testing.FailingAllocator.init(base, .{ .fail_index = 0 });
-    const c = d.intoC(failing.allocator());
-    defer c.deinit(base);
-    try std.testing.expectEqual(DecodedTag.err, c.tag);
-    // Nemmeno il messaggio ha trovato memoria: vuoto, mai un letterale.
-    try std.testing.expectEqual(@as(usize, 0), c.payload.err.len);
+    // Prova ogni punto di fallimento su CSV (celle allocate e backing contiguo)
+    // e workbook: mai leak né doppie liberazioni.
+    for ([_]u8{ 3, 4, 5 }) |kind| {
+        var failures: usize = 0;
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            const d = try sampleDecodedForTest(base, kind);
+            var failing = std.testing.FailingAllocator.init(base, .{ .fail_index = fail_index });
+            const c = d.intoC(failing.allocator());
+            defer c.deinit(base);
+            if (c.tag == .err) {
+                failures += 1;
+                continue;
+            }
+            try std.testing.expectEqual(std.meta.activeTag(d), @as(std.meta.Tag(Decoded), switch (c.tag) {
+                .csv => .csv,
+                .workbook => .workbook,
+                else => unreachable,
+            }));
+            break;
+        }
+        try std.testing.expect(failures > 0);
+    }
 }
