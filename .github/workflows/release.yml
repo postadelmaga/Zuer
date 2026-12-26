@@ -685,6 +685,12 @@ jobs:
           OUT="$("$UDIR/zuer-gui.exe" --version 2>&1 | tr -d '\r')"; echo "$OUT"
           [[ "$OUT" == "zuer-gui $VERSION" ]] || { echo "::error::--version: '$OUT'"; exit 1; }
           D="$RUNNER_TEMP/docs"; python "$(cygpath -w "$GITHUB_WORKSPACE/Zuer/scripts/make-test-docs.py")" "$(cygpath -w "$D")"
+          # TUI Windows (#5): costruita nella staging (non ancora nell'installer) —
+          # verifica versione e decode JSON su Windows reale.
+          TUI="$GITHUB_WORKSPACE/Zuer/zig-out/win-installer/bin/zuer.exe"
+          TOUT="$("$TUI" --version 2>&1 | tr -d '\r')"; echo "$TOUT"
+          [[ "$TOUT" == "zuer $VERSION" ]] || { echo "::error::zuer.exe --version: '$TOUT'"; exit 1; }
+          "$TUI" --json "$(cygpath -w "$D/prova.txt")" | grep -q '"type":"text"' || { echo "::error::zuer.exe --json fallito"; exit 1; }
           /c/msys64/ucrt64/bin/ffmpeg.exe -loglevel error -f lavfi -i testsrc2=size=640x360:rate=30 -f lavfi -i anullsrc=r=48000:cl=stereo \
             -t 6 -c:v mpeg4 -c:a aac -shortest "$(cygpath -w "$D/clip.mp4")"
           # Prove headless dalla cartella installata (plugin e DLL FFmpeg del pacchetto).

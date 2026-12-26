@@ -221,12 +221,11 @@ pub fn build(b: *std.Build) void {
     // di zicro su Linux richiede ALSA: la TUI è comunque installata solo su Linux.
     addTsf(b, exe.root_module);
     if (os_tag == .linux) exe.root_module.linkSystemLibrary("asound", .{});
-    // The TUI pulls the Vulkan renderer through tui.zig (mesh preview).
-    // Its GPU present forwards a memfd across processes (Linux kitty graphics protocol),
-    // so the TUI is Linux-only for now; on other targets it isn't installed (mesh in the
-    // *GUI* still works via a plain CPU staging buffer). Making the TUI cross-platform is
-    // a follow-up (gate tui.zig's exportHandle present path).
-    if (vulkan_enabled and os_tag == .linux) b.installArtifact(exe);
+    if (os_tag == .windows) exe.root_module.linkSystemLibrary("winmm", .{});
+    // Su Linux la TUI usa anche il protocollo grafico kitty via memfd; su Windows
+    // compila e viene installata come `zuer.exe` (senza anteprima grafica kitty,
+    // e per ora fuori dall'installer finché non è provata su Windows reale, #5).
+    if (vulkan_enabled and (os_tag == .linux or os_tag == .windows)) b.installArtifact(exe);
 
     const gui_exe = b.addExecutable(.{
         .name = "zuer-gui",

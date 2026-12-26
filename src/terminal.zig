@@ -15,7 +15,7 @@ pub const Terminal = struct {
     pending_pos: usize = 0,
 
     const RawState = switch (builtin.os.tag) {
-        .windows => struct { in_mode: u32, out_mode: u32 },
+        .windows => struct { in_mode: u32, out_mode: u32, in_cp: u32, out_cp: u32 },
         else => std.posix.termios,
     };
 
@@ -24,10 +24,15 @@ pub const Terminal = struct {
         extern "kernel32" fn GetStdHandle(nStdHandle: u32) callconv(.winapi) ?*anyopaque;
         extern "kernel32" fn GetConsoleMode(h: ?*anyopaque, mode: *u32) callconv(.winapi) i32;
         extern "kernel32" fn SetConsoleMode(h: ?*anyopaque, mode: u32) callconv(.winapi) i32;
+        extern "kernel32" fn GetConsoleCP() callconv(.winapi) u32;
+        extern "kernel32" fn SetConsoleCP(cp: u32) callconv(.winapi) i32;
+        extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) u32;
+        extern "kernel32" fn SetConsoleOutputCP(cp: u32) callconv(.winapi) i32;
         extern "kernel32" fn ReadFile(h: ?*anyopaque, buf: [*]u8, n: u32, read: *u32, overlapped: ?*anyopaque) callconv(.winapi) i32;
         extern "kernel32" fn WaitForSingleObject(h: ?*anyopaque, ms: u32) callconv(.winapi) u32;
         const STD_INPUT: u32 = 0xFFFFFFF6; // (DWORD)-10
         const STD_OUTPUT: u32 = 0xFFFFFFF5; // (DWORD)-11
+        const CP_UTF8: u32 = 65001;
         const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
         const ENABLE_LINE_INPUT: u32 = 0x0002;
         const ENABLE_ECHO_INPUT: u32 = 0x0004;
@@ -46,7 +51,13 @@ pub const Terminal = struct {
                 var out_mode: u32 = 0;
                 _ = win.GetConsoleMode(hin, &in_mode);
                 _ = win.GetConsoleMode(hout, &out_mode);
-                self.saved = .{ .in_mode = in_mode, .out_mode = out_mode };
+                const in_cp = win.GetConsoleCP();
+                const out_cp = win.GetConsoleOutputCP();
+                self.saved = .{ .in_mode = in_mode, .out_mode = out_mode, .in_cp = in_cp, .out_cp = out_cp };
+                // zuer scrive cornici e testo in UTF-8: con la code page OEM le
+                // cornici box-drawing uscirebbero corrotte.
+                _ = win.SetConsoleCP(win.CP_UTF8);
+                _ = win.SetConsoleOutputCP(win.CP_UTF8);
                 // Raw input: no line buffering, no echo, no Ctrl-C processing; deliver
                 // special keys as VT escape sequences so the shared parser handles them.
                 const raw_in = (in_mode & ~(win.ENABLE_LINE_INPUT | win.ENABLE_ECHO_INPUT | win.ENABLE_PROCESSED_INPUT)) | win.ENABLE_VIRTUAL_TERMINAL_INPUT;
@@ -87,6 +98,8 @@ pub const Terminal = struct {
             .windows => {
                 _ = win.SetConsoleMode(win.GetStdHandle(win.STD_INPUT), self.saved.in_mode);
                 _ = win.SetConsoleMode(win.GetStdHandle(win.STD_OUTPUT), self.saved.out_mode);
+                if (self.saved.in_cp != 0) _ = win.SetConsoleCP(self.saved.in_cp);
+                if (self.saved.out_cp != 0) _ = win.SetConsoleOutputCP(self.saved.out_cp);
             },
             else => std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, self.saved) catch {},
         }

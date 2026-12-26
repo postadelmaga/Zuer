@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const zicro = @import("zicro");
 const state_mod = @import("state.zig");
 const AppState = state_mod.AppState;
@@ -137,18 +138,20 @@ pub const TuiSink = struct {
             filter_str,
         });
 
-        if (self.loaded) |loaded| {
-            if (loaded.gpu) |stage| {
-                // "zc" = geometria importata zero-copy dal memfd; "cp" = copiata.
-                const mode = if (self.gpu) |*g|
-                    (if (g.meshImported()) "zc" else "cp")
-                else
-                    "--";
-                try writer.print("\x1B[1;30;42m GPU {s} \x1B[0m fd={d} {d} KiB │ ", .{
-                    mode,
-                    stage.buffer.exportHandle(),
-                    stage.buffer.size / 1024,
-                });
+        if (comptime builtin.os.tag == .linux) {
+            if (self.loaded) |loaded| {
+                if (loaded.gpu) |stage| {
+                    // "zc" = geometria importata zero-copy dal memfd; "cp" = copiata.
+                    const mode = if (self.gpu) |*g|
+                        (if (g.meshImported()) "zc" else "cp")
+                    else
+                        "--";
+                    try writer.print("\x1B[1;30;42m GPU {s} \x1B[0m fd={d} {d} KiB │ ", .{
+                        mode,
+                        stage.buffer.exportHandle(),
+                        stage.buffer.size / 1024,
+                    });
+                }
             }
         }
 
