@@ -25,11 +25,11 @@ pub fn build(b: *std.Build) void {
     // Linux/Wayland-only (EGL + wl_display privato, vedi src/decoders/mpv_video.zig).
     const mpv_enabled = b.option(bool, "mpv", "Link libmpv render API for hw video (Linux only)") orelse
         (os_tag == .linux);
-    // compute_vp9 (decoder VP9 su GPU compute, libreria di sistema): solo Linux. Senza,
-    // il VP9 passa da libav come su macOS e Windows: è così che si costruisce il .deb,
-    // che dipende solo dai pacchetti della distribuzione.
+    // compute_vp9 (decoder VP9 su GPU compute, libreria di sistema): solo Linux,
+    // spento di default (Fase B / #66: serve solo come ripiego quando manca mpv;
+    // attivabile con -Dcvp9=true).
     const cvp9_enabled = os_tag == .linux and ffmpeg_enabled and
-        (b.option(bool, "cvp9", "Link compute_vp9 for GPU VP9 decode (Linux only)") orelse true);
+        (b.option(bool, "cvp9", "Link compute_vp9 for GPU VP9 decode (Linux only)") orelse false);
     const build_opts = b.addOptions();
     // Versione unica, da build.zig.zon: `zuer --version`, `zuer-gui --version`.
     const version: []const u8 = @import("build.zig.zon").version;
@@ -800,14 +800,22 @@ pub fn build(b: *std.Build) void {
     }
 
     // `zig build android` — la libreria nativa dell'APK: `libzuer.so` per
-    // aarch64-linux-android, caricata da NativeActivity (M1). Contiene il backend
+    // aarch64-linux-android o x86_64-linux-android (-Dandroid-abi), caricata da NativeActivity (M1). Contiene il backend
     // finestra NDK di zicro (modulo `zicro_android`: canvas+text+window, senza lo
     // stack Wayland/ALSA che su Android non esiste), il nostro `android_main` e la
     // native_app_glue del NDK, che è ciò che espone `ANativeActivity_onCreate` —
     // il simbolo che il framework cerca nel .so. Impacchettato da
     // scripts/build-android-apk.sh; senza NDK lo step fallisce con un messaggio chiaro.
     {
-        const android_step = b.step("android", "Compila libzuer.so per Android (aarch64)");
+        const android_step = b.step("android", "Compila libzuer.so per Android (aarch64 o x86_64)");
+        // L'ABI dell'APK: arm64-v8a per i telefoni, x86_64 per i PC e i tablet Intel/AMD con
+        // Android, dove una .so ARM girerebbe solo attraverso il traduttore del sistema.
+        const AndroidAbi = enum { @"arm64-v8a", x86_64 };
+        const android_abi = b.option(AndroidAbi, "android-abi", "ABI Android: arm64-v8a (default) o x86_64") orelse .@"arm64-v8a";
+        const ndk_triple = switch (android_abi) {
+            .@"arm64-v8a" => "aarch64-linux-android",
+            .x86_64 => "x86_64-linux-android",
+        };
         // Solo esplicito (-Dndk): la cache di configurazione di Zig 0.17 non vede le
         // variabili d'ambiente — un ANDROID_NDK_HOME cambiato o tolto dopo un build ne
         // riusava la configurazione vecchia (riprodotto). scripts/build-android-apk.sh
@@ -815,7 +823,10 @@ pub fn build(b: *std.Build) void {
         const ndk = b.option([]const u8, "ndk", "Percorso dell'Android NDK (richiesto)") orelse "";
         // API 24 (Android 7): la più bassa con tutte le AMotionEvent/ANativeWindow usate.
         const android_target = b.resolveTargetQuery(.{
-            .cpu_arch = .aarch64,
+            .cpu_arch = switch (android_abi) {
+                .@"arm64-v8a" => .aarch64,
+                .x86_64 => .x86_64,
+            },
             .os_tag = .linux,
             .abi = .android,
             .android_api_level = 24,
@@ -826,7 +837,7 @@ pub fn build(b: *std.Build) void {
             const glue_dir = b.pathJoin(&.{ ndk, "sources", "android", "native_app_glue" });
             const sysroot = b.pathJoin(&.{ ndk, "toolchains", "llvm", "prebuilt", "linux-x86_64", "sysroot" });
             const sysroot_inc = b.pathJoin(&.{ sysroot, "usr", "include" });
-            const sysroot_lib = b.pathJoin(&.{ sysroot, "usr", "lib", "aarch64-linux-android", "24" });
+            const sysroot_lib = b.pathJoin(&.{ sysroot, "usr", "lib", ndk_triple, "24" });
             const lib = b.addLibrary(.{
                 .name = "zuer",
                 .linkage = .dynamic,
@@ -864,7 +875,7 @@ pub fn build(b: *std.Build) void {
             // Header per-architettura del NDK (asm/*.h, tirati dentro da linux/types.h e
             // poll.h): stanno in una dir a parte che il file libc non copre. Serve a ENTRAMBI
             // i moduli con sorgenti C — il nostro (native_app_glue) e quello di zicro (stb).
-            const arch_inc: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ sysroot_inc, "aarch64-linux-android" }) };
+            const arch_inc: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ sysroot_inc, ndk_triple }) };
 
             // I decoder in Zig puro (testo, CSV, markdown, ZIP, TAR, mesh, GLB, immagini)
             // sono gli stessi del desktop, ma qui LINKATI DENTRO la .so invece che caricati
@@ -920,7 +931,7 @@ pub fn build(b: *std.Build) void {
             // nativo — è così che le anteprime prodotte dal framework (fotogramma video,
             // pagina PDF, HEIC) arrivano sul nostro canvas senza passare da un array Java.
             lib.root_module.linkSystemLibrary("jnigraphics", .{});
-            const install = b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = .{ .custom = "android/lib/arm64-v8a" } } });
+            const install = b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = .{ .custom = b.fmt("android/lib/{s}", .{@tagName(android_abi)}) } } });
             android_step.dependOn(&install.step);
         }
     }

@@ -4,7 +4,9 @@
 # apksigner fanno il pacchetto. È la catena minima — nessun classes.dex, perché
 # l'activity è quella nativa del framework (vedi android/AndroidManifest.xml).
 #
-# Uso:  scripts/build-android-apk.sh [--no-build] [--install] [--out FILE.apk]
+# Uso:  scripts/build-android-apk.sh [--abi ABI] [--no-build] [--install] [--out FILE.apk]
+#   --abi       arm64-v8a, x86_64 o all (default: all, un APK con entrambe le librerie;
+#               x86_64 serve ai PC e ai tablet Intel/AMD con Android)
 #   --no-build  non ricompila libzuer.so (riusa zig-out/android/lib/…)
 #   --install   installa l'APK sul dispositivo/emulatore collegato (adb install -r)
 #   --out       percorso dell'APK prodotto (default: zig-out/android/Zuer.apk)
@@ -19,10 +21,18 @@ cd "$ROOT"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 NDK="${ANDROID_NDK_HOME:-}"
 OUT="$ROOT/zig-out/android/Zuer.apk"
+ABIS=(arm64-v8a x86_64)
 DO_BUILD=1
 DO_INSTALL=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --abi)
+      case "${2:-}" in
+        all) ABIS=(arm64-v8a x86_64) ;;
+        arm64-v8a | x86_64) ABIS=("$2") ;;
+        *) echo "ABI sconosciuta: ${2:-} (arm64-v8a, x86_64 o all)" >&2; exit 2 ;;
+      esac
+      shift 2 ;;
     --no-build) DO_BUILD=0; shift ;;
     --install)  DO_INSTALL=1; shift ;;
     --out)      OUT="$2"; shift 2 ;;
@@ -50,15 +60,18 @@ done
 TARGET_SDK="$(basename "$PLATFORM" | sed 's/android-//' | cut -d. -f1)"
 MIN_SDK=24  # deve combaciare con l'android_api_level dello step `android` in build.zig
 
-if [[ $DO_BUILD -eq 1 ]]; then
-  echo "→ [1/5] zig build android (libzuer.so, aarch64)"
-  zig build android -Dndk="$NDK"  # esplicito: Zig 0.17 non traccia le variabili d'ambiente
-fi
-SO="$ROOT/zig-out/android/lib/arm64-v8a/libzuer.so"
-[[ -f "$SO" ]] || { echo "✗ $SO assente: esegui senza --no-build"; exit 1; }
+for abi in "${ABIS[@]}"; do
+  if [[ $DO_BUILD -eq 1 ]]; then
+    echo "→ [1/5] zig build android (libzuer.so, $abi)"
+    # -Dndk esplicito: Zig 0.17 non traccia le variabili d'ambiente
+    zig build android -Dndk="$NDK" -Dandroid-abi="$abi"
+  fi
+  SO="$ROOT/zig-out/android/lib/$abi/libzuer.so"
+  [[ -f "$SO" ]] || { echo "✗ $SO assente: esegui senza --no-build"; exit 1; }
+done
 
 STAGE="$ROOT/zig-out/android/stage"
-rm -rf "$STAGE"; mkdir -p "$STAGE/res/mipmap-xxhdpi" "$STAGE/lib/arm64-v8a"
+rm -rf "$STAGE"; mkdir -p "$STAGE/res/mipmap-xxhdpi"
 
 echo "→ [2/5] risorse (tema + icona launcher)"
 # Tema scritto a mano in android/res; l'icona viene da icons/ (scripts/gen-icons.sh),
@@ -81,11 +94,14 @@ mkdir -p "$STAGE/compiled"
   "$STAGE/compiled/res.zip" >/dev/null
 
 echo "→ [4/5] libreria nativa nel pacchetto"
-cp "$SO" "$STAGE/lib/arm64-v8a/"
 # La .so va STORED (non compressa) e allineata a 4 KiB: così il loader la mappa
 # direttamente dall'APK (extractNativeLibs implicito a false su SDK ≥ 23) senza
 # scompattarla. `zip -0` + `zipalign -p` sono esattamente questo contratto.
-( cd "$STAGE" && zip -q -0 -X base.apk lib/arm64-v8a/libzuer.so )
+for abi in "${ABIS[@]}"; do
+  mkdir -p "$STAGE/lib/$abi"
+  cp "$ROOT/zig-out/android/lib/$abi/libzuer.so" "$STAGE/lib/$abi/"
+  ( cd "$STAGE" && zip -q -0 -X base.apk "lib/$abi/libzuer.so" )
+done
 
 echo "→ [5/5] zipalign + firma (debug keystore)"
 KS="$HOME/.android/debug.keystore"
@@ -104,7 +120,7 @@ mkdir -p "$(dirname "$OUT")"
 
 echo
 echo "✓ APK: $OUT ($(du -h "$OUT" | cut -f1))"
-echo "  minSdk $MIN_SDK · targetSdk $TARGET_SDK · abi arm64-v8a"
+echo "  minSdk $MIN_SDK · targetSdk $TARGET_SDK · abi ${ABIS[*]}"
 
 if [[ $DO_INSTALL -eq 1 ]]; then
   echo
