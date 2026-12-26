@@ -35,6 +35,7 @@ const engine: Engine = switch (builtin.os.tag) {
 };
 const cg = if (engine == .coregraphics) @import("pdf_coregraphics.zig") else struct {};
 const pf = if (engine == .pdfium) @import("pdf_pdfium.zig") else struct {};
+const pop_inproc = if (engine == .poppler) @import("pdf_poppler.zig") else struct {};
 
 extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 extern fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
@@ -44,7 +45,7 @@ extern fn unlink(filename: [*:0]const u8) c_int;
 
 // I/O su file via libc (come le altre syscall del plugin): dentro un plugin
 // dinamico l'`io` dell'host si blocca, quindi niente std.Io qui.
-extern "c" fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int;
+extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
 extern "c" fn close(fd: c_int) c_int;
 extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 
@@ -245,7 +246,16 @@ fn fetchPageCount(gpa: std.mem.Allocator, abs_path: []const u8, fkey: u64) !usiz
             pageCountStore(fkey, n);
             return n;
         },
-        .poppler => {},
+        .poppler => {
+            if (pop_inproc.pageCount(gpa, abs_path)) |n| {
+                pageCountStore(fkey, n);
+                return n;
+            } else |e| switch (e) {
+                error.PdfEncrypted => return error.PdfEncrypted,
+                error.Unavailable => {}, // fallback su pdfinfo
+                else => {},
+            }
+        },
     }
 
     var info = try decoder.runCapture(gpa, &.{ "pdfinfo", abs_path });
@@ -426,7 +436,22 @@ fn renderPage(gpa: std.mem.Allocator, abs_path: []const u8, key: u64, flag: []co
             const r = try m.render(gpa, abs_path, page, sc, 20000, max_page_bytes);
             return .{ .width = r.width, .height = r.height, .pixels = r.pixels };
         },
-        .poppler => return renderPoppler(gpa, abs_path, flag, value, page),
+        .poppler => {
+            const v = std.fmt.parseInt(u32, value, 10) catch return error.BadScale;
+            const sc: pop_inproc.Scale = if (std.mem.eql(u8, flag, "-r")) .{ .dpi = v } else .{ .fit = v };
+            if (pop_inproc.render(gpa, abs_path, page, sc, 20000, max_page_bytes)) |r| {
+                return .{
+                    .width = r.width,
+                    .height = r.height,
+                    .pixels = r.pixels,
+                    .pages = std.math.cast(u32, r.total_pages) orelse std.math.maxInt(u32),
+                };
+            } else |e| switch (e) {
+                error.PdfEncrypted, error.PdfPageTooLarge, error.NoPagesRendered => return e,
+                // Libreria assente o PDF gestito meglio dal CLI: ripiega su pdftoppm.
+                else => return renderPoppler(gpa, abs_path, flag, value, page),
+            }
+        },
     }
 }
 
@@ -495,7 +520,7 @@ fn readPageFile(prefix: []const u8, page: usize, gpa: std.mem.Allocator) ?Page {
 /// Rispetto al "leggi tutto il file e poi compatta in place" evita una copia e
 /// una realloc da ~34 MB per pagina A3 a 200 DPI.
 fn readPpmFile(gpa: std.mem.Allocator, path: [:0]const u8) ?Page {
-    const fd = open(path.ptr, O_RDONLY, 0);
+    const fd = open(path.ptr, O_RDONLY);
     if (fd < 0) return null;
     defer _ = close(fd);
 
