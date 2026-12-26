@@ -25,7 +25,7 @@ invece di rincorrere i sintomi:
 | 3 | [Media e YouTube](https://github.com/postadelmaga/Zuer/milestone/4) | #51–#57 | **issue fatte** il 25 novembre 2026: `scripts/video-check.sh` copre seek a fine file e TS con partenza ≠ 0, `scripts/net-check.sh` lo stream che cade |
 | 4 | [Cache, plugin e piattaforme](https://github.com/postadelmaga/Zuer/milestone/5) | #58–#64 | **issue fatte** il 25 novembre 2026; le voci d'archivio su Windows sono provate sotto wine, Android resta da provare su un dispositivo (sotto) |
 | 5 | Riordino (fase B) | #65–#69 (i punti rimasti) | **nove punti su quattordici fatti** il 25 novembre 2026, più Markdown (#68) e Android (#67, manca la prova su un dispositivo) la sera stessa; i tre rimasti sono issue aperte |
-| 6 | Già in programma prima della revisione | #5, #13, #14, #16, #17, #20–#25 | — |
+| 6 | Già in programma prima della revisione | #5, #16, #23, #24 (chiuse #13, #14, #17, #20, #21, #22, #25) | — |
 
 I passi 1–4 non dipendono l'uno dall'altro: l'ordine è per rischio (prima ciò che fa
 cadere l'applicazione su un file qualsiasi della cartella aperta).
@@ -76,7 +76,8 @@ Cosa resta, e non è in nessuna issue aperta:
 - **`policy.xml` per ImageMagick**: i coder ammessi sono scelti da noi, ma dentro
   ImageMagick valgono ancora i limiti della macchina;
 - **il receiver non distingue un panic vero da uno inventato** (vedi l'intestazione
-  di `server/zuer-crash.php`): serve un segreto nel client, da decidere con #17;
+  di `server/zuer-crash.php`): #17 è stata chiusa come *not planned* (resta il
+  fallback via browser; il receiver resta solo opt-in via `ZUER_CRASH_URL`);
 - **non provato**: i RAW attraverso il coder `dng:` (nessun campione), il
   `threadlocal` del plugin office su Windows e Android (compila, non eseguito).
 
@@ -274,9 +275,10 @@ Trovato dalla revisione indipendente, e corretto prima del push:
 
 Rimasti fuori, e perché (ognuno ha la sua issue):
 
-- **`renderWorker`** (#65) e **motore media** (`Engine`, #66): dipendono da scelte ancora da fare
-  (#16 e #13 per il primo) e toccano il percorso Vulkan e la riproduzione, che nella
-  sessione di prova senza GPU e senza audio non si possono verificare;
+- **`renderWorker`** (#65) e **motore media** (`Engine`, #66): #65 si incrocia ancora
+  con #16 (mentre #13 è stata chiusa con `presentRgbaRegion` sul fade dell'etichetta),
+  e toccano il percorso Vulkan e la riproduzione, che nella sessione di prova senza
+  GPU e senza audio non si possono verificare;
 - **Android** dentro `decoder.decode` (#67): cambia quali file il telefono apre, e non c'è
   un dispositivo su cui provarlo. *Fatto dopo, la sera del 25 novembre, ma solo
   compilato:* i decoder linkati stanno in una tabella (`decoder.linkedPlugin`) e il
@@ -359,8 +361,8 @@ e Android (#67, da provare su un dispositivo). Restano `renderWorker` (#65), med
 - **`renderWorker`** (`gui.zig:394-1139`, 745 righe): la sequenza etichetta →
   esploratore → YouTube → popup è copiata tre volte con differenze, l'allocazione del
   framebuffer tre volte. Estrarre `ensureFramebuffer()` e `drawOverlays()`, un ramo
-  per funzione. Si incrocia con #16 (GUI sul bus di zicro) e #13 (overlay come
-  `zrame.Panel`): decidere prima quale delle due strade.
+  per funzione. Si incrocia con #16 (GUI sul bus di zicro); #13 è stata chiusa
+  (il fade dell'etichetta usa `presentRgbaRegion` senza migrare a `zrame.Panel`).
 - **`decoder.zig`** fa cinque mestieri ed è compilato dentro ogni plugin: separare i
   tipi dell'ABI (`decoder_abi.zig`) dall'host (registro, dispatch, estrazione). Le due
   `cache_evict.zig` identiche diventano una.
@@ -402,11 +404,9 @@ Issue aperte prima della revisione, nell'ordine in cui si incastrano con il rest
 
 | Tema | Issue | Nota |
 |---|---|---|
-| Crash report | #17 | il deploy del receiver viene **dopo** #36 |
-| Prestazioni del render worker | #20 | i punti sul lock si fanno insieme ad A3 |
-| GUI su zicro ([milestone «Audit architettura 2026-07»](https://github.com/postadelmaga/Zuer/milestone/1)) | #16, #13, #14 | da decidere prima del riordino di `renderWorker` |
-| Colore | #21, #22, #23, #24, #25 | indipendenti dal resto |
-| TUI su Windows | #5 | — |
+| GUI su zicro ([milestone «Audit architettura 2026-07»](https://github.com/postadelmaga/Zuer/milestone/1)) | #16 | refactor futuro sul bus di zicro (#13 e #14 chiuse) |
+| Colore | #23, #24 | verifica Windows WIC / macOS ImageIO su runner reali (#21 HDR fatta; #22 e #25 chiuse) |
+| TUI su Windows | #5 | build e UTF-8 fatti, resta la prova interattiva su Windows reale |
 | Android | M2 core e decoder statici + Storage Access Framework → M3 griglia di anteprime → M4 media e intent-filter | prima #58 e #59 |
 | Icona | icona dentro `zuer-gui.exe`, icona adattiva Android | i derivati stanno in `icons/` |
 
