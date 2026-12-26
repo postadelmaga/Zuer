@@ -392,13 +392,16 @@ pub fn paintDocViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x
 
     // Prima riga che interseca il viewport (le righe partono a pad_y + r*line_h).
     const first: usize = if (off_y_i > pad_y) @intCast(@divTrunc(off_y_i - pad_y, line_h)) else 0;
+    const g_bg = Rgb.fromHex("#12131a");
     var r: usize = first;
     while (r < dl.rows.len) : (r += 1) {
         const y_doc: i32 = pad_y + @as(i32, @intCast(r)) * line_h;
         if (y_doc - off_y_i >= Hi) break;
         const baseline = y_doc + dl.raster.ascent - off_y_i;
         var col: i32 = 0;
-        run_loop: for (dl.rows[r]) |run| {
+        run_loop: for (dl.rows[r], 0..) |run, run_idx| {
+            const is_gutter_run = dl.gutter_cols > 0 and run_idx == 0;
+            const lut = glyph.RunLut.init(if (is_gutter_run) g_bg else bg, run.color, is_gutter_run);
             var i: usize = 0;
             while (i < run.text.len) {
                 const seq = std.unicode.utf8ByteSequenceLength(run.text[i]) catch 1;
@@ -409,7 +412,7 @@ pub fn paintDocViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x
                 i = end;
                 if (pen_x >= Wi) break :run_loop; // resto della riga fuori a destra
                 if (pen_x + advance < 0) continue; // ancora fuori a sinistra
-                try drawCodepointRgba(dl.raster, buf, Wi, Hi, pen_x, baseline, run.style, cp, run.color);
+                try drawCodepointRgba(dl.raster, buf, Wi, Hi, pen_x, baseline, run.style, cp, run.color, &lut);
             }
         }
     }
@@ -466,7 +469,8 @@ pub fn paintTableViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32,
 
     // Tabella senza colonne: solo la scritta segnaposto.
     if (tl.col_w.len == 0) {
-        try drawTextRgbaClip(raster, buf, Wi, cx0, cx1, 0, Hi, pad_x + dx, pad_y + raster.ascent, .regular, "(tabella vuota)", fg, Wi);
+        const lut = glyph.RunLut.init(table_bg, fg, true);
+        try drawTextRgbaClip(raster, buf, Wi, cx0, cx1, 0, Hi, pad_x + dx, pad_y + raster.ascent, .regular, "(tabella vuota)", fg, Wi, &lut);
         return;
     }
 
@@ -530,32 +534,36 @@ inline fn opaqueWord(color: Rgb) u32 {
 /// numero di riga nel gutter + celle, clippato al rettangolo del viewport.
 fn paintTableLine(tl: *const TableLayout, raster: *glyph.Raster, buf: []u8, Wi: i32, dx: i32, cx0: i32, cx1: i32, cy0: i32, cy1: i32, line: i32, base: i32) !void {
     const is_header = line == 0;
+    const row_bg = if (is_header) table_header_bg else if (@mod(line - 1, 2) == 1) table_zebra else table_bg;
+    const gutter_lut = glyph.RunLut.init(row_bg, c_gutter, true);
     var nb: [24]u8 = undefined;
     const gtext: []const u8 = if (is_header) "#" else (std.fmt.bufPrint(&nb, "{d}", .{line}) catch "");
-    try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, pad_x, tl.gutter_w, base, if (is_header) .bold else .regular, gtext, c_gutter, true);
+    try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, pad_x, tl.gutter_w, base, if (is_header) .bold else .regular, gtext, c_gutter, true, &gutter_lut);
 
     var x: i32 = pad_x + tl.gutter_w;
     if (is_header) {
+        const th_lut = glyph.RunLut.init(row_bg, c_th, true);
         for (tl.col_w, 0..) |wd, i| {
             if (x + dx >= cx1) break; // resto della riga fuori a destra
             const cell = if (i < tl.csv.headers.len) tl.csv.headers[i] else "";
-            try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, x, wd, base, .bold, cell, c_th, false);
+            try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, x, wd, base, .bold, cell, c_th, false, &th_lut);
             x += wd;
         }
         return;
     }
+    const fg_lut = glyph.RunLut.init(row_bg, fg, true);
     const row = tl.csv.rows[@intCast(line - 1)];
     for (tl.col_w, 0..) |wd, i| {
         if (x + dx >= cx1) break;
         const cell = if (i < row.len) row[i] else "";
-        try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, x, wd, base, .regular, cell, fg, tl.numeric[i]);
+        try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, x, wd, base, .regular, cell, fg, tl.numeric[i], &fg_lut);
         x += wd;
     }
 }
 
 /// Come `drawCellText` ma su buffer RGBA e con clipping esplicito: `cell_x` e
 /// `cell_w` sono in coordinate LOGICHE della tabella, `dx` le porta nel frame.
-fn drawCellTextRgba(raster: *glyph.Raster, buf: []u8, Wi: i32, dx: i32, cx0: i32, cx1: i32, cy0: i32, cy1: i32, cell_x: i32, cell_w: i32, base: i32, style: glyph.Style, s: []const u8, color: Rgb, right: bool) !void {
+fn drawCellTextRgba(raster: *glyph.Raster, buf: []u8, Wi: i32, dx: i32, cx0: i32, cx1: i32, cy0: i32, cy1: i32, cell_x: i32, cell_w: i32, base: i32, style: glyph.Style, s: []const u8, color: Rgb, right: bool, lut: *const glyph.RunLut) !void {
     if (s.len == 0) return;
     const avail = cell_w - 2 * cell_pad_x;
     const tw = try measureText(raster, style, s);
@@ -564,12 +572,12 @@ fn drawCellTextRgba(raster: *glyph.Raster, buf: []u8, Wi: i32, dx: i32, cx0: i32
         cell_x + cell_w - cell_pad_x - tw
     else
         cell_x + cell_pad_x;
-    try drawTextRgbaClip(raster, buf, Wi, cx0, cx1, cy0, cy1, start_x + dx, base, style, s, color, max_x + dx);
+    try drawTextRgbaClip(raster, buf, Wi, cx0, cx1, cy0, cy1, start_x + dx, base, style, s, color, max_x + dx, lut);
 }
 
 /// Disegna `s` in RGBA dalla penna `x` (baseline `base`), troncando a `max_x` e
 /// clippando al rettangolo [cx0,cx1)×[cy0,cy1) del frame.
-fn drawTextRgbaClip(raster: *glyph.Raster, buf: []u8, Wi: i32, cx0: i32, cx1: i32, cy0: i32, cy1: i32, x: i32, base: i32, style: glyph.Style, s: []const u8, color: Rgb, max_x: i32) !void {
+fn drawTextRgbaClip(raster: *glyph.Raster, buf: []u8, Wi: i32, cx0: i32, cx1: i32, cy0: i32, cy1: i32, x: i32, base: i32, style: glyph.Style, s: []const u8, color: Rgb, max_x: i32, lut: *const glyph.RunLut) !void {
     var pen: i32 = x;
     var i: usize = 0;
     while (i < s.len) {
@@ -580,7 +588,7 @@ fn drawTextRgbaClip(raster: *glyph.Raster, buf: []u8, Wi: i32, cx0: i32, cx1: i3
         if (pen + g.advance > max_x) break;
         if (pen >= cx1) break;
         if (pen + g.advance > cx0) {
-            try drawCodepointRgbaClip(raster, buf, Wi, cx0, cx1, cy0, cy1, pen, base, style, cp, color);
+            try drawCodepointRgbaClip(raster, buf, Wi, cx0, cx1, cy0, cy1, pen, base, style, cp, color, lut);
         }
         pen += g.advance;
         i = end;
@@ -589,9 +597,10 @@ fn drawTextRgbaClip(raster: *glyph.Raster, buf: []u8, Wi: i32, cx0: i32, cx1: i3
 
 /// Come `drawCodepointRgba` ma su fondo OPACO (tabelle): niente color-key —
 /// il pixel toccato resta opaco, perché lo sfondo tabellare non è vetro.
-fn drawCodepointRgbaClip(raster: *glyph.Raster, buf: []u8, buf_w: i32, x0: i32, x1: i32, y0: i32, y1: i32, pen_x: i32, baseline_y: i32, style: glyph.Style, cp: u32, color: Rgb) !void {
+fn drawCodepointRgbaClip(raster: *glyph.Raster, buf: []u8, buf_w: i32, x0: i32, x1: i32, y0: i32, y1: i32, pen_x: i32, baseline_y: i32, style: glyph.Style, cp: u32, color: Rgb, lut: *const glyph.RunLut) !void {
     const g = try raster.getGlyph(style, cp);
     if (g.bitmap.len == 0) return;
+    const words: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     const gx0 = pen_x + g.xoff;
     const gy0 = baseline_y + g.yoff;
     var gy: i32 = 0;
@@ -604,20 +613,24 @@ fn drawCodepointRgbaClip(raster: *glyph.Raster, buf: []u8, buf_w: i32, x0: i32, 
             if (px < x0 or px >= x1) continue;
             const cov = g.bitmap[@intCast(gy * g.w + gx)];
             if (cov == 0) continue;
-            const idx: usize = @intCast((py * buf_w + px) * 4);
-            glyph.blend(buf[idx .. idx + 3], color, cov);
-            buf[idx + 3] = 255;
+            const widx: usize = @intCast(py * buf_w + px);
+            if (words[widx] == lut.bg_word) {
+                words[widx] = lut.px[cov];
+            } else {
+                const idx = widx * 4;
+                glyph.blend(buf[idx .. idx + 3], color, cov);
+                buf[idx + 3] = 255;
+            }
         }
     }
 }
 
-/// Come `Raster.drawCodepoint` ma su buffer RGBA (stride 4): fonde i canali
-/// colore con lo stesso blending gamma-corretto e marca opaco il pixel toccato —
-/// salvo quando il blend a copertura minima risulta ancora esattamente la key di
-/// trasparenza (resta vetro, identico al keying di `composeTextFrame`).
-fn drawCodepointRgba(raster: *glyph.Raster, buf: []u8, buf_w: i32, buf_h: i32, pen_x: i32, baseline_y: i32, style: glyph.Style, cp: u32, color: Rgb) !void {
+/// Come `Raster.drawCodepoint` ma su buffer RGBA (stride 4): usa `RunLut` sul
+/// caso comune (sfondo uniforme) e ripiega su `glyph.blend` in caso di sovrapposizione.
+fn drawCodepointRgba(raster: *glyph.Raster, buf: []u8, buf_w: i32, buf_h: i32, pen_x: i32, baseline_y: i32, style: glyph.Style, cp: u32, color: Rgb, lut: *const glyph.RunLut) !void {
     const g = try raster.getGlyph(style, cp);
     if (g.bitmap.len == 0) return;
+    const words: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     const gx0 = pen_x + g.xoff;
     const gy0 = baseline_y + g.yoff;
     var gy: i32 = 0;
@@ -630,9 +643,14 @@ fn drawCodepointRgba(raster: *glyph.Raster, buf: []u8, buf_w: i32, buf_h: i32, p
             if (px < 0 or px >= buf_w) continue;
             const cov = g.bitmap[@intCast(gy * g.w + gx)];
             if (cov == 0) continue;
-            const idx: usize = @intCast((py * buf_w + px) * 4);
-            glyph.blend(buf[idx .. idx + 3], color, cov);
-            if (!(buf[idx] == bg.r and buf[idx + 1] == bg.g and buf[idx + 2] == bg.b)) buf[idx + 3] = 255;
+            const widx: usize = @intCast(py * buf_w + px);
+            if (words[widx] == lut.bg_word) {
+                words[widx] = lut.px[cov];
+            } else {
+                const idx = widx * 4;
+                glyph.blend(buf[idx .. idx + 3], color, cov);
+                if (!(buf[idx] == bg.r and buf[idx + 1] == bg.g and buf[idx + 2] == bg.b)) buf[idx + 3] = 255;
+            }
         }
     }
 }
@@ -1908,12 +1926,13 @@ pub fn paintMdViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_
                 if (run.hidden) continue;
                 const r = mdv.rasters[run.font];
                 const style = doc.fonts[run.font].style;
+                const lut = glyph.RunLut.init(bg, run.color, false);
                 var pen: i32 = @intFromFloat(@round(run.x + dx));
                 var it = utf8_lossy.iterate(run.text);
                 while (it.next()) |cp| {
                     const g = try r.getGlyph(style, cp);
                     if (pen >= Wi) break;
-                    if (pen + g.advance >= 0) try drawCodepointRgba(r, buf, Wi, Hi, pen, baseline, style, cp, run.color);
+                    if (pen + g.advance >= 0) try drawCodepointRgba(r, buf, Wi, Hi, pen, baseline, style, cp, run.color, &lut);
                     pen += g.advance;
                 }
             }

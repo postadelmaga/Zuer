@@ -426,6 +426,12 @@ const smooth_cov = paint.smooth_coverage_lut;
 /// Pubblica: il percorso viewport di text_render fonde i glifi direttamente nel
 /// buffer RGBA della finestra con la stessa matematica del percorso RGB.
 pub fn blend(dst: []u8, color: Rgb, cov: u8) void {
+    if (cov == 255) {
+        dst[0] = color.r;
+        dst[1] = color.g;
+        dst[2] = color.b;
+        return;
+    }
     const a: f32 = smooth_cov[cov];
     const ia: f32 = 1.0 - a;
     const cr = [3]u8{ color.r, color.g, color.b };
@@ -434,3 +440,34 @@ pub fn blend(dst: []u8, color: Rgb, cov: u8) void {
         dst[ch] = linearToSrgb(out);
     }
 }
+
+/// Tabella per-run da 1 KiB (in stack, L1-hot) per fondere un colore fisso
+/// (`fg`) su uno sfondo uniforme (`bg`): trasforma i 3 float+LUT per pixel del
+/// loop interno dei glifi in una singola lettura `px[cov]` ogni volta che il
+/// pixel di destinazione è ancora `bg_word` (~99,9% dei pixel).
+pub const RunLut = struct {
+    bg_word: u32,
+    px: [256]u32,
+
+    pub fn init(bg_rgb: Rgb, fg_rgb: Rgb, opaque_bg: bool) RunLut {
+        const bg_a: u32 = if (opaque_bg) 0xFF else 0;
+        const bg_w: u32 = @as(u32, bg_rgb.r) | (@as(u32, bg_rgb.g) << 8) | (@as(u32, bg_rgb.b) << 16) | (bg_a << 24);
+        var out: RunLut = .{ .bg_word = bg_w, .px = undefined };
+        out.px[0] = bg_w;
+        const bg_lin = [3]f32{ srgb_to_linear[bg_rgb.r], srgb_to_linear[bg_rgb.g], srgb_to_linear[bg_rgb.b] };
+        const fg_lin = [3]f32{ srgb_to_linear[fg_rgb.r], srgb_to_linear[fg_rgb.g], srgb_to_linear[fg_rgb.b] };
+        var cov: usize = 1;
+        while (cov < 255) : (cov += 1) {
+            const a: f32 = smooth_cov[cov];
+            const ia: f32 = 1.0 - a;
+            const r = linearToSrgb(bg_lin[0] * ia + fg_lin[0] * a);
+            const g = linearToSrgb(bg_lin[1] * ia + fg_lin[1] * a);
+            const b = linearToSrgb(bg_lin[2] * ia + fg_lin[2] * a);
+            const alpha: u32 = if (opaque_bg or !(r == bg_rgb.r and g == bg_rgb.g and b == bg_rgb.b)) 0xFF else 0;
+            out.px[cov] = @as(u32, r) | (@as(u32, g) << 8) | (@as(u32, b) << 16) | (alpha << 24);
+        }
+        const fg_a: u32 = if (opaque_bg or !(fg_rgb.r == bg_rgb.r and fg_rgb.g == bg_rgb.g and fg_rgb.b == bg_rgb.b)) 0xFF else 0;
+        out.px[255] = @as(u32, fg_rgb.r) | (@as(u32, fg_rgb.g) << 8) | (@as(u32, fg_rgb.b) << 16) | (fg_a << 24);
+        return out;
+    }
+};
