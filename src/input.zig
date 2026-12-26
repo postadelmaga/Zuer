@@ -108,7 +108,7 @@ fn selectableRowCpLen(state: *const GuiAppState, row: i32) i32 {
 /// clampata al documento. Da chiamare con `state.shared.mutex` acquisito.
 fn textHit(state: *GuiAppState, W: u32, H: u32, mx: f32, my: f32) [2]i32 {
     const m = state.shared.text_metrics;
-    const geom = compose.textBlitGeom(W, H, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x);
+    const geom = compose.textBlitGeom(W, H, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
     const sx = @as(i32, @intFromFloat(mx)) - @as(i32, @intCast(geom.x_dst)) + @as(i32, @intCast(geom.x_src));
     const sy = @as(i32, @intFromFloat(my)) + @as(i32, @intCast(geom.off_y));
     // Markdown: righe e caratteri a posizioni proporzionali.

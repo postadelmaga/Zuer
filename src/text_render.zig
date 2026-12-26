@@ -170,6 +170,9 @@ pub const DocLayout = struct {
     width: usize,
     height: usize,
     gutter_cols: usize = 0,
+    /// Soglia di larghezza oltre cui la colonna del documento viene centrata
+    /// (`max_text_width + 2*pad_x` per il markdown; 0 = sempre ancorato a sinistra).
+    center_min_w: u32 = 0,
     /// Presente SOLO per csv/workbook: in quel caso `rows` è vuoto e la pittura
     /// passa da `paintTableViewport` invece che da `paintDocViewport`.
     table: ?TableLayout = null,
@@ -1807,12 +1810,14 @@ fn layoutMarkdownDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, src: []c
     var sm: ScreenMeasurer = .{ .gpa = gpa, .arena = arena, .cache = cache };
     const b = md_body_px_1x * @as(f32, @floatFromInt(opts.pointsize)) / 15.0;
     const blocks = md_blocks orelse try md_layout.parse(arena, src);
+    const md_pad_x = @round(b * 1.3);
+    const md_max_w = b * 48.0;
     const doc = try md_layout.layout(arena, blocks, .{
         .width = @floatFromInt(opts.width),
         .body = b,
-        .pad_x = @round(b * 1.3),
+        .pad_x = md_pad_x,
         .pad_y = @round(b * 0.9),
-        .max_text_width = b * 48,
+        .max_text_width = md_max_w,
     }, md_screen_theme, sm.measurer());
 
     try out_lines.ensureTotalCapacityPrecise(gpa, doc.lines.len);
@@ -1828,6 +1833,7 @@ fn layoutMarkdownDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, src: []c
         .raster = mono,
         .width = @intFromFloat(@ceil(doc.width)),
         .height = @intFromFloat(@ceil(doc.height)),
+        .center_min_w = @intFromFloat(@round(md_max_w + 2.0 * md_pad_x)),
         .md = .{ .doc = doc, .rasters = sm.rasters.items },
     };
 }

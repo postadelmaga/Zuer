@@ -144,6 +144,14 @@ pub const GuiAppState = struct {
         static_rgba: []align(4) u8 = &.{},
         static_w: u32 = 0,
         static_h: u32 = 0,
+        /// Larghezza di finestra per cui il documento testuale/tabella/markdown
+        /// corrente è stato impaginato (`rasterizeText`): usata da `compose.textBlitGeom`
+        /// e `compose.textScrollContentW` per tenere stabile il testo e non far
+        /// comparire la scrollbar orizzontale durante il debounce del resize.
+        text_layout_w: u32 = 0,
+        /// Soglia di centratura del layout corrente (da `DocLayout.center_min_w`:
+        /// > 0 solo per il markdown oltre `max_text_width + 2*pad_x`).
+        text_center_min_w: u32 = 0,
         mesh_center: [3]f32 = .{ 0, 0, 0 },
         mesh_max_size: f32 = 1,
         mesh_material: gpu.Material = .{},
@@ -514,6 +522,8 @@ pub fn freeTextLines(state: *GuiAppState) void {
 pub fn freeTextDoc(state: *GuiAppState) void {
     if (state.shared.text_doc) |*doc| doc.deinit();
     state.shared.text_doc = null;
+    state.shared.text_layout_w = 0;
+    state.shared.text_center_min_w = 0;
 }
 
 /// Proporzioni (`w << 32 | h`) a cui bloccare la finestra per un'immagine o una

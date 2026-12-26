@@ -54,19 +54,56 @@ pub fn blitTabBar(buf: []u8, W: u32, H: u32, tb: *const TabBarState) void {
     }
 }
 
+/// Vero durante il debounce di un ridimensionamento (`layout_w != W`) per un
+/// documento che non eccedeva la vecchia larghezza (`src_w <= layout_w`), cioè
+/// testo, markdown o tabella stretta in attesa di re-layout. In questo transitorio
+/// il testo resta fermo a sinistra (`x_dst = 0, x_src = 0`) e la scrollbar
+/// orizzontale non compare. Le tabelle/contenuti davvero più larghi della finestra
+/// (`src_w > layout_w`) restano fuori da questo caso e conservano lo scroll.
+pub fn isResizePending(W: u32, src_w: u32, layout_w: u32) bool {
+    return layout_w > 0 and layout_w != W and src_w <= layout_w;
+}
+
+/// Larghezza contenuto da passare alla scrollbar (`sc.setContent`): durante
+/// l'attesa del re-layout per un documento che stava nella finestra segue `W`,
+/// così stringendo di pochi pixel non compare la scrollbar orizzontale.
+pub fn textScrollContentW(W: u32, src_w: u32, layout_w: u32) u32 {
+    return if (isResizePending(W, src_w, layout_w)) W else src_w;
+}
+
 /// Geometria del blit del testo nella finestra: offset di scroll (clampato) e
 /// centratura orizzontale. Condivisa da compose, selezione e hit-test per non
-/// divergere.
+/// divergere. `layout_w` è la larghezza finestra per cui `src_w` è stato
+/// impaginato (0 fuori dal percorso debounce); `center_min_w` è la soglia oltre
+/// cui la colonna del documento è centrata (markdown: `max_text_width + 2*pad_x`,
+/// 0 per testo/codice/tabelle). Durante il debounce (`layout_w != W`) una colonna
+/// centrata segue il centro della finestra (incluso il passaggio da centrata a
+/// non centrata), mentre testo/codice/tabelle restano a sinistra e senza
+/// scrollbar orizzontale spuria.
 pub const BlitGeom = struct { off_y: u32, x_dst: u32, x_src: u32, copy_w: u32 };
-pub fn textBlitGeom(W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32) BlitGeom {
+pub fn textBlitGeom(W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, layout_w: u32, center_min_w: u32) BlitGeom {
     const max_scroll: u32 = if (src_h > H) src_h - H else 0;
-    const max_scroll_x: u32 = if (src_w > W) src_w - W else 0;
+    const pending = isResizePending(W, src_w, layout_w);
+    const resizing = layout_w > 0 and layout_w != W;
+    if (pending and center_min_w > 0) {
+        const old_off: u32 = if (layout_w > center_min_w) (layout_w - center_min_w) / 2 else 0;
+        const new_off: u32 = if (W > center_min_w) (W - center_min_w) / 2 else 0;
+        const x_dst: u32 = if (new_off >= old_off) new_off - old_off else 0;
+        const x_src: u32 = if (old_off > new_off) old_off - new_off else 0;
+        return .{
+            .off_y = @min(@as(u32, @intFromFloat(@max(scroll_y, 0))), max_scroll),
+            .x_dst = x_dst,
+            .x_src = x_src,
+            .copy_w = @min(src_w -| x_src, W -| x_dst),
+        };
+    }
+    const max_scroll_x: u32 = if (!pending and src_w > W) src_w - W else 0;
     return .{
         .off_y = @min(@as(u32, @intFromFloat(@max(scroll_y, 0))), max_scroll),
-        // Più stretta della finestra → centrata. Più larga → si scorre in
-        // orizzontale (x_src = offset di scroll, partendo da sinistra).
-        .x_dst = if (src_w < W) (W - src_w) / 2 else 0,
-        .x_src = if (src_w > W) @min(@as(u32, @intFromFloat(@max(scroll_x, 0))), max_scroll_x) else 0,
+        // Più stretta della finestra → centrata (salvo resize in corso: resta a sinistra).
+        // Più larga → si scorre in orizzontale (x_src = offset di scroll, partendo da sinistra).
+        .x_dst = if (!resizing and src_w < W) (W - src_w) / 2 else 0,
+        .x_src = if (max_scroll_x > 0) @min(@as(u32, @intFromFloat(@max(scroll_x, 0))), max_scroll_x) else 0,
         .copy_w = @min(src_w, W),
     };
 }
@@ -87,8 +124,10 @@ pub fn composeTextFrame(
     scroll_y: f32,
     scroll_x: f32,
     header_h: u32,
+    layout_w: u32,
+    center_min_w: u32,
 ) void {
-    const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x);
+    const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x, layout_w, center_min_w);
     const off_y = geom.off_y;
     const x_dst = geom.x_dst;
     const x_src = geom.x_src;
@@ -150,9 +189,9 @@ pub fn cpLen(s: []const u8) i32 {
 
 /// Evidenzia la selezione (stream: dalla colonna d'ancora, righe intere in
 /// mezzo, fino all'estremo) con rettangoli translucidi sulla griglia monospazio.
-pub fn drawTextSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, m: text_render.Metrics, lines: []const []const u8, a_in: [2]i32, b_in: [2]i32) void {
+pub fn drawTextSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, layout_w: u32, center_min_w: u32, m: text_render.Metrics, lines: []const []const u8, a_in: [2]i32, b_in: [2]i32) void {
     if (lines.len == 0 or m.advance <= 0 or m.line_h <= 0) return;
-    const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x);
+    const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x, layout_w, center_min_w);
     var a = a_in;
     var b = b_in;
     if (a[0] > b[0] or (a[0] == b[0] and a[1] > b[1])) {
@@ -200,10 +239,10 @@ pub fn drawTextSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scro
 /// Come `drawTextSelection`, ma per le tabelle ritenute (`TableLayout`): calcola
 /// la lunghezza in codepoint solo sulle righe effettivamente visibili, senza
 /// tenere in RAM la copia TAB-separata dell'intera tabella.
-pub fn drawTableSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, m: text_render.Metrics, tl: *const text_render.TableLayout, a_in: [2]i32, b_in: [2]i32) void {
+pub fn drawTableSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, layout_w: u32, m: text_render.Metrics, tl: *const text_render.TableLayout, a_in: [2]i32, b_in: [2]i32) void {
     const n_u = tl.rowCount();
     if (n_u == 0 or m.advance <= 0 or m.line_h <= 0) return;
-    const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x);
+    const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x, layout_w, 0);
     var a = a_in;
     var b = b_in;
     if (a[0] > b[0] or (a[0] == b[0] and a[1] > b[1])) {
@@ -252,9 +291,9 @@ const row_hl_alpha: u8 = 80;
 /// Stessa geometria di `drawTextSelection`: la riga dati `sel_row` è la linea
 /// `1 + sel_row` (la linea 0 è l'header). Non dipinge sotto la banda header
 /// pinnata (`header_band`). Overlay economico: nessuna ri-rasterizzazione.
-pub fn drawTableRowHighlight(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, m: text_render.Metrics, sel_row: i32, header_band: u32) void {
+pub fn drawTableRowHighlight(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, layout_w: u32, m: text_render.Metrics, sel_row: i32, header_band: u32) void {
     if (m.line_h <= 0 or sel_row < 0) return;
-    const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x);
+    const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x, layout_w, 0);
     const Hi: i32 = @intCast(H);
     const line_idx: i32 = 1 + sel_row; // riga 0 = header
     const y0 = m.pad_y + line_idx * m.line_h - @as(i32, @intCast(geom.off_y));
@@ -614,4 +653,73 @@ test "zoom al 100%: copia esatta della sorgente, senza ricampionare" {
             }
         };
     }
+}
+
+test "textBlitGeom e scrollbar durante il debounce del resize" {
+    // 1) Testo/codice impaginato a 800 px (center_min_w = 0), finestra allargata a 830 px:
+    //    resta ancorato a sinistra (x_dst = 0), niente scrollbar orizzontale.
+    const wide = textBlitGeom(830, 600, 800, 1200, 40, 0, 800, 0);
+    try std.testing.expectEqual(@as(u32, 0), wide.x_dst);
+    try std.testing.expectEqual(@as(u32, 0), wide.x_src);
+    try std.testing.expectEqual(@as(u32, 800), wide.copy_w);
+    try std.testing.expectEqual(@as(u32, 830), textScrollContentW(830, 800, 800));
+
+    // 2) Testo/codice impaginato a 800 px, finestra stretta a 770 px:
+    //    resta fermo a sinistra (x_src = 0) e la scrollbar orizzontale non compare.
+    const narrow = textBlitGeom(770, 600, 800, 1200, 40, 15, 800, 0);
+    try std.testing.expectEqual(@as(u32, 0), narrow.x_dst);
+    try std.testing.expectEqual(@as(u32, 0), narrow.x_src);
+    try std.testing.expectEqual(@as(u32, 770), narrow.copy_w);
+    try std.testing.expectEqual(@as(u32, 770), textScrollContentW(770, 800, 800));
+
+    // 3) Tabella più larga della finestra (src_w = 1400 > layout_w = 800):
+    //    allargando o stringendo conserva scroll_x e la larghezza reale (1400).
+    const tbl_w = textBlitGeom(830, 600, 1400, 1200, 0, 200, 800, 0);
+    try std.testing.expectEqual(@as(u32, 0), tbl_w.x_dst);
+    try std.testing.expectEqual(@as(u32, 200), tbl_w.x_src);
+    try std.testing.expectEqual(@as(u32, 1400), textScrollContentW(830, 1400, 800));
+
+    const tbl_n = textBlitGeom(770, 600, 1400, 1200, 0, 200, 800, 0);
+    try std.testing.expectEqual(@as(u32, 0), tbl_n.x_dst);
+    try std.testing.expectEqual(@as(u32, 200), tbl_n.x_src);
+    try std.testing.expectEqual(@as(u32, 1400), textScrollContentW(770, 1400, 800));
+
+    // 4) Tabella appena più larga (820 > 800), finestra allargata oltre (830):
+    //    nessun salto al centro durante il debounce.
+    const tbl_edge = textBlitGeom(830, 600, 820, 1200, 0, 0, 800, 0);
+    try std.testing.expectEqual(@as(u32, 0), tbl_edge.x_dst);
+    try std.testing.expectEqual(@as(u32, 0), tbl_edge.x_src);
+
+    // 5) Markdown con colonna centrata (center_min_w = 779):
+    //    - sotto soglia (680 ↔ 712): resta a sinistra (x_dst = 0, x_src = 0).
+    const md_low_w = textBlitGeom(712, 600, 680, 1200, 0, 0, 680, 779);
+    try std.testing.expectEqual(@as(u32, 0), md_low_w.x_dst);
+    try std.testing.expectEqual(@as(u32, 0), md_low_w.x_src);
+    const md_low_n = textBlitGeom(680, 600, 712, 1200, 0, 0, 712, 779);
+    try std.testing.expectEqual(@as(u32, 0), md_low_n.x_dst);
+    try std.testing.expectEqual(@as(u32, 0), md_low_n.x_src);
+
+    //    - sopra soglia (800 → 832 e ritorno): segue il centro (+16 / -16) senza
+    //      scrollbar orizzontale spuria.
+    const md_hi_w = textBlitGeom(832, 600, 800, 1200, 0, 0, 800, 779);
+    try std.testing.expectEqual(@as(u32, 16), md_hi_w.x_dst);
+    try std.testing.expectEqual(@as(u32, 0), md_hi_w.x_src);
+    try std.testing.expectEqual(@as(u32, 832), textScrollContentW(832, 800, 800));
+    const md_hi_n = textBlitGeom(800, 600, 832, 1200, 0, 0, 832, 779);
+    try std.testing.expectEqual(@as(u32, 0), md_hi_n.x_dst);
+    try std.testing.expectEqual(@as(u32, 16), md_hi_n.x_src);
+    try std.testing.expectEqual(@as(u32, 800), textScrollContentW(800, 832, 832));
+
+    //    - attraversamento della soglia (760 → 795 e 795 → 760): sposta solo
+    //      della metà oltre 779 (8 px), coincidendo col post-layout.
+    const md_cross_w = textBlitGeom(795, 600, 760, 1200, 0, 0, 760, 779);
+    try std.testing.expectEqual(@as(u32, 8), md_cross_w.x_dst);
+    try std.testing.expectEqual(@as(u32, 0), md_cross_w.x_src);
+    const md_cross_n = textBlitGeom(760, 600, 795, 1200, 0, 0, 795, 779);
+    try std.testing.expectEqual(@as(u32, 0), md_cross_n.x_dst);
+    try std.testing.expectEqual(@as(u32, 8), md_cross_n.x_src);
+
+    // 6) Fuori dal debounce (layout_w == W o 0): comportamento storico preservato.
+    const steady = textBlitGeom(800, 600, 600, 1200, 0, 0, 0, 0);
+    try std.testing.expectEqual(@as(u32, 100), steady.x_dst);
 }

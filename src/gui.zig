@@ -169,6 +169,8 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) void {
     state.shared.static_rgba = &.{};
     state.shared.static_w = @intCast(new_doc.?.width);
     state.shared.static_h = @intCast(new_doc.?.height);
+    state.shared.text_layout_w = width;
+    state.shared.text_center_min_w = new_doc.?.center_min_w;
     state.shared.text_doc = new_doc;
     state.gpa.free(state.shared.tab_bar.rgba);
     state.shared.tab_bar = tb_local;
@@ -217,6 +219,8 @@ fn rasterizeTextGpu(state: *GuiAppState, name: []const u8, opts: text_render.Ren
     state.shared.static_rgba = rgba;
     state.shared.static_w = @intCast(mesh.width);
     state.shared.static_h = @intCast(mesh.height);
+    state.shared.text_layout_w = @intCast(opts.width);
+    state.shared.text_center_min_w = 0;
     return true;
 }
 
@@ -488,6 +492,8 @@ fn renderWorker(
     var last_w: u32 = 0;
     var last_h: u32 = 0;
     var last_text_w: u32 = 0;
+    var pending_text_w: u32 = 0;
+    var resize_quiet_s: f32 = 0;
     var last_text_zoom: f32 = 0;
     var last_label_alpha: f32 = 1;
     // ZUER_TRACE=1: stampa ogni secondo quante ricomposizioni e per quale motivo.
@@ -879,11 +885,31 @@ fn renderWorker(
             // moltiplicato per la scala della superficie o il testo rimpicciolirebbe
             // sugli output HiDPI (stessa dimensione visiva di prima, ma nitida).
             const tz = std.math.clamp(state.shared.zoom, text_zoom_min, text_zoom_max) * win.scaleFactor();
-            if (last_text_w != cur_w or last_text_zoom != tz or last_seq != state.shared.load_seq) {
+            const must_relayout = last_text_w == 0 or last_text_zoom != tz or last_seq != state.shared.load_seq;
+            var do_relayout = must_relayout;
+            if (!must_relayout and last_text_w != cur_w) {
+                if (cur_w != pending_text_w) {
+                    pending_text_w = cur_w;
+                    resize_quiet_s = 0;
+                } else {
+                    resize_quiet_s += frame_dt;
+                }
+                const dw: u32 = if (cur_w > last_text_w) cur_w - last_text_w else last_text_w - cur_w;
+                // Evita di re-impaginare il documento a ogni pixel di drag: aggiorna
+                // subito su salti grandi (≥ 48 px) o dopo ~120 ms di quiete; nel
+                // frattempo il frame ridisegna il layout corrente senza scatti.
+                if (dw >= 48 or resize_quiet_s >= 0.12) do_relayout = true;
+            } else {
+                pending_text_w = cur_w;
+                resize_quiet_s = 0;
+            }
+            if (do_relayout) {
                 last_seq = state.shared.load_seq;
                 rasterizeText(state, cur_w, tz);
                 last_text_w = cur_w;
                 last_text_zoom = tz;
+                pending_text_w = cur_w;
+                resize_quiet_s = 0;
                 need_render = true;
             }
             // La scrollbar flottante egui possiede l'offset di scroll: la geometria
@@ -892,7 +918,8 @@ fn renderWorker(
             // rispecchiamo l'offset in scroll_y/scroll_x per compose/selezione/header.
             // Wheel/click/motion sono instradati alla primitiva dai callback (sotto lock).
             state.shared.sc.setViewport(.{ .x = 0, .y = 0, .w = @floatFromInt(cur_w), .h = @floatFromInt(cur_h) });
-            state.shared.sc.setContent(@floatFromInt(state.shared.static_w), @floatFromInt(state.shared.static_h));
+            const sc_content_w = compose.textScrollContentW(cur_w, state.shared.static_w, state.shared.text_layout_w);
+            state.shared.sc.setContent(@floatFromInt(sc_content_w), @floatFromInt(state.shared.static_h));
             if (follow_pin) {
                 // tail -f: contenuto cresciuto mentre si era in fondo → resta in fondo.
                 const max_off = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
@@ -960,7 +987,7 @@ fn renderWorker(
                     // nel frame (stessa geometria di selezione/hit-test). Le
                     // tabelle hanno il loro pittore (fondo/zebra/griglia/celle +
                     // header ancorato); documenti e markdown quello a griglia.
-                    const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x);
+                    const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
                     if (doc.table != null) {
                         text_render.paintTableViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band) catch |e| {
                             std.debug.print("[gui] paintTableViewport fallito: {s}\n", .{@errorName(e)});
@@ -975,7 +1002,7 @@ fn renderWorker(
                         };
                     }
                 } else if (state.shared.static_rgba.len >= @as(usize, state.shared.static_w) * state.shared.static_h * 4) {
-                    compose.composeTextFrame(composited_rgba.*, cur_w, cur_h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, header_band);
+                    compose.composeTextFrame(composited_rgba.*, cur_w, cur_h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, header_band, state.shared.text_layout_w, state.shared.text_center_min_w);
                 } else {
                     // Nessuna sorgente coerente (impaginazione fallita o scartata
                     // per cambio contenuto): frame vuoto invece di leggere oltre
@@ -985,17 +1012,17 @@ fn renderWorker(
                 // Listato archivio: evidenzia la riga selezionata (overlay, nessuna
                 // ri-rasterizzazione della tabella bitmap).
                 if (state.shared.is_table and state.shared.table_sel_row >= 0) {
-                    compose.drawTableRowHighlight(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_metrics, state.shared.table_sel_row, header_band);
+                    compose.drawTableRowHighlight(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_metrics, state.shared.table_sel_row, header_band);
                 }
                 const md_doc: ?*text_render.DocLayout = if (state.shared.text_doc) |*d| (if (d.md != null) d else null) else null;
                 const tbl_doc: ?*const text_render.TableLayout = if (state.shared.text_doc) |*d| (if (d.table) |*tl| tl else null) else null;
                 if (state.shared.sel_active and md_doc != null) {
-                    const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x);
+                    const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
                     text_render.drawMdSelection(md_doc.?, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.sel_a, state.shared.sel_b);
                 } else if (state.shared.sel_active and tbl_doc != null) {
-                    compose.drawTableSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_metrics, tbl_doc.?, state.shared.sel_a, state.shared.sel_b);
+                    compose.drawTableSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_metrics, tbl_doc.?, state.shared.sel_a, state.shared.sel_b);
                 } else if (state.shared.sel_active) {
-                    compose.drawTextSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_metrics, state.shared.text_lines.items, state.shared.sel_a, state.shared.sel_b);
+                    compose.drawTextSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w, state.shared.text_metrics, state.shared.text_lines.items, state.shared.sel_a, state.shared.sel_b);
                 }
                 // Scrollbar flottanti egui, disegnate dal Canvas straight di zicro
                 // direttamente sul frame RGBA8 (rilettura []u8 → []u32 aliasata).
