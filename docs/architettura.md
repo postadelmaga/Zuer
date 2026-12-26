@@ -27,18 +27,24 @@ azione).
 
 - **`gui_state.zig`** — `GuiAppState`, lo stato condiviso fra thread finestra, render
   worker, loader e prefetch. I campi sono raggruppati per lock (`shared`, `nav`, `pf`):
-  quale mutex protegge cosa si legge lì.
+  quale mutex protegge cosa si legge lì. La sorgente aperta vive nella union esplicita
+  `Shared.source` (`.none`, `.file`, `.youtube`, `.message`), mentre
+  `current_file_path` ne è solo la vista non posseduta per i percorsi su disco.
 - **`nav.zig`** — il piano dati della GUI: navigazione fra i file della cartella,
   caricamento asincrono «vince l'ultimo» (`postLoad`/`loadWorker`), decode iniziale,
-  prefetch dei vicini, e `applyDecoded`, l'unico punto che installa un contenuto nel
-  renderer. Da `loader.zig` prende solo lo staging della geometria verso la GPU
-  (`GpuStage`: memfd zero-copy su Linux, buffer CPU altrove).
+  prefetch dei vicini e il punto unico di installazione del contenuto: preparazione
+  fallibile fuori da `shared.mutex` (`PreparedInstall`: `prepareFileInstall`,
+  `prepareStreamInstall`, `prepareVideoReopenInstall`) seguita dal commit infallibile
+  sotto lock (`commitInstallLocked`), condiviso da file, cache di prefetch, stream
+  YouTube, riapertura video e messaggi. Da `loader.zig` prende solo lo staging della
+  geometria verso la GPU (`GpuStage`: memfd zero-copy su Linux, buffer CPU altrove).
 - **`input.zig`** — i tre callback di zrame (tastiera, rotella, mouse), doppio click,
   selezione del testo e comandi di vista (zoom, pan, scorrimento, pagina PDF).
 - **`layout.zig`** — dal percorso o dal contenuto decodificato al tipo di finestra
   (`WinKind`), e da lì a zoom e dimensione iniziale.
-- **`compose.zig`** — composizione CPU dei frame (immagini adattate con zoom e pan,
-  testo 1:1 con intestazione ancorata, selezione, barra delle linguette).
+- **`compose.zig`** — composizione CPU dei frame (immagini adattate con zoom, pan e
+  rotazione 0/90/180/270° in O(1) senza copiare `static_rgba` né ricostruire la
+  `MipChain`; testo 1:1 con intestazione ancorata, selezione, barra delle linguette).
 - **testo** — `text_render.zig` impagina testo, codice e tabelle su griglia
   monospazio e li dipinge per viewport. Il markdown lo analizza `md_parse.zig` e lo
   impagina `md_layout.zig`, che serve sia lo schermo sia la stampa (`print_pdf.zig`);
@@ -56,11 +62,14 @@ I **decoder** sono librerie dinamiche caricate a richiesta (`libdecoder_<nome>.s
 in `android_decode.zig` con `decoder.linkedPlugin`, e il decode passa dallo stesso
 `decoder.decode` del desktop. Il contratto sta in tre file:
 
-- **`formats.zig`** — l'unica tabella «quale plugin apre quale estensione». Da lì
-  vengono le estensioni che ogni plugin dichiara, il manifest con cui l'host carica il
-  solo plugin che serve (invece di aprirli tutti), gli archivi di cui si apre una voce
-  (`fragment.zig`) e le liste con cui la GUI sceglie la forma della finestra prima del
-  decode. Un test lega le une alle altre.
+- **`formats.zig`** — l'unica tabella «quale plugin apre quale estensione», corredata
+  dai metadati di pacchettizzazione per piattaforma (`format_meta`). Da lì vengono le
+  estensioni dichiarate da ogni plugin, il manifest con cui l'host carica il solo
+  plugin necessario, gli archivi di cui si apre una voce (`fragment.zig`), le liste con
+  cui la GUI sceglie la forma della finestra prima del decode e (tramite il generatore
+  host `zig build formats-gen`) le liste di estensioni e tipi MIME usate da
+  `build-macos-bundle.sh`, `build-windows-installer.sh`, `build-deb.sh` e `install.sh`.
+  Un test in `zig build test` verifica la biiezione 1-a-1 fra plugin e metadati.
 - **`decoder_abi.zig`** — i tipi del risultato (`Decoded`), il loro layout C
   (`DecodedC`) con i convertitori nelle due direzioni, la versione dell'ABI (impronta
   a comptime della versione di Zig: host e plugin compilati con Zig diversi non si
@@ -73,7 +82,9 @@ Aggiungere un decoder = un file in `src/decoders/` con `plugin_name`, `pluginDec
 e `comptime { decoder.exportPlugin(@This()); }`, una riga in `formats.zig` e una voce
 nella lista di `build.zig`. Facoltativi: `pluginDecodeCoarse` (prima fase veloce),
 `plugin_content_prefix` (quanti byte del file servono; 0 = solo il percorso),
-`pluginSetHost` (servizi dell'host, vedi [Concorrenza](#concorrenza)).
+`pluginSetHost` (servizi dell'host, vedi [Concorrenza](#concorrenza)) e
+`pluginReleaseCache` (`zuer_release_cache`, per rilasciare cache in RAM del plugin
+quando l'host cambia tipo di contenuto).
 
 Dentro un plugin l'`io` dell'host non funziona (non attraversa il confine della
 libreria dinamica): file e processi passano da chiamate grezze, raccolte in due file.
@@ -102,6 +113,13 @@ libreria dinamica): file e processi passano da chiamate grezze, raccolte in due 
 
 Mesh, texture e pagine PDF sono attive solo su Linux. Le altre ovunque; il tetto di
 tile e miniature però si applica solo su Linux (la cache d'estrazione ha il suo).
+In aggiunta alla cache su disco, il plugin `pdf` mantiene una cache LRU in RAM di 2
+documenti aperti (`decoders/pdf_doc_cache.zig`, su Poppler, CoreGraphics e PDFium),
+indicizzata da `(percorso reale, dimensione, mtime)` e protetta da mutex nativo anche
+durante l'uso del documento; le voci si svuotano dopo inattività (default 15 s) o via
+`zuer_release_cache` quando si lascia un PDF. Su Windows PDFium legge i file ≤ 128 MiB
+in RAM chiudendo subito l'handle (`FILE_SHARE_DELETE`) così il PDF su disco non resta
+bloccato.
 
 ## Media
 
@@ -184,8 +202,8 @@ questo equivale a lanciare `zuer-gui <percorso>`:
 **Errori e cache di prefetch.** Il contenuto che si lascia viene parcheggiato nella
 cache sotto il suo percorso (`parkOutgoingLocked`), così tornando indietro non si
 ridecodifica. Un messaggio d'errore (file non trovato, permessi, decode fallito) non
-è il contenuto del file: lo si installa con `applyMessage`, che marca
-`shared.decoded_is_message`, e non viene mai parcheggiato. Altrimenti un file creato
+è il contenuto del file: lo si installa con `applyMessage`, che imposta
+`shared.source` a `.message`, e non viene mai parcheggiato. Altrimenti un file creato
 o reso leggibile dopo, riaperto allo stesso percorso, mostrerebbe l'errore di prima.
 Il prefetch già scartava i decode falliti.
 
