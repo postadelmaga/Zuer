@@ -34,10 +34,14 @@ azione).
   caricamento asincrono «vince l'ultimo» (`postLoad`/`loadWorker`), decode iniziale,
   prefetch dei vicini e il punto unico di installazione del contenuto: preparazione
   fallibile fuori da `shared.mutex` (`PreparedInstall`: `prepareFileInstall`,
-  `prepareStreamInstall`, `prepareVideoReopenInstall`) seguita dal commit infallibile
-  sotto lock (`commitInstallLocked`), condiviso da file, cache di prefetch, stream
-  YouTube, riapertura video e messaggi. Da `loader.zig` prende solo lo staging della
-  geometria verso la GPU (`GpuStage`: memfd zero-copy su Linux, buffer CPU altrove).
+  `prepareStreamInstall`, `prepareVideoReopenInstall`) seguita dal commit sotto lock
+  (`commitInstallLocked`), condiviso da file, cache di prefetch, stream YouTube,
+  riapertura video e messaggi. Il commit è infallibile per tutti i contenuti tranne
+  l'upload GPU delle mesh (`ensureRendererLocked`/`setMesh`/`setMeshMaterials`), che
+  restituisce `.failed` lasciando lo stato coerente affinché il chiamante possa
+  mostrare l'errore o ricostruire il device (`showApplyFailure`). Da `loader.zig`
+  prende solo lo staging della geometria verso la GPU (`GpuStage`: memfd zero-copy su
+  Linux, buffer CPU altrove).
 - **`input.zig`** — i tre callback di zrame (tastiera, rotella, mouse), doppio click,
   selezione del testo e comandi di vista (zoom, pan, scorrimento, pagina PDF).
 - **`layout.zig`** — dal percorso o dal contenuto decodificato al tipo di finestra
@@ -115,11 +119,16 @@ Mesh, texture e pagine PDF sono attive solo su Linux. Le altre ovunque; il tetto
 tile e miniature però si applica solo su Linux (la cache d'estrazione ha il suo).
 In aggiunta alla cache su disco, il plugin `pdf` mantiene una cache LRU in RAM di 2
 documenti aperti (`decoders/pdf_doc_cache.zig`, su Poppler, CoreGraphics e PDFium),
-indicizzata da `(percorso reale, dimensione, mtime)` e protetta da mutex nativo anche
-durante l'uso del documento; le voci si svuotano dopo inattività (default 15 s) o via
-`zuer_release_cache` quando si lascia un PDF. Su Windows PDFium legge i file ≤ 128 MiB
+indicizzata da `(percorso reale, dimensione, mtime)`. Su Poppler e CoreGraphics il
+mutex nativo protegge solo la tabella degli slot (apertura, rendering e chiusura
+girano fuori lock; uno slot in uso ha lease esclusivo — un secondo thread sullo
+stesso documento apre un handle privato chiuso alla fine — e `clear()`, scadenza o
+cambio di mtime marcano `retired` gli slot in uso invece di chiuderli); su PDFium
+(non thread-safe) resta la serializzazione globale, e i file ≤ 128 MiB vengono letti
 in RAM chiudendo subito l'handle (`FILE_SHARE_DELETE`) così il PDF su disco non resta
-bloccato.
+bloccato. Il reaper di inattività (default 15 s) attende su condition variable e viene
+fermato e atteso (`join` fuori dal mutex) da `zuer_release_cache` prima del `dlclose`,
+ripartendo pulitamente al PDF successivo.
 
 ## Media
 
