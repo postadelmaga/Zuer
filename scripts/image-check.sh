@@ -124,6 +124,15 @@ must pixel "$(W "$IMG/p3-cicp.png")" 0.25 0.5 0 203 7 12
 must pixel "$(W "$IMG/p3-cicp.png")" 0.75 0.5 0 163 236 12
 must pixel "$(W "$IMG/gray-linear.jpg")" 0.25 0.5 99 99 99 12
 must pixel "$(W "$IMG/gray-linear.jpg")" 0.75 0.5 188 188 188 12
+# Spazi colore non-RGB (CMYK e CIELab): ImageMagick con pam:- deve convertirli in
+# sRGB (mai leggere CMYK come RGBA o Lab come RGB grezzo). Su Windows WIC gestisce
+# CMYK ma non i TIFF CIELab.
+must pixel "$(W "$IMG/cmyk.tiff")" 0.25 0.5 255 0 0 24
+must pixel "$(W "$IMG/cmyk.tiff")" 0.75 0.5 0 0 255 24
+if [[ $OS != windows ]]; then
+  must pixel "$(W "$IMG/lab.tiff")" 0.25 0.5 255 0 0 24
+  must pixel "$(W "$IMG/lab.tiff")" 0.75 0.5 0 0 255 24
+fi
 OUT="$(run doc "$(W "$IMG/orient6.jpg")")"; echo "$OUT"
 grep -q 'immagine 80x160' <<<"$OUT" || { echo "FALLITO: orient6.jpg non ruotata (attese 80x160 da 200x100)"; FAIL=1; }
 

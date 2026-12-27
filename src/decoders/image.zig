@@ -625,26 +625,19 @@ fn ppmToken(bytes: []const u8, pos: *usize) ![]const u8 {
     return bytes[start..pos.*];
 }
 
-fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const u8, max_dim: usize, hdr_cicp: ?icc.Cicp, allocator: std.mem.Allocator) !ImageData {
-    // Coder imposto (vedi `magickCoder`) + path assoluto + selettore `[0]`
-    // esplicito. `pam:-` (Netpbm P7) conserva il canale alpha quando presente,
-    // supporta 8 e 16 bit e porta larghezza/altezza/profondità nell'intestazione.
-    // Per PQ/HLG chiediamo 16 bit così la curva PQ non schiaccia le ombre prima
-    // della mappatura dei toni.
-    const abs_path = try absPath(allocator, path);
-    defer allocator.free(abs_path);
-    const first_frame = try std.fmt.allocPrint(allocator, "{s}:{s}[0]", .{ coder, abs_path });
-    defer allocator.free(first_frame);
+const PamHeader = struct {
+    width: usize,
+    height: usize,
+    depth: usize,
+    maxval: usize,
+    data_offset: usize,
+};
 
-    var resize_buf: [32]u8 = undefined;
-    const resize_str = try std.fmt.bufPrint(&resize_buf, "{d}x{d}>", .{ max_dim, max_dim });
-    const depth_arg = if (hdr_cicp != null) "16" else "8";
-
-    var convert_result = try decoder.runCapture(allocator, &.{ "convert", first_frame, "-depth", depth_arg, "-resize", resize_str, "pam:-" });
-    defer convert_result.deinit(allocator);
-    if (convert_result.exit_code != 0) return error.ConvertProcessFailed;
-
-    const raw = convert_result.stdout;
+/// Analizza l'intestazione P7 (PAM) emessa da ImageMagick e accetta solo i tipi
+/// supportati (`BLACKANDWHITE`, `GRAYSCALE`, `RGB`, con o senza `_ALPHA`) con
+/// `DEPTH` coerente. Qualsiasi altro `TUPLTYPE` (es. `CMYK`) o assente è rifiutato
+/// come errore invece di essere interpretato come RGBA.
+fn parsePamHeader(raw: []const u8) !PamHeader {
     var pos: usize = 0;
     const magic = try ppmToken(raw, &pos);
     if (!std.mem.eql(u8, magic, "P7")) return error.InvalidImageMetadata;
@@ -652,6 +645,7 @@ fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const 
     var height: usize = 0;
     var depth: usize = 0;
     var maxval: usize = 0;
+    var tupltype: []const u8 = "";
     var end_hdr = false;
     while (pos < raw.len) {
         const line_start = pos;
@@ -674,9 +668,61 @@ fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const 
             depth = std.fmt.parseInt(usize, val, 10) catch return error.InvalidImageMetadata;
         } else if (std.mem.eql(u8, key, "MAXVAL")) {
             maxval = std.fmt.parseInt(usize, val, 10) catch return error.InvalidImageMetadata;
+        } else if (std.mem.eql(u8, key, "TUPLTYPE")) {
+            tupltype = val;
         }
     }
-    if (!end_hdr or width == 0 or height == 0 or depth < 1 or depth > 4) return error.InvalidImageMetadata;
+    if (!end_hdr or width == 0 or height == 0 or tupltype.len == 0) return error.InvalidImageMetadata;
+    const expected_depth: usize = if (std.mem.eql(u8, tupltype, "BLACKANDWHITE") or std.mem.eql(u8, tupltype, "GRAYSCALE"))
+        1
+    else if (std.mem.eql(u8, tupltype, "BLACKANDWHITE_ALPHA") or std.mem.eql(u8, tupltype, "GRAYSCALE_ALPHA"))
+        2
+    else if (std.mem.eql(u8, tupltype, "RGB"))
+        3
+    else if (std.mem.eql(u8, tupltype, "RGB_ALPHA"))
+        4
+    else
+        return error.InvalidImageMetadata;
+    if (depth != expected_depth) return error.InvalidImageMetadata;
+    if ((std.mem.eql(u8, tupltype, "BLACKANDWHITE") or std.mem.eql(u8, tupltype, "BLACKANDWHITE_ALPHA")) and maxval != 1)
+        return error.InvalidImageMetadata;
+    return .{
+        .width = width,
+        .height = height,
+        .depth = depth,
+        .maxval = maxval,
+        .data_offset = pos,
+    };
+}
+
+fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const u8, max_dim: usize, hdr_cicp: ?icc.Cicp, allocator: std.mem.Allocator) !ImageData {
+    // Coder imposto (vedi `magickCoder`) + path assoluto + selettore `[0]`
+    // esplicito. `pam:-` (Netpbm P7) conserva il canale alpha quando presente,
+    // supporta 8 e 16 bit e porta larghezza/altezza/profondità nell'intestazione.
+    // `-colorspace sRGB` (dopo `-depth` e `-resize`, come faceva il coder `ppm:-`)
+    // converte gli spazi non-RGB (CMYK, CIELab, YCbCr…) in sRGB senza toccare
+    // i valori dei file RGB con profilo ICC/CICP o HDR a 16 bit (che passano
+    // poi da `toSrgb` / `HdrTransform`).
+    const abs_path = try absPath(allocator, path);
+    defer allocator.free(abs_path);
+    const first_frame = try std.fmt.allocPrint(allocator, "{s}:{s}[0]", .{ coder, abs_path });
+    defer allocator.free(first_frame);
+
+    var resize_buf: [32]u8 = undefined;
+    const resize_str = try std.fmt.bufPrint(&resize_buf, "{d}x{d}>", .{ max_dim, max_dim });
+    const depth_arg = if (hdr_cicp != null) "16" else "8";
+
+    var convert_result = try decoder.runCapture(allocator, &.{ "convert", first_frame, "-depth", depth_arg, "-resize", resize_str, "-colorspace", "sRGB", "pam:-" });
+    defer convert_result.deinit(allocator);
+    if (convert_result.exit_code != 0) return error.ConvertProcessFailed;
+
+    const raw = convert_result.stdout;
+    const pam = try parsePamHeader(raw);
+    const width = pam.width;
+    const height = pam.height;
+    const depth = pam.depth;
+    const maxval = pam.maxval;
+    const pos = pam.data_offset;
     if (width * height > max_source_pixels) return error.ImageTooLarge;
     const sample_bytes: usize = if (maxval > 255) 2 else 1;
     if (hdr_cicp != null and maxval != 65535) return error.InvalidImageMetadata;
