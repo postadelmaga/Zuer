@@ -466,9 +466,12 @@ fn downsample2x(src: []const u8, sw: u32, dst: []u8, dw: u32, dh: u32) void {
 }
 
 /// Riduzione 2× a blocchi 2×2 pesata per l'alpha: evita aloni scuri o chiari
-/// sui bordi tra pixel opachi e pixel trasparenti.
+/// sui bordi tra pixel opachi e pixel trasparenti. Scorciatoie bit-identiche
+/// quando i 4 pixel del blocco sono tutti opachi (shift) o tutti trasparenti.
 fn downsample2xAlpha(src: []const u8, sw: u32, dst: []u8, dw: u32, dh: u32) void {
     @setRuntimeSafety(false);
+    const V4 = @Vector(4, u16);
+    const two: V4 = @splat(2);
     const stride: usize = @as(usize, sw) * 4;
     var y: u32 = 0;
     while (y < dh) : (y += 1) {
@@ -483,22 +486,31 @@ fn downsample2xAlpha(src: []const u8, sw: u32, dst: []u8, dw: u32, dh: u32) void
             const p01 = src[c0 + 4 ..][0..4];
             const p10 = src[c1..][0..4];
             const p11 = src[c1 + 4 ..][0..4];
+            const d = dst[doff + @as(usize, x) * 4 ..][0..4];
+            if ((p00[3] & p01[3] & p10[3] & p11[3]) == 255) {
+                const v00: V4 = p00.*;
+                const v01: V4 = p01.*;
+                const v10: V4 = p10.*;
+                const v11: V4 = p11.*;
+                const avg: @Vector(4, u8) = @intCast((v00 + v01 + v10 + v11 + two) >> @as(V4, @splat(2)));
+                d.* = avg;
+                continue;
+            }
+            if ((p00[3] | p01[3] | p10[3] | p11[3]) == 0) {
+                d.* = .{ 0, 0, 0, 0 };
+                continue;
+            }
             const a00: u32 = p00[3];
             const a01: u32 = p01[3];
             const a10: u32 = p10[3];
             const a11: u32 = p11[3];
             const a_sum = a00 + a01 + a10 + a11;
-            const d = dst[doff + @as(usize, x) * 4 ..][0..4];
-            if (a_sum == 0) {
-                d.* = .{ 0, 0, 0, 0 };
-            } else {
-                const half = a_sum / 2;
-                inline for (0..3) |k| {
-                    const num = @as(u32, p00[k]) * a00 + @as(u32, p01[k]) * a01 + @as(u32, p10[k]) * a10 + @as(u32, p11[k]) * a11;
-                    d[k] = @intCast((num + half) / a_sum);
-                }
-                d[3] = @intCast((a_sum + 2) >> 2);
+            const half = a_sum / 2;
+            inline for (0..3) |k| {
+                const num = @as(u32, p00[k]) * a00 + @as(u32, p01[k]) * a01 + @as(u32, p10[k]) * a10 + @as(u32, p11[k]) * a11;
+                d[k] = @intCast((num + half) / a_sum);
             }
+            d[3] = @intCast((a_sum + 2) >> 2);
         }
     }
 }
@@ -513,7 +525,7 @@ const bg_dark_rgb = [3]u32{ 24, 24, 28 };
 /// Compone un pixel straight RGBA `(r, g, b, a)` sullo sfondo `alpha_bg` alle
 /// coordinate finestra `(dx, dy)`. In modalità `.glass` conserva lo straight
 /// alpha (convenzione di `composeTextFrame` / `chrome.stageFrame`).
-inline fn compositeAlphaPixel(dst: *[4]u8, r: u8, g: u8, b: u8, a: u8, dx: u32, dy: u32, alpha_bg: AlphaBg) void {
+inline fn compositeAlphaPixel(comptime alpha_bg: AlphaBg, dst: *[4]u8, r: u8, g: u8, b: u8, a: u8, dx: u32, dy: u32) void {
     if (alpha_bg == .glass) {
         if (a == 0) {
             dst.* = .{ 0, 0, 0, 0 };
@@ -550,20 +562,40 @@ inline fn compositeAlphaPixel(dst: *[4]u8, r: u8, g: u8, b: u8, a: u8, dx: u32, 
 
 /// Bilineare pesato per l'alpha sui 4 texel `(a, b, c, d)` con pesi frazionari
 /// `(wu, wv)` in `0..255`: evita aloni sui bordi tra colore opaco e trasparente.
+/// Scorciatoie bit-identiche per i due casi dominanti nelle immagini reali:
+/// - tutti e 4 i texel opachi (`& == 255`) → bilineare normale con arrotondamento
+///   `(+ 32768) >> 16`, senza pesi né divisioni;
+/// - tutti e 4 trasparenti (`| == 0`) → `{0, 0, 0, 0}` immediato;
+/// - caso misto → aritmetica in `u32` (max `255.5 × 65536 × 255 < 2^32`,
+///   bit-identica a `u64` con divisioni a 32 bit).
 inline fn sampleBilinearAlpha(a: *const [4]u8, b: *const [4]u8, c: *const [4]u8, d: *const [4]u8, wu: u32, wv: u32) [4]u8 {
+    if ((a[3] & b[3] & c[3] & d[3]) == 255) {
+        const iw = 256 - wu;
+        const ih = 256 - wv;
+        var out: [4]u8 = undefined;
+        inline for (0..3) |k| {
+            const top = @as(u32, a[k]) * iw + @as(u32, b[k]) * wu;
+            const bot = @as(u32, c[k]) * iw + @as(u32, d[k]) * wu;
+            out[k] = @intCast((top * ih + bot * wv + 32768) >> 16);
+        }
+        out[3] = 255;
+        return out;
+    }
+    if ((a[3] | b[3] | c[3] | d[3]) == 0) return .{ 0, 0, 0, 0 };
+
     const iw = 256 - wu;
     const ih = 256 - wv;
-    const wa0: u64 = @as(u64, iw * ih) * a[3];
-    const wa1: u64 = @as(u64, wu * ih) * b[3];
-    const wa2: u64 = @as(u64, iw * wv) * c[3];
-    const wa3: u64 = @as(u64, wu * wv) * d[3];
-    const sum_wa = wa0 + wa1 + wa2 + wa3;
+    const wa0: u32 = (iw * ih) * a[3];
+    const wa1: u32 = (wu * ih) * b[3];
+    const wa2: u32 = (iw * wv) * c[3];
+    const wa3: u32 = (wu * wv) * d[3];
+    const sum_wa: u32 = wa0 + wa1 + wa2 + wa3;
     if (sum_wa == 0) return .{ 0, 0, 0, 0 };
-    const half = sum_wa / 2;
+    const half: u32 = sum_wa >> 1;
     const out_a: u8 = @intCast((sum_wa + 32768) >> 16);
     var out: [4]u8 = undefined;
     inline for (0..3) |k| {
-        const num = @as(u64, a[k]) * wa0 + @as(u64, b[k]) * wa1 + @as(u64, c[k]) * wa2 + @as(u64, d[k]) * wa3;
+        const num: u32 = @as(u32, a[k]) * wa0 + @as(u32, b[k]) * wa1 + @as(u32, c[k]) * wa2 + @as(u32, d[k]) * wa3;
         out[k] = @intCast((num + half) / sum_wa);
     }
     out[3] = out_a;
@@ -593,6 +625,31 @@ fn composeAlphaFrame(
     inv_h: u64,
     bilinear: bool,
     alpha_bg: AlphaBg,
+) void {
+    switch (alpha_bg) {
+        inline else => |bg| composeAlphaFrameBg(bg, composited_rgba, W, start_x, end_x, start_y, end_y, fit_x, fit_y, src, sw, sh, rw, rh, rotation, inv_w, inv_h, bilinear),
+    }
+}
+
+fn composeAlphaFrameBg(
+    comptime alpha_bg: AlphaBg,
+    composited_rgba: []align(4) u8,
+    W: u32,
+    start_x: u32,
+    end_x: u32,
+    start_y: u32,
+    end_y: u32,
+    fit_x: i32,
+    fit_y: i32,
+    src: []const u8,
+    sw: u32,
+    sh: u32,
+    rw: u32,
+    rh: u32,
+    rotation: u2,
+    inv_w: u64,
+    inv_h: u64,
+    bilinear: bool,
 ) void {
     @setRuntimeSafety(false);
     const row_px = end_x - start_x;
@@ -636,7 +693,7 @@ fn composeAlphaFrame(
                             wu,
                             wv,
                         );
-                        compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], px[0], px[1], px[2], px[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                        compositeAlphaPixel(alpha_bg, dst_bytes[i * 4 ..][0..4], px[0], px[1], px[2], px[3], start_x + @as(u32, @intCast(i)), py);
                         u_fp += step;
                     }
                 },
@@ -659,7 +716,7 @@ fn composeAlphaFrame(
                             wu,
                             wv,
                         );
-                        compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], px[0], px[1], px[2], px[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                        compositeAlphaPixel(alpha_bg, dst_bytes[i * 4 ..][0..4], px[0], px[1], px[2], px[3], start_x + @as(u32, @intCast(i)), py);
                         u_fp += step;
                     }
                 },
@@ -682,7 +739,7 @@ fn composeAlphaFrame(
                             wu,
                             wv,
                         );
-                        compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], px[0], px[1], px[2], px[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                        compositeAlphaPixel(alpha_bg, dst_bytes[i * 4 ..][0..4], px[0], px[1], px[2], px[3], start_x + @as(u32, @intCast(i)), py);
                         u_fp += step;
                     }
                 },
@@ -705,7 +762,7 @@ fn composeAlphaFrame(
                             wu,
                             wv,
                         );
-                        compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], px[0], px[1], px[2], px[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                        compositeAlphaPixel(alpha_bg, dst_bytes[i * 4 ..][0..4], px[0], px[1], px[2], px[3], start_x + @as(u32, @intCast(i)), py);
                         u_fp += step;
                     }
                 },
@@ -730,12 +787,24 @@ fn composeAlphaFrame(
         switch (rotation) {
             0 => {
                 const s_row_offset: usize = @as(usize, v) * sw_us;
+                if (inv_w == (@as(u64, 1) << 32)) {
+                    const sx0 = @min(@as(u32, @intCast(rx_fp >> 32)), sw - 1);
+                    if (sx0 + row_px <= sw) {
+                        const s_row = src[(s_row_offset + sx0) * 4 ..];
+                        var i: usize = 0;
+                        while (i < row_px) : (i += 1) {
+                            const p = s_row[i * 4 ..][0..4];
+                            compositeAlphaPixel(alpha_bg, dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py);
+                        }
+                        continue;
+                    }
+                }
                 var i: usize = 0;
                 while (i < row_px) : (i += 1) {
                     const sx = @min(@as(u32, @intCast(rx_fp >> 32)), sw - 1);
                     rx_fp += inv_w;
                     const p = src[(s_row_offset + sx) * 4 ..][0..4];
-                    compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                    compositeAlphaPixel(alpha_bg, dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py);
                 }
             },
             1 => {
@@ -746,7 +815,7 @@ fn composeAlphaFrame(
                     rx_fp += inv_w;
                     const sy: usize = sh - 1 - u;
                     const p = src[(sy * sw_us + sx) * 4 ..][0..4];
-                    compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                    compositeAlphaPixel(alpha_bg, dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py);
                 }
             },
             2 => {
@@ -757,7 +826,7 @@ fn composeAlphaFrame(
                     rx_fp += inv_w;
                     const sx: usize = sw - 1 - u;
                     const p = src[(s_row_offset + sx) * 4 ..][0..4];
-                    compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                    compositeAlphaPixel(alpha_bg, dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py);
                 }
             },
             3 => {
@@ -768,7 +837,7 @@ fn composeAlphaFrame(
                     rx_fp += inv_w;
                     const sy: usize = u;
                     const p = src[(sy * sw_us + sx) * 4 ..][0..4];
-                    compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                    compositeAlphaPixel(alpha_bg, dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py);
                 }
             },
         }
@@ -1455,4 +1524,92 @@ test "trasparenza: 4 sfondi e scacchiera fissa nella finestra con zoom, pan e ro
     composeFrame(out, 40, 40, src, sw, sh, 0, 1.0, 0, 0, null, true, .dark);
     try std.testing.expectEqualSlices(u8, &.{ 24, 24, 28, 255 }, out[4..8]);
     try std.testing.expectEqual(@as(u8, 255), out[3]);
+}
+
+test "sampleBilinearAlpha e downsample2xAlpha: scorciatoie identiche al bit alla formula u64" {
+    var prng = std.Random.DefaultPrng.init(0x41fa);
+    const rnd = prng.random();
+
+    const refBilinear = struct {
+        fn f(a: [4]u8, b: [4]u8, c: [4]u8, d: [4]u8, wu: u32, wv: u32) [4]u8 {
+            const iw = 256 - wu;
+            const ih = 256 - wv;
+            const wa0: u64 = @as(u64, iw * ih) * a[3];
+            const wa1: u64 = @as(u64, wu * ih) * b[3];
+            const wa2: u64 = @as(u64, iw * wv) * c[3];
+            const wa3: u64 = @as(u64, wu * wv) * d[3];
+            const sum_wa = wa0 + wa1 + wa2 + wa3;
+            if (sum_wa == 0) return .{ 0, 0, 0, 0 };
+            const half = sum_wa / 2;
+            var out: [4]u8 = undefined;
+            inline for (0..3) |k| {
+                const num = @as(u64, a[k]) * wa0 + @as(u64, b[k]) * wa1 + @as(u64, c[k]) * wa2 + @as(u64, d[k]) * wa3;
+                out[k] = @intCast((num + half) / sum_wa);
+            }
+            out[3] = @intCast((sum_wa + 32768) >> 16);
+            return out;
+        }
+    }.f;
+
+    // 1) Tutti i 4 texel opachi, tutti trasparenti, casi estremi (255,255,255,255) e misti.
+    for (0..4000) |i| {
+        var a: [4]u8 = undefined;
+        var b: [4]u8 = undefined;
+        var c: [4]u8 = undefined;
+        var d: [4]u8 = undefined;
+        rnd.bytes(&a);
+        rnd.bytes(&b);
+        rnd.bytes(&c);
+        rnd.bytes(&d);
+        if (i < 1000) {
+            a[3] = 255;
+            b[3] = 255;
+            c[3] = 255;
+            d[3] = 255;
+        } else if (i < 1500) {
+            a[3] = 0;
+            b[3] = 0;
+            c[3] = 0;
+            d[3] = 0;
+        } else if (i == 1500) {
+            a = .{ 255, 255, 255, 255 };
+            b = .{ 255, 255, 255, 255 };
+            c = .{ 255, 255, 255, 255 };
+            d = .{ 255, 255, 255, 255 };
+        }
+        const wu: u32 = rnd.uintAtMost(u32, 255);
+        const wv: u32 = rnd.uintAtMost(u32, 255);
+        try std.testing.expectEqualSlices(u8, &refBilinear(a, b, c, d, wu, wv), &sampleBilinearAlpha(&a, &b, &c, &d, wu, wv));
+    }
+
+    // 2) downsample2xAlpha su blocchi opachi, trasparenti e misti.
+    const gpa = std.testing.allocator;
+    const sw: u32 = 32;
+    const sh: u32 = 16;
+    const src = try gpa.alignedAlloc(u8, .@"4", sw * sh * 4);
+    defer gpa.free(src);
+    rnd.bytes(src);
+    for (0..sh) |y| for (0..sw) |x| {
+        const o = (y * sw + x) * 4;
+        if (x < 10) src[o + 3] = 255 else if (x < 20) src[o + 3] = 0;
+    };
+    const got = try gpa.alloc(u8, (sw / 2) * (sh / 2) * 4);
+    defer gpa.free(got);
+    downsample2xAlpha(src, sw, got, sw / 2, sh / 2);
+    for (0..sh / 2) |y| for (0..sw / 2) |x| {
+        const p00 = src[((y * 2) * sw + x * 2) * 4 ..][0..4];
+        const p01 = src[((y * 2) * sw + x * 2 + 1) * 4 ..][0..4];
+        const p10 = src[((y * 2 + 1) * sw + x * 2) * 4 ..][0..4];
+        const p11 = src[((y * 2 + 1) * sw + x * 2 + 1) * 4 ..][0..4];
+        const a_sum: u32 = @as(u32, p00[3]) + p01[3] + p10[3] + p11[3];
+        var want: [4]u8 = .{ 0, 0, 0, 0 };
+        if (a_sum > 0) {
+            inline for (0..3) |k| {
+                const num: u32 = @as(u32, p00[k]) * p00[3] + @as(u32, p01[k]) * p01[3] + @as(u32, p10[k]) * p10[3] + @as(u32, p11[k]) * p11[3];
+                want[k] = @intCast((num + a_sum / 2) / a_sum);
+            }
+            want[3] = @intCast((a_sum + 2) >> 2);
+        }
+        try std.testing.expectEqualSlices(u8, &want, got[(y * (sw / 2) + x) * 4 ..][0..4]);
+    };
 }
