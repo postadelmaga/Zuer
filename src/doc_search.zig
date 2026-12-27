@@ -570,13 +570,17 @@ const MdSearchCtx = struct {
                     }
                 },
                 .table => |t| {
-                    for (t.header) |cell| {
+                    const n = t.aligns.len;
+                    if (n == 0) continue;
+                    for (0..n) |c| {
                         if (self.capped or self.cancelled) return;
+                        const cell = if (c < t.header.len) t.header[c] else &.{};
                         try self.visitSpansUnit(cell);
                     }
                     for (t.rows) |row| {
-                        for (row) |cell| {
+                        for (0..n) |c| {
                             if (self.capped or self.cancelled) return;
+                            const cell = if (c < row.len) row[c] else &.{};
                             try self.visitSpansUnit(cell);
                         }
                     }

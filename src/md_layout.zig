@@ -92,6 +92,27 @@ pub const Box = struct {
     over: bool = false,
 };
 
+/// Segmento di una riga visiva mappato al testo semplice dell'unità logica `unit`
+/// (stessa numerazione di `doc_search.searchMarkdown`). Consente di tradurre gli
+/// offset in byte `[plain_start, plain_end)` in colonne di `Line.xs` (codepoint).
+pub const PlainSpan = struct {
+    unit: u32,
+    plain_start: u32,
+    plain_end: u32,
+    /// Indici codepoint in `Line.xs` (`col_end <= xs.len - 1`).
+    col_start: u32,
+    col_end: u32,
+    /// Offset in byte dentro `Line.text` del tratto corrispondente.
+    text_byte: u32,
+};
+
+/// Intervallo contiguo di indici in `Doc.lines` (`[first_line, end_line)`) che
+/// contengono l'unità logica `unit`; `end_line == 0` indica unità senza testo.
+pub const UnitRange = struct {
+    first_line: u32 = 0,
+    end_line: u32 = 0,
+};
+
 pub const Line = struct {
     y: f32,
     h: f32,
@@ -101,6 +122,8 @@ pub const Line = struct {
     text: []const u8,
     /// Ascissa di ogni confine fra caratteri: `xs.len` = codepoint di `text` + 1.
     xs: []const f32,
+    /// Mappatura dal testo semplice delle unità logiche alle colonne di `xs`.
+    plain_spans: []const PlainSpan = &.{},
     /// Un titolo: in stampa non resta da solo in fondo alla pagina.
     keep_with_next: bool = false,
 };
@@ -109,6 +132,9 @@ pub const Doc = struct {
     lines: []const Line,
     boxes: []const Box,
     fonts: []const FontSpec,
+    /// Per ogni unità logica (stesso indice di `doc_search.MdMatch.unit`),
+    /// l'intervallo di righe in `lines` che la contengono.
+    unit_lines: []const UnitRange = &.{},
     width: f32,
     height: f32,
 };
@@ -134,7 +160,17 @@ pub const parse = md.parse;
 /// rettangoli) è dell'arena, testi compresi: il risultato non punta né ai blocchi né
 /// al sorgente, che dopo si possono liberare.
 pub fn layout(arena: std.mem.Allocator, blocks: []const Block, opts: Options, theme: Theme, m: Measurer) !Doc {
-    var l: Layouter = .{ .arena = arena, .m = m, .t = theme, .b = opts.body, .fonts = .empty };
+    var next_unit: u32 = 0;
+    var unit_lines: std.ArrayList(UnitRange) = .empty;
+    var l: Layouter = .{
+        .arena = arena,
+        .m = m,
+        .t = theme,
+        .b = opts.body,
+        .fonts = .empty,
+        .next_unit = &next_unit,
+        .unit_lines = &unit_lines,
+    };
     var text_w = opts.width - 2 * opts.pad_x;
     if (text_w < 8 * opts.body) text_w = 8 * opts.body;
     var x0 = opts.pad_x;
@@ -154,6 +190,7 @@ pub fn layout(arena: std.mem.Allocator, blocks: []const Block, opts: Options, th
         .lines = l.lines.items,
         .boxes = l.boxes.items,
         .fonts = l.fonts.items,
+        .unit_lines = unit_lines.items,
         .width = if (content_w > opts.width + 0.5) content_w else opts.width,
         .height = l.y + opts.pad_y,
     };
@@ -191,6 +228,8 @@ const Atom = struct {
     font: u16,
     color: Rgb,
     w: f32,
+    plain_start: u32 = 0,
+    plain_end: u32 = 0,
     space: bool = false,
     code: bool = false,
     strike: bool = false,
@@ -205,6 +244,8 @@ const Layouter = struct {
     fonts: std.ArrayList(FontSpec),
     lines: std.ArrayList(Line) = .empty,
     boxes: std.ArrayList(Box) = .empty,
+    next_unit: ?*u32 = null,
+    unit_lines: ?*std.ArrayList(UnitRange) = null,
     y: f32 = 0,
     max_x: f32 = 0,
     marker: ?Marker = null,
@@ -219,6 +260,43 @@ const Layouter = struct {
     run_w_len: usize = 0,
     /// Liste annidate attorno al blocco corrente (sceglie il pallino).
     depth: usize = 0,
+
+    fn allocUnit(l: *Layouter) !u32 {
+        const ptr = l.next_unit orelse return 0;
+        const uid = ptr.*;
+        ptr.* += 1;
+        if (l.unit_lines) |ul| {
+            while (ul.items.len <= uid) try ul.append(l.arena, .{});
+        }
+        return uid;
+    }
+
+    fn recordUnitLine(l: *Layouter, uid: u32, line_idx: u32) void {
+        const ul = l.unit_lines orelse return;
+        if (uid >= ul.items.len) return;
+        const r = &ul.items[uid];
+        if (r.end_line == 0) {
+            r.first_line = line_idx;
+            r.end_line = line_idx + 1;
+        } else {
+            if (line_idx < r.first_line) r.first_line = line_idx;
+            if (line_idx + 1 > r.end_line) r.end_line = line_idx + 1;
+        }
+    }
+
+    fn appendPlainSpan(l: *Layouter, list: *std.ArrayList(PlainSpan), span: PlainSpan) !void {
+        if (span.plain_end <= span.plain_start or span.col_end <= span.col_start) return;
+        if (list.items.len > 0) {
+            const last = &list.items[list.items.len - 1];
+            const last_len = last.plain_end - last.plain_start;
+            if (last.unit == span.unit and last.plain_end == span.plain_start and last.col_end == span.col_start and last.text_byte + last_len == span.text_byte) {
+                last.plain_end = span.plain_end;
+                last.col_end = span.col_end;
+                return;
+            }
+        }
+        try list.append(l.arena, span);
+    }
 
     fn font(l: *Layouter, family: Family, style: glyph.Style, size: f32) !u16 {
         const id = try l.m.font(.{ .family = family, .style = style, .size = size });
@@ -349,9 +427,11 @@ const Layouter = struct {
 
     fn atomsOf(l: *Layouter, spans: []const md.Span, base: Base, out: *std.ArrayList(Atom)) !void {
         const size = l.b * base.size_scale;
+        var plain_off: u32 = 0;
         for (spans) |s| {
             if (s.hard_break) {
-                try out.append(l.arena, .{ .text = "", .font = 0, .color = l.t.text, .w = 0, .hard_break = true });
+                try out.append(l.arena, .{ .text = "", .font = 0, .color = l.t.text, .w = 0, .plain_start = plain_off, .plain_end = plain_off +| 1, .hard_break = true });
+                plain_off +|= 1;
                 continue;
             }
             const bold = base.bold or s.flags.bold;
@@ -372,7 +452,9 @@ const Layouter = struct {
             const text = if (s.image) try std.fmt.allocPrint(l.arena, "[{s}]", .{if (s.text.len > 0) s.text else std.fs.path.basename(s.url)}) else s.text;
             if (s.flags.code) {
                 // Un codice in linea resta intero se ci sta (sfondo continuo).
-                try out.append(l.arena, .{ .text = text, .font = f, .color = color, .w = try l.textWidth(f, text), .code = true, .strike = s.flags.strike });
+                const tlen: u32 = @intCast(@min(text.len, std.math.maxInt(u32) - plain_off));
+                try out.append(l.arena, .{ .text = text, .font = f, .color = color, .w = try l.textWidth(f, text), .plain_start = plain_off, .plain_end = plain_off + tlen, .code = true, .strike = s.flags.strike });
+                plain_off += tlen;
                 continue;
             }
             // Parole e spazi.
@@ -382,7 +464,9 @@ const Layouter = struct {
                 var j = i;
                 while (j < text.len and (text[j] == ' ') == sp) j += 1;
                 const piece = text[i..j];
-                try out.append(l.arena, .{ .text = piece, .font = f, .color = color, .w = try l.textWidth(f, piece), .space = sp, .strike = s.flags.strike });
+                const plen: u32 = @intCast(@min(piece.len, std.math.maxInt(u32) - plain_off));
+                try out.append(l.arena, .{ .text = piece, .font = f, .color = color, .w = try l.textWidth(f, piece), .plain_start = plain_off, .plain_end = plain_off + plen, .space = sp, .strike = s.flags.strike });
+                plain_off += plen;
                 i = j;
             }
         }
@@ -391,6 +475,11 @@ const Layouter = struct {
     /// Dispone `spans` in righe larghe al più `w` a partire da `x0`, dalla
     /// quota corrente; l'eventuale marcatore di lista va sulla prima riga.
     fn flow(l: *Layouter, spans: []const md.Span, x0: f32, w: f32, base: Base, alignment: Align) !void {
+        const uid = try l.allocUnit();
+        try l.flowUnit(spans, x0, w, base, alignment, uid);
+    }
+
+    fn flowUnit(l: *Layouter, spans: []const md.Span, x0: f32, w: f32, base: Base, alignment: Align, uid: u32) !void {
         var atoms: std.ArrayList(Atom) = .empty;
         try l.atomsOf(spans, base, &atoms);
         const body_font = try l.font(.prose, if (base.bold) .bold else .regular, l.b * base.size_scale);
@@ -402,7 +491,7 @@ const Layouter = struct {
         while (i < atoms.items.len) {
             const a = atoms.items[i];
             if (a.hard_break) {
-                try l.emit(line.items, x0, w, body_font, alignment);
+                try l.emit(line.items, x0, w, body_font, alignment, uid);
                 emitted = true;
                 line.clearRetainingCapacity();
                 width = 0;
@@ -420,7 +509,7 @@ const Layouter = struct {
                 continue;
             }
             if (line.items.len > 0) {
-                try l.emit(line.items, x0, w, body_font, alignment);
+                try l.emit(line.items, x0, w, body_font, alignment, uid);
                 emitted = true;
                 line.clearRetainingCapacity();
                 width = 0;
@@ -437,20 +526,23 @@ const Layouter = struct {
                 k = it.i;
             }
             if (k == 0) k = a.text.len;
+            const k32: u32 = @intCast(@min(k, a.plain_end - a.plain_start));
             var head = a;
             head.text = a.text[0..k];
             head.w = acc;
-            try l.emit(&.{head}, x0, w, body_font, alignment);
+            head.plain_end = a.plain_start + k32;
+            try l.emit(&.{head}, x0, w, body_font, alignment, uid);
             emitted = true;
             atoms.items[i].text = a.text[k..];
+            atoms.items[i].plain_start = a.plain_start + k32;
             atoms.items[i].w = try l.textWidth(a.font, a.text[k..]);
             if (atoms.items[i].text.len == 0) i += 1;
         }
-        if (line.items.len > 0 or !emitted) try l.emit(line.items, x0, w, body_font, alignment);
+        if (line.items.len > 0 or !emitted) try l.emit(line.items, x0, w, body_font, alignment, uid);
     }
 
     /// Una riga visiva dagli atomi `atoms` (spazi finali esclusi).
-    fn emit(l: *Layouter, atoms_in: []const Atom, x0: f32, w: f32, body_font: u16, alignment: Align) !void {
+    fn emit(l: *Layouter, atoms_in: []const Atom, x0: f32, w: f32, body_font: u16, alignment: Align, uid: u32) !void {
         var atoms = atoms_in;
         while (atoms.len > 0 and atoms[atoms.len - 1].space) atoms = atoms[0 .. atoms.len - 1];
         var asc: f32 = l.m.vmetrics(body_font).ascent;
@@ -473,6 +565,7 @@ const Layouter = struct {
         var runs: std.ArrayList(Run) = .empty;
         var text: std.ArrayList(u8) = .empty;
         var xs: std.ArrayList(f32) = .empty;
+        var plain_spans: std.ArrayList(PlainSpan) = .empty;
         try l.attachMarker(&runs, &text, &xs, baseline, body_font);
         for (atoms) |a| {
             if (a.code) {
@@ -484,12 +577,27 @@ const Layouter = struct {
                 const vm = l.m.vmetrics(a.font);
                 try l.boxes.append(l.arena, .{ .x = x, .y = baseline - vm.ascent * 0.3, .w = a.w, .h = @max(1, l.b * 0.06), .color = a.color, .over = true });
             }
+            const col_start: u32 = if (xs.items.len > 0) @intCast(xs.items.len - 1) else 0;
+            const text_byte: u32 = @intCast(text.items.len);
             try l.addRun(&runs, &text, &xs, a.text, x, a.font, a.color, false);
+            const col_end: u32 = if (xs.items.len > 0) @intCast(xs.items.len - 1) else 0;
+            if (a.text.len > 0 and a.plain_end > a.plain_start) {
+                try l.appendPlainSpan(&plain_spans, .{
+                    .unit = uid,
+                    .plain_start = a.plain_start,
+                    .plain_end = a.plain_end,
+                    .col_start = col_start,
+                    .col_end = col_end,
+                    .text_byte = text_byte,
+                });
+            }
             x += a.w;
         }
         if (xs.items.len == 0) try xs.append(l.arena, x);
         l.max_x = @max(l.max_x, x);
-        try l.lines.append(l.arena, .{ .y = l.y, .h = h, .baseline = baseline, .runs = runs.items, .text = text.items, .xs = xs.items });
+        const line_idx: u32 = @intCast(l.lines.items.len);
+        if (plain_spans.items.len > 0) l.recordUnitLine(uid, line_idx);
+        try l.lines.append(l.arena, .{ .y = l.y, .h = h, .baseline = baseline, .runs = runs.items, .text = text.items, .xs = xs.items, .plain_spans = plain_spans.items });
         l.y += h;
     }
 
@@ -577,6 +685,7 @@ const Layouter = struct {
 
     fn codeBlock(l: *Layouter, src: []const u8, lang: []const u8, x0: f32, w: f32) !void {
         l.marker = null; // un elemento di lista che inizia col codice resta senza pallino
+        const uid = try l.allocUnit();
         const pad = l.b * 0.75;
         const f = try l.font(.mono, .regular, l.b);
         const fb = try l.font(.mono, .bold, l.b);
@@ -594,13 +703,17 @@ const Layouter = struct {
         try l.boxes.append(l.arena, .{ .x = x0, .y = top, .w = w, .h = 0, .color = l.t.code_bg, .radius = l.b * 0.35 });
 
         const hl_lang = highlight.langForFence(lang);
+        var src_off: usize = 0;
         var lines_it = std.mem.splitScalar(u8, src, '\n');
         while (lines_it.next()) |src_line| {
+            var cur_off = src_off;
+            src_off += src_line.len + 1;
             var spans = highlight.iterate(src_line, hl_lang);
             // A capo per colonne: tutti i glifi Hack hanno la stessa larghezza.
             var runs: std.ArrayList(Run) = .empty;
             var text: std.ArrayList(u8) = .empty;
             var xs: std.ArrayList(f32) = .empty;
+            var plain_spans: std.ArrayList(PlainSpan) = .empty;
             var col: usize = 0;
             const baseline_of = struct {
                 fn calc(y: f32, h: f32, v: VMetrics) f32 {
@@ -618,11 +731,14 @@ const Layouter = struct {
                 var rest = sp.text;
                 while (rest.len > 0) {
                     if (col >= cols) {
-                        try l.lines.append(l.arena, .{ .y = l.y, .h = lh, .baseline = baseline_of(l.y, lh, vm), .runs = runs.items, .text = text.items, .xs = if (xs.items.len > 0) xs.items else try l.arena.dupe(f32, &.{x0 + pad}) });
+                        const line_idx: u32 = @intCast(l.lines.items.len);
+                        if (plain_spans.items.len > 0) l.recordUnitLine(uid, line_idx);
+                        try l.lines.append(l.arena, .{ .y = l.y, .h = lh, .baseline = baseline_of(l.y, lh, vm), .runs = runs.items, .text = text.items, .xs = if (xs.items.len > 0) xs.items else try l.arena.dupe(f32, &.{x0 + pad}), .plain_spans = plain_spans.items });
                         l.y += lh;
                         runs = .empty;
                         text = .empty;
                         xs = .empty;
+                        plain_spans = .empty;
                         col = 0;
                     }
                     var n: usize = 0;
@@ -633,12 +749,30 @@ const Layouter = struct {
                         n += 1;
                         k = it.i;
                     }
+                    const col_start: u32 = if (xs.items.len > 0) @intCast(xs.items.len - 1) else 0;
+                    const text_byte: u32 = @intCast(text.items.len);
                     try l.addRun(&runs, &text, &xs, rest[0..k], x0 + pad + @as(f32, @floatFromInt(col)) * cell, font_id, color, false);
+                    const col_end: u32 = if (xs.items.len > 0) @intCast(xs.items.len - 1) else 0;
+                    if (k > 0 and cur_off < std.math.maxInt(u32)) {
+                        const p0: u32 = @intCast(cur_off);
+                        const p1: u32 = @intCast(@min(cur_off + k, std.math.maxInt(u32)));
+                        try l.appendPlainSpan(&plain_spans, .{
+                            .unit = uid,
+                            .plain_start = p0,
+                            .plain_end = p1,
+                            .col_start = col_start,
+                            .col_end = col_end,
+                            .text_byte = text_byte,
+                        });
+                    }
+                    cur_off += k;
                     col += n;
                     rest = rest[k..];
                 }
             }
-            try l.lines.append(l.arena, .{ .y = l.y, .h = lh, .baseline = baseline_of(l.y, lh, vm), .runs = runs.items, .text = text.items, .xs = if (xs.items.len > 0) xs.items else try l.arena.dupe(f32, &.{x0 + pad}) });
+            const line_idx: u32 = @intCast(l.lines.items.len);
+            if (plain_spans.items.len > 0) l.recordUnitLine(uid, line_idx);
+            try l.lines.append(l.arena, .{ .y = l.y, .h = lh, .baseline = baseline_of(l.y, lh, vm), .runs = runs.items, .text = text.items, .xs = if (xs.items.len > 0) xs.items else try l.arena.dupe(f32, &.{x0 + pad}), .plain_spans = plain_spans.items });
             l.y += lh;
         }
         l.y += pad;
@@ -717,6 +851,7 @@ const Layouter = struct {
             var max_h: f32 = 0;
             var cx = x0 + border;
             for (0..n) |c| {
+                const uid = try l.allocUnit();
                 var sub: Layouter = .{ .arena = l.arena, .m = l.m, .t = l.t, .b = l.b, .fonts = l.fonts, .y = 0 };
                 const al: Align = switch (t.aligns[c]) {
                     .center => .center,
@@ -724,7 +859,7 @@ const Layouter = struct {
                     else => .left,
                 };
                 const cell = if (c < row.len) row[c] else &.{};
-                try sub.flow(cell, cx + pad_x, cols[c], .{ .bold = r == 0, .color = if (r == 0) l.t.heading else null }, al);
+                try sub.flowUnit(cell, cx + pad_x, cols[c], .{ .bold = r == 0, .color = if (r == 0) l.t.heading else null }, al, uid);
                 l.fonts = sub.fonts;
                 l.max_x = @max(l.max_x, sub.max_x);
                 try cell_lines.append(l.arena, sub.lines.items);
@@ -745,6 +880,7 @@ const Layouter = struct {
                 var runs: std.ArrayList(Run) = .empty;
                 var text: std.ArrayList(u8) = .empty;
                 var xs: std.ArrayList(f32) = .empty;
+                var plain_spans: std.ArrayList(PlainSpan) = .empty;
                 var y_min: f32 = std.math.floatMax(f32);
                 var y_max: f32 = 0;
                 var baseline: f32 = 0;
@@ -757,6 +893,18 @@ const Layouter = struct {
                     if (k >= cl.len) continue;
                     any = true;
                     const ln = cl[k];
+                    const col_off: u32 = if (xs.items.len > 0) @intCast(xs.items.len - 1) else 0;
+                    const byte_off: u32 = @intCast(text.items.len);
+                    for (ln.plain_spans) |ps| {
+                        try plain_spans.append(l.arena, .{
+                            .unit = ps.unit,
+                            .plain_start = ps.plain_start,
+                            .plain_end = ps.plain_end,
+                            .col_start = ps.col_start + col_off,
+                            .col_end = ps.col_end + col_off,
+                            .text_byte = ps.text_byte + byte_off,
+                        });
+                    }
                     y_min = @min(y_min, ln.y);
                     y_max = @max(y_max, ln.y + ln.h);
                     baseline = @max(baseline, ln.baseline);
@@ -777,6 +925,8 @@ const Layouter = struct {
                 // La prima riga di una fila parte dal suo bordo (dal bordo della
                 // tabella per l'intestazione): una pagina nuova li porta con sé.
                 const line_top = if (k == 0) (if (r == 0) top else row_top - border) else off + y_min;
+                const line_idx: u32 = @intCast(l.lines.items.len);
+                for (plain_spans.items) |ps| l.recordUnitLine(ps.unit, line_idx);
                 try l.lines.append(l.arena, .{
                     .y = line_top,
                     .h = (off + y_max) - line_top,
@@ -784,6 +934,7 @@ const Layouter = struct {
                     .runs = runs.items,
                     .text = text.items,
                     .xs = xs.items,
+                    .plain_spans = plain_spans.items,
                 });
             }
             l.y = row_top + row_h;

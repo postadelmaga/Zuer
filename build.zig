@@ -687,6 +687,18 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
     {
+        // Traduzione match → riga/colonna e layout ritenuto (testo, markdown, tabelle).
+        const t = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/text_render.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }) });
+        t.root_module.addImport("zicro", dep_zicro.module("zicro"));
+        addStbTruetypeHeaders(b, t.root_module);
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+    {
         // La serializzazione D-Bus del dialogo di stampa (portale, Linux).
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("src/portal_print.zig"),

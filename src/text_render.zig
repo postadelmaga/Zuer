@@ -11,6 +11,7 @@ const decoder_mod = @import("decoder.zig");
 const glyph = @import("glyph.zig");
 const md_layout = @import("md_layout.zig");
 const highlight = @import("highlight.zig");
+const doc_search = @import("doc_search.zig");
 const zpaint = @import("zicro").paint;
 const Rgb = glyph.Rgb;
 
@@ -133,7 +134,7 @@ pub fn render(gpa: std.mem.Allocator, io: std.Io, decoded: *const decoder_mod.De
     defer raster.deinit();
 
     var rows: std.ArrayList(Row) = .empty;
-    _ = try buildRows(arena, &rows, &raster, decoded, name, opts);
+    _ = try buildRows(arena, &rows, null, &raster, decoded, name, opts);
 
     return paint(gpa, &raster, rows.items, name, opts, bg);
 }
@@ -146,6 +147,20 @@ pub const Metrics = struct {
     pad_x: i32,
     pad_y: i32,
     gutter_cols: i32 = 0,
+};
+
+/// Mappatura di una riga visiva di `layoutCode` agli offset in byte nel buffer
+/// sorgente `decoded.text`, per tradurre i match di `doc_search` in colonne
+/// visive anche con a capo automatico ed espansione dei tab.
+pub const RowSpan = struct {
+    /// Intervallo di byte `[src_start, src_end)` in `decoded.text` coperto dalla riga.
+    src_start: u32,
+    src_end: u32,
+    /// Numero di colonne visive (codepoint dopo espansione tab) della riga.
+    vis_cols: u16 = 0,
+    /// Se la riga inizia continuando un `\t` spezzato a capo, spazi residui (1..3)
+    /// del tab che apre la riga a `src_start`.
+    lead_tab_cols: u8 = 0,
 };
 
 /// Layout "ritenuto" di un documento a griglia monospazio (testo/codice/markdown):
@@ -162,6 +177,8 @@ pub const DocLayout = struct {
     /// critica in cui sostituisce/libera `decoded` (`applyDecoded`).
     arena: std.heap.ArenaAllocator,
     rows: []const Row,
+    /// Intervallo sorgente di ogni riga visiva di `rows` (stessa lunghezza per `.text`).
+    row_spans: []const RowSpan = &.{},
     /// Rasterizzatore dei glifi: NON posseduto, vive nella `RasterCache` del
     /// chiamante (`mono` per i documenti, `sans` per le tabelle).
     raster: *glyph.Raster,
@@ -197,6 +214,8 @@ pub const TableLayout = struct {
     csv: decoder_mod.CsvData,
     /// Larghezza in pixel di ogni colonna, padding incluso (memoria dell'arena).
     col_w: []const i32,
+    /// Ascissa logica iniziale (pixel) di ogni colonna (`pad_x + gutter_w + Σ col_w`).
+    col_x: []const i32 = &.{},
     /// Colonna allineata a destra (contenuto numerico).
     numeric: []const bool,
     /// Altezza di una riga (header e righe dati hanno la stessa altezza).
@@ -277,7 +296,8 @@ pub fn layoutDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, decoded: *co
     const raster = try cache.get(gpa, docTextPx(opts.pointsize), .mono);
 
     var rows: std.ArrayList(Row) = .empty;
-    const gutter_cols = try buildRows(arena, &rows, raster, decoded, name, opts);
+    var row_spans: std.ArrayList(RowSpan) = .empty;
+    const gutter_cols = try buildRows(arena, &rows, &row_spans, raster, decoded, name, opts);
 
     try out_lines.ensureTotalCapacityPrecise(gpa, rows.items.len);
     for (rows.items) |row| {
@@ -300,6 +320,7 @@ pub fn layoutDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, decoded: *co
     return .{
         .arena = arena_state,
         .rows = rows.items,
+        .row_spans = row_spans.items,
         .raster = raster,
         .width = width,
         .height = height,
@@ -336,6 +357,12 @@ fn layoutTableDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, c: decoder_
     }
 
     const cm = try measureColumns(arena, raster, c);
+    const col_x = try arena.alloc(i32, cm.col_w.len);
+    var acc_x: i32 = pad_x + cm.gutter_w;
+    for (cm.col_w, 0..) |wd, ci| {
+        col_x[ci] = acc_x;
+        acc_x += wd;
+    }
     const n_visual: i32 = 1 + @as(i32, @intCast(c.rows.len));
     return .{
         .arena = arena_state,
@@ -343,7 +370,7 @@ fn layoutTableDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, c: decoder_
         .raster = raster,
         .width = @max(opts.width, @as(usize, @intCast(cm.content_w))),
         .height = @intCast(2 * pad_y + n_visual * row_h),
-        .table = .{ .csv = c, .col_w = cm.col_w, .numeric = cm.numeric, .row_h = row_h, .gutter_w = cm.gutter_w },
+        .table = .{ .csv = c, .col_w = cm.col_w, .col_x = col_x, .numeric = cm.numeric, .row_h = row_h, .gutter_w = cm.gutter_w },
     };
 }
 
@@ -660,12 +687,12 @@ fn drawCodepointRgba(raster: *glyph.Raster, buf: []u8, buf_w: i32, buf_h: i32, p
 
 /// Costruisce le righe visive (run posizionati) del contenuto decodificato.
 /// Condiviso dal percorso CPU (composizione diretta) e da quello GPU (quad).
-fn buildRows(arena: std.mem.Allocator, rows: *std.ArrayList(Row), raster: *glyph.Raster, decoded: *const decoder_mod.Decoded, name: []const u8, opts: RenderOpts) !usize {
+fn buildRows(arena: std.mem.Allocator, rows: *std.ArrayList(Row), row_spans: ?*std.ArrayList(RowSpan), raster: *glyph.Raster, decoded: *const decoder_mod.Decoded, name: []const u8, opts: RenderOpts) !usize {
     switch (decoded.*) {
         .text => |t| {
             const rich = t.len <= max_rich_bytes and isCodeLike(name);
             const lang: ?highlight.Lang = if (rich) highlight.langForExt(extOf(name)) else null;
-            return try layoutCode(arena, rows, raster, t, opts, rich, lang);
+            return try layoutCode(arena, rows, row_spans, raster, t, opts, rich, lang);
         },
         .csv => |c| {
             try layoutTable(arena, rows, c);
@@ -730,7 +757,7 @@ pub fn buildTextMesh(gpa: std.mem.Allocator, decoded: *const decoder_mod.Decoded
     defer raster.deinit();
 
     var rows: std.ArrayList(Row) = .empty;
-    _ = try buildRows(arena, &rows, &raster, decoded, name, opts);
+    _ = try buildRows(arena, &rows, null, &raster, decoded, name, opts);
 
     // Assicura che tutti i glifi usati siano in cache prima di impacchettarli.
     for (rows.items) |row| {
@@ -1171,7 +1198,7 @@ fn totalColumns(raster: *const glyph.Raster, opts: RenderOpts) usize {
 /// aggiunge i numeri di riga (allineati a destra, senza righello — come viewer);
 /// con `lang` non nullo evidenzia keyword/stringhe/commenti. Il testo va a capo
 /// per colonne, con rientro allineato al gutter sulle continuazioni.
-fn layoutCode(arena: std.mem.Allocator, rows: *std.ArrayList(Row), raster: *glyph.Raster, text: []const u8, opts: RenderOpts, gutter: bool, lang: ?highlight.Lang) !usize {
+fn layoutCode(arena: std.mem.Allocator, rows: *std.ArrayList(Row), row_spans: ?*std.ArrayList(RowSpan), raster: *glyph.Raster, text: []const u8, opts: RenderOpts, gutter: bool, lang: ?highlight.Lang) !usize {
     const total_cols = totalColumns(raster, opts);
 
     var total_lines: usize = 1;
@@ -1204,14 +1231,20 @@ fn layoutCode(arena: std.mem.Allocator, rows: *std.ArrayList(Row), raster: *glyp
     const blank: []const u8 = if (gutter) try blankGutter(arena, gutter_cols) else &.{};
 
     var line_no: usize = 0;
+    var line_src_off: usize = 0;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw_line| {
+        const cur_line_off = line_src_off;
+        line_src_off += raw_line.len + 1;
         line_no += 1;
         const line_trimmed = std.mem.trimEnd(u8, raw_line, "\r");
         // I tab spostano l'allineamento a colonne: li espandiamo a spazi.
         const line = try expandTabs(arena, line_trimmed);
+        const has_tabs = line.ptr != line_trimmed.ptr;
 
         var start: usize = 0;
+        var src_i: usize = 0;
+        var tab_rem: u8 = 0;
         var first = true;
         while (true) {
             const end = sliceByColumns(line, start, code_cols);
@@ -1231,6 +1264,49 @@ fn layoutCode(arena: std.mem.Allocator, rows: *std.ArrayList(Row), raster: *glyp
                 try run_list.append(arena, .{ .text = chunk, .color = fg });
             }
             try rows.append(arena, try run_list.toOwnedSlice(arena));
+
+            if (row_spans) |rs| {
+                const max_u32 = std.math.maxInt(u32);
+                if (!has_tabs) {
+                    const s0: u32 = @intCast(@min(cur_line_off + start, max_u32));
+                    const s1: u32 = @intCast(@min(cur_line_off + end, max_u32));
+                    const vcols: u16 = @intCast(@min(cpCount(chunk), std.math.maxInt(u16)));
+                    try rs.append(arena, .{ .src_start = s0, .src_end = s1, .vis_cols = vcols });
+                } else {
+                    const lead = tab_rem;
+                    const c_src_start = cur_line_off + src_i;
+                    var cols_taken: usize = 0;
+                    if (tab_rem > 0) {
+                        const take: u8 = @intCast(@min(@as(usize, tab_rem), code_cols));
+                        cols_taken += take;
+                        tab_rem -= take;
+                        if (tab_rem == 0 and src_i < line_trimmed.len) src_i += 1;
+                    }
+                    while (src_i < line_trimmed.len and cols_taken < code_cols) {
+                        if (line_trimmed[src_i] == '\t') {
+                            if (code_cols - cols_taken >= 4) {
+                                cols_taken += 4;
+                                src_i += 1;
+                            } else {
+                                const take = code_cols - cols_taken;
+                                cols_taken += take;
+                                tab_rem = @intCast(4 - take);
+                            }
+                        } else {
+                            const seq = std.unicode.utf8ByteSequenceLength(line_trimmed[src_i]) catch 1;
+                            src_i = @min(src_i + seq, line_trimmed.len);
+                            cols_taken += 1;
+                        }
+                    }
+                    const c_src_end = cur_line_off + src_i + @as(usize, if (tab_rem > 0) 1 else 0);
+                    try rs.append(arena, .{
+                        .src_start = @intCast(@min(c_src_start, max_u32)),
+                        .src_end = @intCast(@min(c_src_end, max_u32)),
+                        .vis_cols = @intCast(@min(cols_taken, std.math.maxInt(u16))),
+                        .lead_tab_cols = lead,
+                    });
+                }
+            }
 
             first = false;
             start = end;
@@ -1629,7 +1705,7 @@ pub const PrintDoc = struct {
         const content_w = page.width - 2 * page.margin;
         var rows: std.ArrayList(Row) = .empty;
         const opts = RenderOpts{ .width = content_w + 2 * @as(usize, @intCast(pad_x)) };
-        _ = try buildRows(arena_state.allocator(), &rows, &raster, decoded, name, opts);
+        _ = try buildRows(arena_state.allocator(), &rows, null, &raster, decoded, name, opts);
 
         // Spazio per il piè di pagina: due righe sotto il testo.
         const line_h: usize = @intCast(raster.lineHeight());
@@ -2007,4 +2083,605 @@ pub fn drawMdSelection(dl: *const DocLayout, buf: []u8, W: u32, H: u32, off_y: u
             }
         }
     }
+}
+
+// --- Evidenziazione e geometria dei match di ricerca (#70) -------------------
+
+/// Rettangolo di un match in coordinate logiche del documento (px).
+pub const MatchRect = struct {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+};
+
+const match_other_rgb = [3]u8{ 225, 180, 45 };
+const match_other_alpha: u8 = 78;
+const match_active_rgb = [3]u8{ 255, 125, 30 };
+const match_active_alpha: u8 = 145;
+const match_active_border = [3]u8{ 255, 185, 80 };
+const match_active_border_alpha: u8 = 235;
+
+fn blendMatchRect(buf: []u8, W: u32, H: u32, x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32, clip_x0: i32, clip_x1: i32, clip_y0: i32, clip_y1: i32, active: bool) void {
+    const xa = @max(x0_in, clip_x0);
+    const xb = @min(x1_in, clip_x1);
+    const ya = @max(y0_in, clip_y0);
+    const yb = @min(y1_in, clip_y1);
+    if (xa >= xb or ya >= yb) return;
+    const rgb = if (active) match_active_rgb else match_other_rgb;
+    const alpha: u32 = if (active) match_active_alpha else match_other_alpha;
+    const inv: u32 = 255 - alpha;
+    const w_usize: usize = W;
+    var py = ya;
+    while (py < yb) : (py += 1) {
+        const is_y_edge = active and (py == y0_in or py == y1_in - 1);
+        var px = xa;
+        while (px < xb) : (px += 1) {
+            const idx = (@as(usize, @intCast(py)) * w_usize + @as(usize, @intCast(px))) * 4;
+            const d = buf[idx .. idx + 4];
+            if (is_y_edge or (active and (px == x0_in or px == x1_in - 1))) {
+                const ba: u32 = match_active_border_alpha;
+                const binv: u32 = 255 - ba;
+                inline for (0..3) |k| d[k] = @intCast((@as(u32, match_active_border[k]) * ba + @as(u32, d[k]) * binv) / 255);
+                d[3] = @max(d[3], match_active_border_alpha);
+            } else {
+                inline for (0..3) |k| d[k] = @intCast((@as(u32, rgb[k]) * alpha + @as(u32, d[k]) * inv) / 255);
+                d[3] = @max(d[3], @as(u8, @intCast(alpha)));
+            }
+        }
+    }
+    _ = H;
+}
+
+/// Indice della prima riga visiva di `row_spans` con `src_end > byte_off`
+/// (ricerca binaria). Restituisce `row_spans.len` se oltre la fine.
+pub fn textRowIndexForOffset(row_spans: []const RowSpan, byte_off: u32) usize {
+    var lo: usize = 0;
+    var hi: usize = row_spans.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (row_spans[mid].src_end <= byte_off) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
+
+/// Colonne visive `[c0, c1)` occupate dal match `m` sulla riga visiva descritta
+/// da `sp`, tenendo conto di UTF-8 e dell'espansione dei tab a 4 colonne.
+/// Restituisce `null` se il match non interseca la riga.
+pub fn textMatchColsOnRow(text: []const u8, sp: RowSpan, m: doc_search.TextMatch) ?[2]i32 {
+    if (m.end <= sp.src_start or m.start >= sp.src_end) return null;
+    if (sp.src_end > text.len or sp.src_start > sp.src_end) return null;
+
+    const ov_start: usize = @max(m.start, sp.src_start);
+    const ov_end: usize = @min(m.end, sp.src_end);
+    if (ov_start >= ov_end) return null;
+
+    var col: i32 = 0;
+    var i: usize = sp.src_start;
+    var c0: i32 = 0;
+    var c1: i32 = 0;
+    var started = false;
+    const max_col: i32 = @intCast(sp.vis_cols);
+
+    if (sp.lead_tab_cols > 0 and i < sp.src_end and text[i] == '\t') {
+        const w: i32 = @intCast(sp.lead_tab_cols);
+        if (i + 1 > ov_start and i < ov_end) {
+            c0 = 0;
+            c1 = w;
+            started = true;
+        }
+        col += w;
+        i += 1;
+    }
+
+    while (i < sp.src_end) {
+        if (i >= ov_end) break;
+        const is_tab = text[i] == '\t';
+        const step: usize = if (is_tab) 1 else @min(@as(usize, std.unicode.utf8ByteSequenceLength(text[i]) catch 1), sp.src_end - i);
+        const w: i32 = if (is_tab) 4 else 1;
+        if (i + step > ov_start) {
+            if (!started) {
+                c0 = col;
+                started = true;
+            }
+            c1 = col + w;
+        }
+        col += w;
+        i += step;
+    }
+    if (!started) return null;
+    if (max_col > 0 and c1 > max_col) c1 = max_col;
+    if (c1 <= c0) return null;
+    return .{ c0, c1 };
+}
+
+/// Rettangolo logico (prima riga visiva toccata) di un match in testo/codice.
+pub fn textMatchRect(dl: *const DocLayout, text: []const u8, m: doc_search.TextMatch) ?MatchRect {
+    if (dl.row_spans.len == 0) return null;
+    const line_h = dl.raster.lineHeight();
+    const advance = dl.raster.advance;
+    if (line_h <= 0 or advance <= 0) return null;
+    var r = textRowIndexForOffset(dl.row_spans, m.start);
+    while (r < dl.row_spans.len) : (r += 1) {
+        const sp = dl.row_spans[r];
+        if (sp.src_start >= m.end) break;
+        if (textMatchColsOnRow(text, sp, m)) |cols| {
+            const content_x = pad_x + @as(i32, @intCast(dl.gutter_cols)) * advance;
+            const y0 = pad_y + @as(i32, @intCast(r)) * line_h;
+            return .{
+                .x0 = @floatFromInt(content_x + cols[0] * advance),
+                .y0 = @floatFromInt(y0),
+                .x1 = @floatFromInt(content_x + cols[1] * advance),
+                .y1 = @floatFromInt(y0 + line_h),
+            };
+        }
+    }
+    return null;
+}
+
+/// Evidenzia nel viewport i soli match testuali visibili (ricerca binaria).
+pub fn drawTextMatches(
+    buf: []u8,
+    W: u32,
+    H: u32,
+    off_y: u32,
+    x_src: u32,
+    x_dst: u32,
+    m: Metrics,
+    text: []const u8,
+    row_spans: []const RowSpan,
+    matches: []const doc_search.TextMatch,
+    active_idx: ?usize,
+) void {
+    if (matches.len == 0 or row_spans.len == 0 or m.advance <= 0 or m.line_h <= 0) return;
+    const Wi: i32 = @intCast(W);
+    const Hi: i32 = @intCast(H);
+    const off_i: i32 = @intCast(off_y);
+    const dx: i32 = @as(i32, @intCast(x_dst)) - @as(i32, @intCast(x_src));
+    const content_pad_x = m.pad_x + m.gutter_cols * m.advance;
+
+    const first_vis_i = @max(@divFloor(off_i - m.pad_y, m.line_h), 0);
+    const last_vis_i = @divFloor(off_i + Hi - m.pad_y, m.line_h);
+    if (last_vis_i < 0 or first_vis_i >= @as(i32, @intCast(row_spans.len))) return;
+    const first_vis: usize = @intCast(first_vis_i);
+    const last_vis: usize = @min(@as(usize, @intCast(last_vis_i)), row_spans.len - 1);
+
+    const vis_start = row_spans[first_vis].src_start;
+    const vis_end = row_spans[last_vis].src_end;
+    var mi = doc_search.firstTextMatchAfter(matches, vis_start);
+    var row_hint: usize = first_vis;
+
+    while (mi < matches.len) : (mi += 1) {
+        const hit = matches[mi];
+        if (hit.start >= vis_end and hit.start > vis_start) break;
+        while (row_hint <= last_vis and row_spans[row_hint].src_end <= hit.start) : (row_hint += 1) {}
+        if (row_hint > last_vis) break;
+        const is_active = if (active_idx) |ai| ai == mi else false;
+        var r = row_hint;
+        while (r <= last_vis) : (r += 1) {
+            const sp = row_spans[r];
+            if (sp.src_start >= hit.end) break;
+            if (textMatchColsOnRow(text, sp, hit)) |cols| {
+                const x0 = content_pad_x + cols[0] * m.advance + dx;
+                const x1 = content_pad_x + cols[1] * m.advance + dx;
+                const y0 = m.pad_y + @as(i32, @intCast(r)) * m.line_h - off_i;
+                blendMatchRect(buf, W, H, x0, y0, x1, y0 + m.line_h, 0, Wi, 0, Hi, is_active);
+            }
+        }
+    }
+}
+
+/// Traduce l'intervallo di byte `[m_start, m_end)` nell'unità `ps.unit` in
+/// indici codepoint `[c0, c1)` su `Line.xs`, se si sovrappone a `ps`.
+pub fn mdSpanColsForRange(line_text: []const u8, ps: md_layout.PlainSpan, m_start: u32, m_end: u32) ?[2]usize {
+    if (m_end <= ps.plain_start or m_start >= ps.plain_end) return null;
+    const rel_start: usize = @max(m_start, ps.plain_start) - ps.plain_start;
+    const rel_end: usize = @min(m_end, ps.plain_end) - ps.plain_start;
+    if (rel_start >= rel_end) return null;
+
+    const span_len: usize = ps.plain_end - ps.plain_start;
+    if (ps.text_byte + span_len > line_text.len) return null;
+    const slice = line_text[ps.text_byte .. ps.text_byte + span_len];
+
+    var col: usize = ps.col_start;
+    var i: usize = 0;
+    var c0: usize = ps.col_start;
+    var c1: usize = ps.col_start;
+    var started = false;
+    while (i < slice.len and col < ps.col_end) {
+        if (i >= rel_end) break;
+        const seq = std.unicode.utf8ByteSequenceLength(slice[i]) catch 1;
+        const step = @min(@as(usize, seq), slice.len - i);
+        if (i + step > rel_start) {
+            if (!started) {
+                c0 = col;
+                started = true;
+            }
+            c1 = col + 1;
+        }
+        col += 1;
+        i += step;
+    }
+    if (!started or c1 <= c0) return null;
+    return .{ c0, c1 };
+}
+
+/// Rettangolo logico (prima riga visiva toccata) di un match nel Markdown.
+pub fn mdMatchRect(dl: *const DocLayout, m: doc_search.MdMatch) ?MatchRect {
+    const mdv = dl.md orelse return null;
+    const doc = &mdv.doc;
+    if (m.unit >= doc.unit_lines.len) return null;
+    const ur = doc.unit_lines[m.unit];
+    if (ur.end_line == 0 or ur.first_line >= doc.lines.len) return null;
+    const end_line = @min(@as(usize, ur.end_line), doc.lines.len);
+    var li: usize = ur.first_line;
+    while (li < end_line) : (li += 1) {
+        const ln = doc.lines[li];
+        for (ln.plain_spans) |ps| {
+            if (ps.unit != m.unit) continue;
+            if (mdSpanColsForRange(ln.text, ps, m.start, m.end)) |cols| {
+                if (cols[1] < ln.xs.len) {
+                    return .{
+                        .x0 = ln.xs[cols[0]],
+                        .y0 = ln.y,
+                        .x1 = ln.xs[cols[1]],
+                        .y1 = ln.y + ln.h,
+                    };
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Evidenzia nel viewport i soli match Markdown visibili (ricerca binaria per span).
+pub fn drawMdMatches(
+    dl: *const DocLayout,
+    buf: []u8,
+    W: u32,
+    H: u32,
+    off_y: u32,
+    x_src: u32,
+    x_dst: u32,
+    matches: []const doc_search.MdMatch,
+    active_idx: ?usize,
+) void {
+    if (matches.len == 0) return;
+    const mdv = dl.md orelse return;
+    const doc = &mdv.doc;
+    if (doc.lines.len == 0) return;
+    const Wi: i32 = @intCast(W);
+    const Hi: i32 = @intCast(H);
+    const oy: f32 = @floatFromInt(off_y);
+    const hf: f32 = @floatFromInt(H);
+    const dx: f32 = @as(f32, @floatFromInt(x_dst)) - @as(f32, @floatFromInt(x_src));
+
+    var li = mdFirstLine(doc, oy);
+    while (li < doc.lines.len) : (li += 1) {
+        const ln = doc.lines[li];
+        if (ln.y > oy + hf) break;
+        const ya: i32 = @intFromFloat(@round(ln.y - oy));
+        const yb: i32 = @intFromFloat(@round(ln.y + ln.h - oy));
+        for (ln.plain_spans) |ps| {
+            // Primo match in `ps.unit` con `end > ps.plain_start`.
+            var lo = doc_search.firstMdMatchFromUnit(matches, ps.unit);
+            var hi = matches.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                const mm = matches[mid];
+                if (mm.unit < ps.unit or (mm.unit == ps.unit and mm.end <= ps.plain_start)) lo = mid + 1 else hi = mid;
+            }
+            var mi = lo;
+            while (mi < matches.len) : (mi += 1) {
+                const hit = matches[mi];
+                if (hit.unit != ps.unit or hit.start >= ps.plain_end) break;
+                if (mdSpanColsForRange(ln.text, ps, hit.start, hit.end)) |cols| {
+                    if (cols[1] < ln.xs.len) {
+                        const xa: i32 = @intFromFloat(@round(ln.xs[cols[0]] + dx));
+                        const xb: i32 = @intFromFloat(@round(ln.xs[cols[1]] + dx));
+                        const is_active = if (active_idx) |ai| ai == mi else false;
+                        blendMatchRect(buf, W, H, xa, ya, xb, yb, 0, Wi, 0, Hi, is_active);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Rettangolo logico (intera cella) di un match in una tabella CSV / workbook.
+pub fn tableMatchRect(dl: *const DocLayout, m: doc_search.TableMatch) ?MatchRect {
+    const tl = &(dl.table orelse return null);
+    if (m.col >= tl.col_w.len or m.col >= tl.col_x.len) return null;
+    if (m.row >= tl.rowCount()) return null;
+    const x0 = tl.col_x[m.col];
+    const x1 = x0 + tl.col_w[m.col];
+    const y0 = pad_y + @as(i32, @intCast(m.row)) * tl.row_h;
+    return .{
+        .x0 = @floatFromInt(x0),
+        .y0 = @floatFromInt(y0),
+        .x1 = @floatFromInt(x1),
+        .y1 = @floatFromInt(y0 + tl.row_h),
+    };
+}
+
+/// Evidenzia nel viewport le sole celle di tabella con match (ricerca binaria).
+/// Gestisce anche la riga d'intestazione pinnata dentro `header_band` e le
+/// celle troncate dalla larghezza colonna; se una cella contiene più match, la
+/// dipinge una volta sola dando priorità al match attivo.
+pub fn drawTableMatches(
+    buf: []u8,
+    W: u32,
+    H: u32,
+    off_y: u32,
+    x_src: u32,
+    x_dst: u32,
+    header_band: u32,
+    tl: *const TableLayout,
+    matches: []const doc_search.TableMatch,
+    active_idx: ?usize,
+) void {
+    if (matches.len == 0 or tl.col_w.len == 0 or tl.col_x.len == 0 or tl.row_h <= 0) return;
+    const Wi: i32 = @intCast(W);
+    const Hi: i32 = @intCast(H);
+    const off_i: i32 = @intCast(off_y);
+    const hb: i32 = @min(@as(i32, @intCast(header_band)), Hi);
+    const dx: i32 = @as(i32, @intCast(x_dst)) - @as(i32, @intCast(x_src));
+    const n_visual: i32 = @intCast(tl.rowCount());
+    const cx0: i32 = @max(@as(i32, @intCast(x_dst)), 0);
+    const cx1: i32 = Wi;
+
+    const drawRange = struct {
+        fn run(
+            b: []u8,
+            w: u32,
+            h: u32,
+            dx_i: i32,
+            clip_x0: i32,
+            clip_x1: i32,
+            clip_y0: i32,
+            clip_y1: i32,
+            scroll_y: i32,
+            t: *const TableLayout,
+            ms: []const doc_search.TableMatch,
+            act: ?usize,
+            first_row: u32,
+            last_row: u32,
+        ) void {
+            var mi = doc_search.firstTableMatchFromRow(ms, first_row);
+            while (mi < ms.len and ms[mi].row <= last_row) {
+                const r = ms[mi].row;
+                const c = ms[mi].col;
+                var cell_active = false;
+                while (mi < ms.len and ms[mi].row == r and ms[mi].col == c) : (mi += 1) {
+                    if (act) |ai| {
+                        if (ai == mi) cell_active = true;
+                    }
+                }
+                if (c >= t.col_w.len or c >= t.col_x.len) continue;
+                const x0 = t.col_x[c] + dx_i;
+                const x1 = x0 + t.col_w[c] - 1;
+                const y0 = pad_y + @as(i32, @intCast(r)) * t.row_h - scroll_y;
+                blendMatchRect(b, w, h, x0, y0, x1, y0 + t.row_h - 1, clip_x0, clip_x1, clip_y0, clip_y1, cell_active);
+            }
+        }
+    }.run;
+
+    // 1) Corpo visibile (sotto la banda header pinnata).
+    const first_body_i: i32 = if (off_i + hb > pad_y) @divFloor(off_i + hb - pad_y, tl.row_h) else 0;
+    const last_body_i: i32 = @min(n_visual - 1, @divFloor(off_i + Hi - pad_y, tl.row_h));
+    if (last_body_i >= 0 and first_body_i <= last_body_i) {
+        const first_row: u32 = @intCast(@max(first_body_i, if (hb > 0) @as(i32, 1) else 0));
+        const last_row: u32 = @intCast(last_body_i);
+        if (first_row <= last_row) {
+            drawRange(buf, W, H, dx, cx0, cx1, hb, Hi, off_i, tl, matches, active_idx, first_row, last_row);
+        }
+    }
+
+    // 2) Intestazione pinnata in cima (row == 0, non scrollata verticalmente).
+    if (hb > 0) {
+        drawRange(buf, W, H, dx, cx0, cx1, 0, hb, 0, tl, matches, active_idx, 0, 0);
+    }
+}
+
+/// Indice del primo match a partire dalla posizione corrente del viewport
+/// (`off_y`); se tutti i match sono sopra, riparte da `0`.
+pub fn firstVisibleMatchIndex(dl: *const DocLayout, results: doc_search.Results, off_y: u32, header_band: u32) usize {
+    const total = results.len();
+    if (total == 0) return 0;
+    switch (results) {
+        .none => return 0,
+        .text => |ms| {
+            if (dl.row_spans.len == 0) return 0;
+            const line_h = dl.raster.lineHeight();
+            if (line_h <= 0) return 0;
+            const off_i: i32 = @intCast(off_y);
+            const first_row_i = @max(@divFloor(off_i - pad_y, line_h), 0);
+            if (first_row_i >= @as(i32, @intCast(dl.row_spans.len))) return 0;
+            const byte_off = dl.row_spans[@intCast(first_row_i)].src_start;
+            return doc_search.firstTextMatchFrom(ms, byte_off);
+        },
+        .markdown => |ms| {
+            const mdv = dl.md orelse return 0;
+            const doc = &mdv.doc;
+            if (doc.lines.len == 0) return 0;
+            const oy: f32 = @floatFromInt(off_y);
+            var li = mdFirstLine(doc, oy);
+            while (li < doc.lines.len) : (li += 1) {
+                const ln = doc.lines[li];
+                if (ln.plain_spans.len == 0) continue;
+                const ps = ln.plain_spans[0];
+                var lo = doc_search.firstMdMatchFromUnit(ms, ps.unit);
+                var hi = ms.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    const mm = ms[mid];
+                    if (mm.unit < ps.unit or (mm.unit == ps.unit and mm.start < ps.plain_start)) lo = mid + 1 else hi = mid;
+                }
+                return if (lo < ms.len) lo else 0;
+            }
+            return 0;
+        },
+        .table => |ms| {
+            const tl = &(dl.table orelse return 0);
+            if (tl.row_h <= 0) return 0;
+            const off_i: i32 = @intCast(off_y);
+            const hb: i32 = @intCast(header_band);
+            const first_row_i: i32 = if (off_i + hb > pad_y) @divFloor(off_i + hb - pad_y, tl.row_h) else 0;
+            const row_u: u32 = @intCast(@max(first_row_i, 0));
+            const idx = doc_search.firstTableMatchFromRow(ms, row_u);
+            return if (idx < ms.len) idx else 0;
+        },
+    }
+}
+
+// ── Test traduzione match → riga/colonna ─────────────────────────────────────
+
+const testing = std.testing;
+
+test "traduzione match testo: riga spezzata, tab espansi e gutter escluso" {
+    const gpa = testing.allocator;
+    var cache = glyph.RasterCache{};
+    defer cache.deinit(gpa);
+
+    // Larghezza stretta così la riga lunga va a capo, più una riga con tab iniziale.
+    const src = "0123456789abcdefghijKLMNOP\n\ttrovami qui\n";
+    const dec: decoder_mod.Decoded = .{ .text = src };
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (lines.items) |l| gpa.free(l);
+        lines.deinit(gpa);
+    }
+    var metrics: Metrics = undefined;
+    var dl = try layoutDoc(gpa, &cache, &dec, "test.zig", .{ .width = 220, .pointsize = 15 }, null, &lines, &metrics);
+    defer dl.deinit();
+
+    // Deve esserci il gutter (file .zig) e la prima riga deve spezzarsi su >= 2 Row.
+    try testing.expect(dl.gutter_cols > 0);
+    try testing.expectEqual(dl.rows.len, dl.row_spans.len);
+    try testing.expect(dl.row_spans[0].src_end < 26); // prima riga spezzata
+
+    // 1) Match a cavallo dello spezzamento della prima riga.
+    const split_at = dl.row_spans[0].src_end;
+    const cross_query = src[split_at - 2 .. split_at + 2];
+    var r_cross = try doc_search.searchText(gpa, src, cross_query, 100, null);
+    defer r_cross.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), r_cross.results.text.len);
+    const hit_cross = r_cross.results.text[0];
+    const c_row0 = textMatchColsOnRow(src, dl.row_spans[0], hit_cross);
+    const c_row1 = textMatchColsOnRow(src, dl.row_spans[1], hit_cross);
+    try testing.expect(c_row0 != null);
+    try testing.expect(c_row1 != null);
+    try testing.expectEqual(@as(i32, 2), c_row0.?[1] - c_row0.?[0]);
+    try testing.expectEqual(@as(i32, 0), c_row1.?[0]);
+    try testing.expectEqual(@as(i32, 2), c_row1.?[1]);
+
+    // 2) Match dopo un tab: colonna visiva = 4 (non offset 1 nel file!).
+    var r_tab = try doc_search.searchText(gpa, src, "trovami", 100, null);
+    defer r_tab.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), r_tab.results.text.len);
+    const hit_tab = r_tab.results.text[0];
+    const row_tab = textRowIndexForOffset(dl.row_spans, hit_tab.start);
+    const c_tab = textMatchColsOnRow(src, dl.row_spans[row_tab], hit_tab).?;
+    try testing.expectEqual(@as(i32, 4), c_tab[0]);
+    try testing.expectEqual(@as(i32, 11), c_tab[1]);
+
+    // Il rettangolo del match è dopo il gutter.
+    const rect_tab = textMatchRect(&dl, src, hit_tab).?;
+    const expected_x0: f32 = @floatFromInt(pad_x + @as(i32, @intCast(dl.gutter_cols)) * dl.raster.advance + 4 * dl.raster.advance);
+    try testing.expectEqual(expected_x0, rect_tab.x0);
+
+    // I numeri di riga nel gutter non fanno match.
+    var r_gutter = try doc_search.searchText(gpa, src, " 2 ", 100, null);
+    defer r_gutter.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), r_gutter.results.text.len);
+}
+
+test "traduzione match Markdown: grassetto a cavallo di wrap, link e tabella" {
+    const gpa = testing.allocator;
+    var cache = glyph.RasterCache{};
+    defer cache.deinit(gpa);
+
+    const src =
+        \\Paragrafo con parole iniziali lunghe per forzare **ciao** mondo qui
+        \\e un [link utile](https://example.org).
+        \\
+        \\| ColA | ColB |
+        \\|------|------|
+        \\| uno  | ciao |
+    ;
+    var parsed: MdParsed = .{};
+    defer parsed.deinit();
+    const blocks = try parsed.get(gpa, 1, src);
+
+    const dec: decoder_mod.Decoded = .{ .markdown = .{ .content = src } };
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (lines.items) |l| gpa.free(l);
+        lines.deinit(gpa);
+    }
+    var metrics: Metrics = undefined;
+    // Larghezza stretta per forzare il wrap tra "ciao" e "mondo".
+    var dl = try layoutDoc(gpa, &cache, &dec, "doc.md", .{ .width = 240, .pointsize = 15 }, blocks, &lines, &metrics);
+    defer dl.deinit();
+
+    var r = try doc_search.searchMarkdown(gpa, blocks, "ciao mondo", 100, null);
+    defer r.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), r.results.markdown.len);
+    const hit = r.results.markdown[0];
+    const rect = mdMatchRect(&dl, hit);
+    try testing.expect(rect != null);
+    try testing.expect(rect.?.x1 > rect.?.x0);
+
+    // Verifica anche match nella seconda cella della tabella Markdown.
+    var r_tbl = try doc_search.searchMarkdown(gpa, blocks, "ciao", 100, null);
+    defer r_tbl.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), r_tbl.results.markdown.len);
+    const rect_cell = mdMatchRect(&dl, r_tbl.results.markdown[1]);
+    try testing.expect(rect_cell != null);
+    try testing.expect(rect_cell.?.y0 > rect.?.y0);
+}
+
+test "traduzione match tabella CSV: header, colonna fuori vista a destra e cella troncata" {
+    const gpa = testing.allocator;
+    var cache = glyph.RasterCache{};
+    defer cache.deinit(gpa);
+
+    var hdr = [_][]const u8{ "Col0", "Col1", "Col2", "Destra" };
+    var long_cell_buf: [200]u8 = @splat('x');
+    @memcpy(long_cell_buf[180..187], "NASCOST");
+    var r0 = [_][]const u8{ "val0", "val1", "val2", "fuori_vista" };
+    var r1 = [_][]const u8{ &long_cell_buf, "b", "c", "d" };
+    var rows = [_][][]const u8{ &r0, &r1 };
+    const csv: decoder_mod.CsvData = .{ .headers = &hdr, .rows = &rows };
+    const dec: decoder_mod.Decoded = .{ .csv = csv };
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(gpa);
+    var metrics: Metrics = undefined;
+    var dl = try layoutDoc(gpa, &cache, &dec, "dati.csv", .{ .width = 300, .pointsize = 15 }, null, &lines, &metrics);
+    defer dl.deinit();
+
+    // Match nell'ultima colonna (x0 > 300: fuori vista a destra in finestra stretta).
+    var r_right = try doc_search.searchTable(gpa, csv, "fuori_vista", 100, null);
+    defer r_right.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), r_right.results.table.len);
+    const rect_r = tableMatchRect(&dl, r_right.results.table[0]).?;
+    try testing.expect(rect_r.x0 > 0);
+    try testing.expect(rect_r.x1 > rect_r.x0);
+    try testing.expectEqual(@as(f32, @floatFromInt(pad_y + dl.table.?.row_h)), rect_r.y0);
+
+    // Match dentro una cella troncata oltre max_col_px: comunque trovato ed evidenziabile.
+    var r_trunc = try doc_search.searchTable(gpa, csv, "nascost", 100, null);
+    defer r_trunc.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), r_trunc.results.table.len);
+    const rect_t = tableMatchRect(&dl, r_trunc.results.table[0]).?;
+    try testing.expectEqual(@as(f32, @floatFromInt(pad_y + 2 * dl.table.?.row_h)), rect_t.y0);
+
+    // Match nell'intestazione (row 0) e verifica firstVisibleMatchIndex.
+    var r_hdr = try doc_search.searchTable(gpa, csv, "destra", 100, null);
+    defer r_hdr.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), r_hdr.results.table.len);
+    const rect_h = tableMatchRect(&dl, r_hdr.results.table[0]).?;
+    try testing.expectEqual(@as(f32, @floatFromInt(pad_y)), rect_h.y0);
+    try testing.expectEqual(@as(usize, 0), firstVisibleMatchIndex(&dl, r_hdr.results, 0, 0));
 }
