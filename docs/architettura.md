@@ -48,7 +48,10 @@ azione).
   (`WinKind`), e da lì a zoom e dimensione iniziale.
 - **`compose.zig`** — composizione CPU dei frame (immagini adattate con zoom, pan e
   rotazione 0/90/180/270° in O(1) senza copiare `static_rgba` né ricostruire la
-  `MipChain`; testo 1:1 con intestazione ancorata, selezione, barra delle linguette).
+  `MipChain`, con percorso opaco separato e percorso trasparente pesato per alpha su
+  4 sfondi ciclabile col tasto `v`: scacchiera neutra fissa nella finestra, vetro
+  non premoltiplicato, bianco e scuro; testo 1:1 con intestazione ancorata, selezione,
+  barra delle linguette).
 - **testo** — `text_render.zig` impagina testo, codice e tabelle su griglia
   monospazio e li dipinge per viewport. Il markdown lo analizza `md_parse.zig` e lo
   impagina `md_layout.zig`, che serve sia lo schermo sia la stampa (`print_pdf.zig`);
@@ -75,9 +78,13 @@ in `android_decode.zig` con `decoder.linkedPlugin`, e il decode passa dallo stes
   `build-macos-bundle.sh`, `build-windows-installer.sh`, `build-deb.sh` e `install.sh`.
   Un test in `zig build test` verifica la biiezione 1-a-1 fra plugin e metadati.
 - **`decoder_abi.zig`** — i tipi del risultato (`Decoded`), il loro layout C
-  (`DecodedC`) con i convertitori nelle due direzioni, la versione dell'ABI (impronta
-  a comptime della versione di Zig: host e plugin compilati con Zig diversi non si
-  caricano) e `exportPlugin`.
+  (`DecodedC`) con i convertitori nelle due direzioni, la versione dell'ABI (`abi_contract`
+  e impronta a comptime della versione di Zig: host e plugin incompatibili non si
+  caricano) e `exportPlugin`. `ImageData.pixels` trasporta direttamente **RGBA32 a 8 bit**
+  non premoltiplicato (`[]align(4) const u8`, `Slice4C` sul confine C per preservare
+  l'allineamento verificato da `SafeAllocator` in `free`) insieme al flag `has_alpha`:
+  i decoder (immagini, PDF, poster video, testo) scrivono RGBA direttamente e la GUI ne
+  prende possesso a costo zero senza copie né conversioni intermedie.
 - **`decoder.zig`** — l'host: registro dei plugin, dispatch per estensione e per
   contenuto (`detect.zig`), estrazione delle voci d'archivio (`extract_cache.zig`).
   Riesporta tutto il contratto: i plugin importano solo `decoder`.
@@ -87,8 +94,9 @@ e `comptime { decoder.exportPlugin(@This()); }`, una riga in `formats.zig` e una
 nella lista di `build.zig`. Facoltativi: `pluginDecodeCoarse` (prima fase veloce),
 `plugin_content_prefix` (quanti byte del file servono; 0 = solo il percorso),
 `pluginSetHost` (servizi dell'host, vedi [Concorrenza](#concorrenza)) e
-`pluginReleaseCache` (`zuer_release_cache`, per rilasciare cache in RAM del plugin
-quando l'host cambia tipo di contenuto).
+`pluginReleaseCache` (`zuer_release_cache(wait: bool)`, per rilasciare cache in RAM
+del plugin quando l'host cambia tipo di contenuto senza bloccare la finestra, o con
+attesa esplicita prima del `dlclose`).
 
 Dentro un plugin l'`io` dell'host non funziona (non attraversa il confine della
 libreria dinamica): file e processi passano da chiamate grezze, raccolte in due file.
@@ -110,7 +118,7 @@ libreria dinamica): file e processi passano da chiamate grezze, raccolte in due 
 |---|---|---|---|
 | mesh coarse (`meshcache.zig`) | `mesh/` | 1 GiB | percorso reale; valida per mtime + dimensione + checksum |
 | texture decodificate (`decoders/texcache.zig`) | `tex/` | 256 MiB | hash dei byte codificati |
-| pagine PDF (`decoders/pdf.zig`) | `pdf/` | 256 MiB | percorso, dimensione, mtime, pagina, risoluzione |
+| pagine PDF (`decoders/pdf.zig`) | `pdf/` | 256 MiB | percorso, dimensione, mtime, pagina, risoluzione (formato `ZPG2`, RGBA32) |
 | tile delle texture (`vtcache.zig`) | `vt/` | 512 MiB | dimensioni e hash dei pixel |
 | miniature (`thumbs.zig`) | `thumbs/` | 128 MiB | cartella reale, nome, mtime, dimensione |
 | voci estratte dagli archivi (`extract_cache.zig`) | `extract/` | 2 GiB | percorso + mtime dell'archivio |
@@ -126,9 +134,11 @@ stesso documento apre un handle privato chiuso alla fine — e `clear()`, scaden
 cambio di mtime marcano `retired` gli slot in uso invece di chiuderli); su PDFium
 (non thread-safe) resta la serializzazione globale, e i file ≤ 128 MiB vengono letti
 in RAM chiudendo subito l'handle (`FILE_SHARE_DELETE`) così il PDF su disco non resta
-bloccato. Il reaper di inattività (default 15 s) attende su condition variable e viene
-fermato e atteso (`join` fuori dal mutex) da `zuer_release_cache` prima del `dlclose`,
-ripartendo pulitamente al PDF successivo.
+bloccato. Il rilascio su navigazione chiama `zuer_release_cache(false)` (`clearAsync`:
+su PDFium usa `tryLock` e, se un rendering è in corso, marca `pending_clear` senza
+bloccare il thread finestra); il reaper di inattività (default 15 s) attende su
+condition variable e viene fermato e atteso (`join` fuori dal mutex) solo da
+`zuer_release_cache(true)` prima del `dlclose`, ripartendo pulitamente al PDF successivo.
 
 ## Media
 
