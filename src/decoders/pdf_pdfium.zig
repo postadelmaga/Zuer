@@ -191,9 +191,11 @@ const Doc = struct {
 /// (non thread-safe) e la cache dei documenti: nessun rischio di deadlock.
 var doc_cache: doc_cache_mod.DocCache(Doc, Doc.close, true) = .{};
 
-/// Rilascia subito gli handle `FPDF_DOCUMENT` e i buffer in cache.
-pub fn releaseCache() void {
-    doc_cache.clear();
+/// Rilascia gli handle `FPDF_DOCUMENT` e i buffer in cache (`wait = false` non
+/// blocca il thread finestra durante un rendering pesante; `wait = true` attende
+/// davvero prima del `dlclose`).
+pub fn releaseCache(wait: bool) void {
+    if (wait) doc_cache.clear() else doc_cache.clearAsync();
 }
 
 fn acquireDocLocked(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp) !doc_cache_mod.DocCache(Doc, Doc.close, true).Lease {

@@ -812,7 +812,10 @@ pub fn pluginError(allocator: std.mem.Allocator, comptime fmt: []const u8, args:
 ///     quindi l'host lo duplicava e non liberava mai l'originale (un leak per
 ///     ogni decode fallito). Un plugin v5 darebbe all'host un letterale da
 ///     liberare: il bump lo fa scartare.
-pub const abi_contract: u32 = 6;
+/// v7: `zuer_release_cache` riceve `wait: bool` (false = rilascio non bloccante
+///     durante la navigazione, true = attesa effettiva e join del reaper prima
+///     del `dlclose`).
+pub const abi_contract: u32 = 7;
 
 /// Versione effettiva confrontata al caricamento: `abi_contract` + versione di
 /// Zig + layout dei tipi std che attraversano il confine (`io_ptr` e
@@ -900,8 +903,10 @@ pub const ExtensionsFn = *const fn () callconv(.c) SliceC;
 pub const ContentPrefixFn = *const fn () callconv(.c) usize;
 
 /// Opzionale: rilascia le cache in-memory di lunga durata del plugin (es. handle
-/// di documenti PDF aperti) quando l'host passa a un contenuto diverso.
-pub const ReleaseCacheFn = *const fn () callconv(.c) void;
+/// di documenti PDF aperti). `wait = false` su navigazione (non deve mai bloccare
+/// il thread finestra se un worker sta renderizzando); `wait = true` allo shutdown
+/// prima del `dlclose` (deve attendere la chiusura e il join dei thread del plugin).
+pub const ReleaseCacheFn = *const fn (wait: bool) callconv(.c) void;
 
 /// Ciò che un plugin riceve per un decode, già nei tipi di Zig.
 pub const PluginRequest = struct {
@@ -1013,8 +1018,8 @@ fn Glue(comptime Impl: type) type {
             return Impl.plugin_content_prefix;
         }
 
-        fn releaseCache() callconv(.c) void {
-            Impl.pluginReleaseCache();
+        fn releaseCache(wait: bool) callconv(.c) void {
+            Impl.pluginReleaseCache(wait);
         }
 
         fn setHost(services: *const HostServices) callconv(.c) void {

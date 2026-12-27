@@ -205,7 +205,7 @@ pub fn releasePluginCache(name: []const u8, io: std.Io) void {
     plugin_cache_mutex.lockUncancelable(io);
     const fn_ptr: ?ReleaseCacheFn = if (findPluginByName(name)) |p| p.release_cache_fn else null;
     plugin_cache_mutex.unlock(io);
-    if (fn_ptr) |f| f();
+    if (fn_ptr) |f| f(false);
 }
 
 /// Chiude i plugin caricati e libera il registro. Da chiamare a fine processo,
@@ -227,7 +227,7 @@ pub fn closePluginCache(allocator: std.mem.Allocator) void {
 
 fn closePluginCacheLocked(allocator: std.mem.Allocator) void {
     for (plugin_registry.items) |*p| {
-        if (p.release_cache_fn) |f| f();
+        if (p.release_cache_fn) |f| f(true);
         allocator.free(p.type_name);
         for (p.extensions) |e| allocator.free(e);
         allocator.free(p.extensions);

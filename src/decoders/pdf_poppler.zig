@@ -138,9 +138,10 @@ fn closeCachedDoc(d: CachedDoc) void {
 
 var doc_cache: doc_cache_mod.DocCache(CachedDoc, closeCachedDoc, false) = .{};
 
-/// Rilascia subito gli handle `PopplerDocument*` in cache (es. cambio contenuto).
-pub fn releaseCache() void {
-    doc_cache.clear();
+/// Rilascia gli handle `PopplerDocument*` in cache (`wait = false` su
+/// navigazione, `wait = true` prima del `dlclose`).
+pub fn releaseCache(wait: bool) void {
+    if (wait) doc_cache.clear() else doc_cache.clearAsync();
 }
 
 fn openDoc(api: *const Api, gpa: std.mem.Allocator, abs_path: []const u8) !CachedDoc {

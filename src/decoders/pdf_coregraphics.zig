@@ -116,9 +116,10 @@ const Doc = struct {
 
 var doc_cache: doc_cache_mod.DocCache(Doc, Doc.close, false) = .{};
 
-/// Rilascia subito gli handle `CGPDFDocumentRef` in cache (es. cambio contenuto).
-pub fn releaseCache() void {
-    doc_cache.clear();
+/// Rilascia gli handle `CGPDFDocumentRef` in cache (`wait = false` su
+/// navigazione, `wait = true` prima del `dlclose`).
+pub fn releaseCache(wait: bool) void {
+    if (wait) doc_cache.clear() else doc_cache.clearAsync();
 }
 
 pub fn pageCount(abs_path: []const u8, stamp: Stamp) !usize {

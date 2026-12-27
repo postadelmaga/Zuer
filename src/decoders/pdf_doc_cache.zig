@@ -43,6 +43,7 @@ pub const OsMutex = struct {
     const SRWLOCK = extern struct { ptr: ?*anyopaque = null };
     const win = if (builtin.os.tag == .windows) struct {
         extern "kernel32" fn AcquireSRWLockExclusive(lock: *SRWLOCK) callconv(.winapi) void;
+        extern "kernel32" fn TryAcquireSRWLockExclusive(lock: *SRWLOCK) callconv(.winapi) u8;
         extern "kernel32" fn ReleaseSRWLockExclusive(lock: *SRWLOCK) callconv(.winapi) void;
     } else struct {};
 
@@ -51,6 +52,14 @@ pub const OsMutex = struct {
             win.AcquireSRWLockExclusive(&self.inner);
         } else {
             _ = std.c.pthread_mutex_lock(&self.inner);
+        }
+    }
+
+    pub fn tryLock(self: *OsMutex) bool {
+        if (comptime builtin.os.tag == .windows) {
+            return win.TryAcquireSRWLockExclusive(&self.inner) != 0;
+        } else {
+            return std.c.pthread_mutex_trylock(&self.inner) == .SUCCESS;
         }
     }
 
@@ -214,13 +223,40 @@ pub fn DocCache(comptime Handle: type, comptime closeFn: fn (Handle) void, compt
         reaper_running: bool = false,
         reaper_stop: bool = false,
         reaper_thread: ?std.Thread = null,
+        /// Richiesta di svuotamento differito per `serialized == true` (PDFium):
+        /// `clearAsync()` la segna senza bloccare il thread finestra; chi rilascia
+        /// il mutex (`unlock()`) la esegue subito.
+        pending_clear: std.atomic.Value(bool) = .init(false),
 
         pub fn lock(self: *Self) void {
             self.mutex.lock();
         }
 
         pub fn unlock(self: *Self) void {
-            self.mutex.unlock();
+            if (comptime serialized) {
+                self.drainPendingClearLocked();
+                self.mutex.unlock();
+                // Barriera Dekker con `clearAsync`: se `pending_clear` è stato
+                // segnato fra `drainPendingClearLocked` e `mutex.unlock`, chiude
+                // subito se il mutex è libero (altrimenti lo farà il prossimo holder).
+                if (self.pending_clear.load(.seq_cst)) {
+                    if (self.mutex.tryLock()) {
+                        defer self.mutex.unlock();
+                        self.drainPendingClearLocked();
+                    }
+                }
+            } else {
+                self.mutex.unlock();
+            }
+        }
+
+        fn drainPendingClearLocked(self: *Self) void {
+            if (!self.pending_clear.swap(false, .seq_cst)) return;
+            self.clear_epoch +%= 1;
+            var to_close: CloseList = .{};
+            for (0..capacity) |i| self.retireOrDetachLocked(i, &to_close);
+            to_close.closeAll();
+            self.cond.broadcast();
         }
 
         /// Modalità concorrente (`serialized == false`, Poppler / CoreGraphics):
@@ -491,6 +527,31 @@ pub fn DocCache(comptime Handle: type, comptime closeFn: fn (Handle) void, compt
             }
         }
 
+        /// Rilascio non bloccante (navigazione dalla GUI):
+        /// - Su `serialized == true` (PDFium): segna `pending_clear` e prova
+        ///   `tryLock`; se un rendering pesante detiene il mutex torna subito senza
+        ///   fermare la finestra, e lo svuotamento avviene al rilascio del mutex.
+        /// - Su `serialized == false` (Poppler / CoreGraphics): prende il breve
+        ///   lock sulla sola tabella slot, chiude gli slot liberi fuori lock, marca
+        ///   `retired` quelli in uso e sveglia il reaper senza `join()`.
+        pub fn clearAsync(self: *Self) void {
+            if (comptime serialized) {
+                self.pending_clear.store(true, .seq_cst);
+                if (self.mutex.tryLock()) {
+                    defer self.mutex.unlock();
+                    self.drainPendingClearLocked();
+                }
+                return;
+            }
+            var to_close: CloseList = .{};
+            self.lock();
+            self.clear_epoch +%= 1;
+            for (0..capacity) |i| self.retireOrDetachLocked(i, &to_close);
+            self.cond.broadcast();
+            self.unlock();
+            to_close.closeAll();
+        }
+
         /// Chiude tutti gli slot non in uso, marca `retired` quelli attualmente
         /// in uso, ferma immediatamente il thread reaper (via condition variable)
         /// e lo attende fuori da `mutex` così il chiamante può fare `dlclose` in
@@ -503,6 +564,7 @@ pub fn DocCache(comptime Handle: type, comptime closeFn: fn (Handle) void, compt
             var to_close: CloseList = .{};
             var join_t: ?std.Thread = null;
             self.lock();
+            self.pending_clear.store(false, .seq_cst);
             self.clear_epoch +%= 1;
             for (0..capacity) |i| self.retireOrDetachLocked(i, &to_close);
             self.reaper_stop = true;
@@ -511,7 +573,7 @@ pub fn DocCache(comptime Handle: type, comptime closeFn: fn (Handle) void, compt
             self.reaper_thread = null;
             if (comptime serialized) {
                 to_close.closeAll();
-                self.unlock();
+                self.mutex.unlock();
             } else {
                 self.unlock();
                 to_close.closeAll();
@@ -519,7 +581,7 @@ pub fn DocCache(comptime Handle: type, comptime closeFn: fn (Handle) void, compt
             if (join_t) |t| t.join();
             self.lock();
             self.reaper_stop = false;
-            self.unlock();
+            self.mutex.unlock();
         }
 
         /// Solo per test: sinonimo di `clear()` (ferma e joina sempre il reaper).
@@ -950,6 +1012,67 @@ test "DocCache: clear ferma e joina subito il reaper e la cache riparte dopo la 
         sleepMs(25);
     }
     try std.testing.expectEqual(@as(usize, 0), cache.activeCount());
+    try std.testing.expect(!env.double_close_detected.load(.acquire));
+    try std.testing.expectEqual(env.opens.load(.acquire), env.closes.load(.acquire));
+}
+
+test "DocCache (serializzata PDFium): clearAsync non blocca durante rendering lento, clear() attende davvero" {
+    var env: FakeEnv = .{};
+    FakeEnv.active_env = &env;
+    defer FakeEnv.active_env = null;
+
+    var cache: DocCache(FakeDoc, FakeEnv.close, true) = .{ .idle_ms = 60_000, .idle_env_checked = true };
+    defer cache.deinitForTest();
+
+    const s1: Stamp = .{ .valid = true, .size = 42, .mtime_ns = 100 };
+
+    // 1) Worker tiene il mutex globale per 250 ms simulando un rendering PDFium lento.
+    var started: std.atomic.Value(bool) = .init(false);
+    const SlowWorker = struct {
+        fn run(c: *DocCache(FakeDoc, FakeEnv.close, true), e: *FakeEnv, st: *std.atomic.Value(bool), dur_ms: u32) void {
+            defer c.ensureReaper();
+            c.lock();
+            defer c.unlock();
+            const lease = c.acquireLocked("/slow.pdf", s1, FakeEnv.open, .{e}) catch return;
+            _ = lease.handle.in_use.fetchAdd(1, .acq_rel);
+            st.store(true, .release);
+            sleepMs(dur_ms);
+            if (lease.handle.closed.load(.acquire)) e.uaf_detected.store(true, .release);
+            _ = lease.handle.in_use.fetchSub(1, .acq_rel);
+            c.releaseLeaseLocked(lease);
+        }
+    };
+
+    const t1 = try std.Thread.spawn(.{}, SlowWorker.run, .{ &cache, &env, &started, 250 });
+    while (!started.load(.acquire)) sleepMs(5);
+
+    // clearAsync() dal "thread finestra" deve tornare subito (< 80 ms), senza attendere i 250 ms.
+    const t0 = nowMs();
+    cache.clearAsync();
+    const dt_async = nowMs() - t0;
+    try std.testing.expect(dt_async < 80);
+
+    // Al termine del worker, unlock() esegue il clear pendente e chiude lo slot.
+    t1.join();
+    try std.testing.expectEqual(@as(usize, 0), cache.activeCount());
+    try std.testing.expect(!env.uaf_detected.load(.acquire));
+    try std.testing.expect(!env.double_close_detected.load(.acquire));
+    try std.testing.expectEqual(env.opens.load(.acquire), env.closes.load(.acquire));
+
+    // 2) clear() bloccante (prima del dlclose) deve invece attendere davvero la fine del worker.
+    started.store(false, .release);
+    const t2 = try std.Thread.spawn(.{}, SlowWorker.run, .{ &cache, &env, &started, 150 });
+    while (!started.load(.acquire)) sleepMs(5);
+
+    const t_blk = nowMs();
+    cache.clear();
+    const dt_sync = nowMs() - t_blk;
+    t2.join();
+    try std.testing.expect(dt_sync >= 100);
+    try std.testing.expectEqual(@as(usize, 0), cache.activeCount());
+    try std.testing.expect(!cache.reaper_running);
+    try std.testing.expect(cache.reaper_thread == null);
+    try std.testing.expect(!env.uaf_detected.load(.acquire));
     try std.testing.expect(!env.double_close_detected.load(.acquire));
     try std.testing.expectEqual(env.opens.load(.acquire), env.closes.load(.acquire));
 }

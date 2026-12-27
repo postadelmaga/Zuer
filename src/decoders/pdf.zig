@@ -710,13 +710,14 @@ pub fn pluginDecodeCoarse(req: decoder.PluginRequest) decoder.Decoded {
     return decodeRequest(req, true);
 }
 
-/// Chiamata dall'host quando la GUI passa a un contenuto diverso: chiude subito
-/// gli handle documento tenuti aperti in cache.
-pub fn pluginReleaseCache() void {
+/// Chiamata dall'host quando la GUI passa a un contenuto diverso (`wait = false`,
+/// non bloccante) oppure prima del `dlclose` (`wait = true`, attende chiusura e
+/// join del reaper).
+pub fn pluginReleaseCache(wait: bool) void {
     switch (engine) {
-        .poppler => pop_inproc.releaseCache(),
-        .coregraphics => cg.releaseCache(),
-        .pdfium => pf.releaseCache(),
+        .poppler => pop_inproc.releaseCache(wait),
+        .coregraphics => cg.releaseCache(wait),
+        .pdfium => pf.releaseCache(wait),
     }
 }
 
