@@ -72,6 +72,10 @@ pub const FormatMeta = struct {
     xdg_default: bool = false,
     /// Vero solo per le estensioni di `macos_extra_exts`.
     macos_only: bool = false,
+    /// Falso per estensioni non apribili su Windows (es. formati immagine che
+    /// WIC non supporta e su Windows ImageMagick è disattivato): restano su
+    /// macOS (ImageIO) e Linux (ImageMagick), escluse da `windows-exts`.
+    windows: bool = true,
     pkg: PkgKind = .extension,
     /// Estensioni coperte da questa voce, separate da virgola.
     exts: []const u8,
@@ -99,9 +103,13 @@ pub const format_meta = [_]FormatMeta{
     .{ .plugin = "image", .mime = "image/heic", .exts = "heic" },
     .{ .plugin = "image", .mime = "image/jxl", .exts = "jxl" },
     .{ .plugin = "image", .mime = "image/vnd.microsoft.icon", .exts = "ico" },
-    // Formati secondari/RAW decodificati via stb, ImageIO, WIC o ImageMagick.
-    .{ .plugin = "image", .mime = null, .exts = "tga,psd,hdr,pic,pnm,pbm,pgm,ppm,jp2,j2k,jpf,jpx,exr,dds,ktx,astc,icns,pct,pict,sgi," ++
+    // Formati secondari/RAW decodificati via stb, ImageIO, WIC (incluso DDS e RAW
+    // Store extension) o ImageMagick.
+    .{ .plugin = "image", .mime = null, .exts = "tga,psd,hdr,pic,pnm,pbm,pgm,ppm,dds," ++
         "dng,cr2,cr3,crw,nef,nrw,arw,srf,sr2,orf,rw2,raf,pef,srw,x3f,erf,3fr,mos,mrw,dcr,kdc,rwl,iiq" },
+    // Formati immagine supportati da ImageIO (macOS) / ImageMagick (Linux), ma non
+    // da WIC né in-process su Windows (dove ImageMagick non esiste).
+    .{ .plugin = "image", .mime = null, .windows = false, .exts = "jp2,j2k,jpf,jpx,exr,ktx,astc,icns,pct,pict,sgi" },
 
     // ── pdf ─────────────────────────────────────────────────────────────────
     .{ .plugin = "pdf", .mime = "application/pdf", .exts = "pdf" },
@@ -170,6 +178,7 @@ pub fn writePlatformExts(writer: anytype, platform: Platform, include_media: boo
     for (&format_meta) |*m| {
         if (m.pkg != .extension) continue;
         if (m.macos_only and platform != .macos) continue;
+        if (!m.windows and platform == .windows) continue;
         if (!include_media and std.mem.eql(u8, m.plugin, "media")) continue;
         var it = std.mem.tokenizeScalar(u8, m.exts, ',');
         while (it.next()) |e| {
@@ -439,6 +448,29 @@ test "generatori di packaging (macOS, Windows, Linux desktop e xdg-default)" {
     try std.testing.expect(std.mem.indexOf(u8, win_s, "\ndocx\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, win_s, "\ngltf\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, win_s, "\nply\n") != null);
+    // Estensioni non-WIC escluse da Windows ma presenti su macOS (ImageIO).
+    const no_win_img = [_][]const u8{ "exr", "ktx", "astc", "icns", "pct", "pict", "sgi", "jp2", "j2k", "jpf", "jpx" };
+    for (no_win_img) |e| {
+        var needle_buf: [16]u8 = undefined;
+        const needle = std.fmt.bufPrint(&needle_buf, "\n{s}\n", .{e}) catch unreachable;
+        try std.testing.expect(std.mem.indexOf(u8, win_s, needle) == null);
+    }
+    // Altre immagini (stb / WIC) restano registrate su Windows.
+    for ([_][]const u8{ "png", "tiff", "dds", "avif", "heic", "jxl", "dng", "tga", "psd", "hdr", "ppm" }) |e| {
+        var needle_buf: [16]u8 = undefined;
+        const needle = std.fmt.bufPrint(&needle_buf, "\n{s}\n", .{e}) catch unreachable;
+        try std.testing.expect(std.mem.indexOf(u8, win_s, needle) != null);
+    }
+    // Le 11 estensioni restano invece presenti su macOS.
+    var mac_chk_buf: [8192]u8 = undefined;
+    var mac_chk = std.Io.Writer.fixed(&mac_chk_buf);
+    try writePlatformExts(&mac_chk, .macos, true);
+    const mac_chk_s = mac_chk.buffered();
+    for (no_win_img) |e| {
+        var needle_buf: [16]u8 = undefined;
+        const needle = std.fmt.bufPrint(&needle_buf, "\n{s}\n", .{e}) catch unreachable;
+        try std.testing.expect(std.mem.indexOf(u8, mac_chk_s, needle) != null);
+    }
 
     var desk = std.Io.Writer.fixed(&buf);
     try writeDesktopMimes(&desk);
