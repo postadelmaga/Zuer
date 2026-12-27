@@ -4,7 +4,7 @@
 //! (callback input), render worker e thread loader/prefetch — con i campi
 //! raggruppati in sotto-struct ESPLICITE per lock (`shared`/`nav`/`pf`, vedi i
 //! doc-comment dei tipi), più gli helper che appartengono allo stato stesso
-//! (`resetScroll`, `freeTextLines`, `rgbToRgba`) e quelli contesi tra gui.zig e
+//! (`resetScroll`, `freeTextLines`) e quelli contesi tra gui.zig e
 //! input.zig (`isPdfPath`, `minimalFrame`).
 
 const std = @import("std");
@@ -35,7 +35,7 @@ pub const Prefetched = struct {
     stage: ?loader_mod.GpuStage = null,
     /// Immagini: pixel già espansi in RGBA (calcolati fuori lock dal prefetch o
     /// parcheggiati alla navigazione), così il cache-hit è uno swap di puntatore
-    /// invece di una passata `rgbToRgba` sotto `shared.mutex`.
+    /// buffer RGBA32 preso in possesso dal decoder + mip preparate fuori lock.
     rgba: ?[]align(4) u8 = null,
     /// Catena mip dell'immagine (costruita fuori lock su `rgba`), pronta allo swap.
     mips: compose.MipChain = .{},
@@ -178,6 +178,9 @@ pub const GuiAppState = struct {
         static_rgba: []align(4) u8 = &.{},
         static_w: u32 = 0,
         static_h: u32 = 0,
+        /// Vero se `static_rgba` proviene da un'immagine con pixel trasparenti
+        /// (`ImageData.has_alpha`): abilita la composizione su sfondo e il tasto `v`.
+        static_has_alpha: bool = false,
         /// Larghezza di finestra per cui il documento testuale/tabella/markdown
         /// corrente è stato impaginato (`rasterizeText`): usata da `compose.textBlitGeom`
         /// e `compose.textScrollContentW` per tenere stabile il testo e non far
@@ -538,23 +541,6 @@ pub fn resetScroll(sc: *zscroll.Scroll) void {
     sc.offset = .{ 0, 0 };
     sc.vel = .{ 0, 0 };
     sc.unprocessed = .{ 0, 0 };
-}
-
-/// Espande un buffer RGB compatto (`w`×`h`×3) in RGBA opaco (alpha 255).
-/// Il chiamante possiede e libera lo slice restituito. Scrive un pixel per volta
-/// come word u32 (`r | g<<8 | b<<16 | 0xff<<24`, byte order R,G,B,A) invece di 4
-/// scritture byte: buffer allineato a 4 così la vista []u32 è valida.
-pub fn rgbToRgba(gpa: std.mem.Allocator, pixels: []const u8, w: u32, h: u32) ![]align(4) u8 {
-    const n: usize = @as(usize, w) * h;
-    const rgba = try gpa.alignedAlloc(u8, .@"4", n * 4);
-    const words: []u32 = @as([*]u32, @ptrCast(@alignCast(rgba.ptr)))[0..n];
-    for (0..n) |i| {
-        words[i] = @as(u32, pixels[i * 3 + 0]) |
-            (@as(u32, pixels[i * 3 + 1]) << 8) |
-            (@as(u32, pixels[i * 3 + 2]) << 16) |
-            (@as(u32, 0xff) << 24);
-    }
-    return rgba;
 }
 
 /// Libera il testo per-riga trattenuto per la selezione.

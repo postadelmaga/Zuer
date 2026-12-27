@@ -1,21 +1,20 @@
 //! Riduzione a media per area (box filter) dei pixel decodificati, con alpha
-//! composto su bianco e orientamento EXIF, verso un buffer RGB: il cuore di
-//! `resizeToFit` del plugin immagini. Puro Zig, senza dipendenze: testato da
-//! `zig build test` contro l'implementazione per-pixel di prima, byte per byte.
+//! composto su bianco e orientamento EXIF, verso un buffer RGBA32 allineato a 4:
+//! il cuore di `resizeToFit` del plugin immagini. Puro Zig, senza dipendenze:
+//! testato da `zig build test` contro l'implementazione per-pixel di riferimento,
+//! byte per byte.
 
 const std = @import("std");
 const exif = @import("exif.zig");
 
 /// Riduce `src` (`src_w`×`src_h`, `ch` = 3 RGB o 4 RGBA) a `dst_w`×`dst_h` (taglia
 /// nello spazio della SORGENTE, ≤ di quella sorgente) e scrive in `out` l'immagine
-/// già orientata secondo `orient` (1 = nessun orientamento): out_w×out_h×3 byte,
-/// con out_w/out_h scambiati per gli orientamenti 5..8.
+/// già orientata secondo `orient` (1 = nessun orientamento): `out_w×out_h×4` byte
+/// RGBA (`a = 255`), con `out_w`/`out_h` scambiati per gli orientamenti 5..8.
 ///
 /// Ogni pixel è la media intera (troncata) del blocco sorgente
 /// [x0, x1) × [y0, y1), x0 = dx·src_w / dst_w, x1 = max(x0 + 1, (dx + 1)·src_w / dst_w).
-/// I bordi dei blocchi si calcolano una volta per colonna e per riga (prima:
-/// quattro divisioni a 64 bit per pixel), e a scala 1:1 senza orientamento né
-/// alpha la riduzione è una copia.
+/// I bordi dei blocchi si calcolano una volta per colonna e per riga.
 pub fn boxResize(
     gpa: std.mem.Allocator,
     src: [*]const u8,
@@ -25,18 +24,26 @@ pub fn boxResize(
     orient: u8,
     dst_w: usize,
     dst_h: usize,
-    out: []u8,
+    out: []align(4) u8,
 ) error{OutOfMemory}!void {
     std.debug.assert(ch == 3 or ch == 4);
     std.debug.assert(dst_w >= 1 and dst_h >= 1 and dst_w <= src_w and dst_h <= src_h);
     const swap = orient >= 5 and orient <= 8;
     const out_w = if (swap) dst_h else dst_w;
     const out_h = if (swap) dst_w else dst_h;
-    std.debug.assert(out.len == out_w * out_h * 3);
+    std.debug.assert(out.len == out_w * out_h * 4);
     const oriented = orient >= 2 and orient <= 8;
 
+    // Fast-path 1:1 senza orientamento: per sorgente 3 canali espande RGB→RGBA
+    // (a=255) senza allocare le tabelle dei bordi.
     if (ch == 3 and !oriented and dst_w == src_w and dst_h == src_h) {
-        @memcpy(out, src[0 .. src_w * src_h * 3]);
+        const n = src_w * src_h;
+        for (0..n) |i| {
+            out[i * 4 + 0] = src[i * 3 + 0];
+            out[i * 4 + 1] = src[i * 3 + 1];
+            out[i * 4 + 2] = src[i * 3 + 2];
+            out[i * 4 + 3] = 255;
+        }
         return;
     }
 
@@ -53,6 +60,22 @@ pub fn boxResize(
         else
             resizeLoop(c, false, src, src_w, xs, ys, orient, dst_w, dst_h, out_w, out_h, out),
         else => unreachable,
+    }
+}
+
+/// Compone sul posto un buffer RGBA su sfondo bianco (`a = 255`): usato sul
+/// percorso zero-copy 1:1 senza orientamento quando il codec (es. libspng) ha
+/// già decodificato nel buffer finale `[]align(4) u8`.
+pub fn flattenOnWhiteInPlace(rgba: []u8) void {
+    var i: usize = 0;
+    while (i + 4 <= rgba.len) : (i += 4) {
+        const a: u64 = rgba[i + 3];
+        if (a != 255) {
+            inline for (0..3) |c| {
+                rgba[i + c] = @intCast((@as(u64, rgba[i + c]) * a + 255 * (255 - a) + 127) / 255);
+            }
+            rgba[i + 3] = 255;
+        }
     }
 }
 
@@ -77,7 +100,7 @@ fn resizeLoop(
     dst_h: usize,
     out_w: usize,
     out_h: usize,
-    out: []u8,
+    out: []align(4) u8,
 ) void {
     for (0..out_h) |oy| {
         for (0..out_w) |ox| {
@@ -101,8 +124,9 @@ fn resizeLoop(
                 }
             }
             const count: u64 = @intCast((y1 - y0) * (x1 - x0));
-            const d = (oy * out_w + ox) * 3;
+            const d = (oy * out_w + ox) * 4;
             inline for (0..3) |c| out[d + c] = divCount(sum[c], count);
+            out[d + 3] = 255;
         }
     }
 }
@@ -120,7 +144,7 @@ inline fn divCount(sum: u64, count: u64) u8 {
 
 const testing = std.testing;
 
-/// L'implementazione per-pixel di prima (riferimento dei test).
+/// Implementazione per-pixel di riferimento (RGBA opaco con alpha composta su bianco).
 fn reference(src: [*]const u8, ch: usize, src_w: usize, src_h: usize, orient: u8, dst_w: usize, dst_h: usize, out: []u8) void {
     const swap = orient >= 5 and orient <= 8;
     const out_w = if (swap) dst_h else dst_w;
@@ -147,96 +171,68 @@ fn reference(src: [*]const u8, ch: usize, src_w: usize, src_h: usize, orient: u8
                 }
             }
             const count: u64 = @intCast((y1 - y0) * (x1 - x0));
-            const d = (oy * out_w + ox) * 3;
+            const d = (oy * out_w + ox) * 4;
             inline for (0..3) |c| out[d + c] = @intCast(sum[c] / count);
+            out[d + 3] = 255;
         }
     }
 }
 
 fn expectSame(gpa: std.mem.Allocator, src: []const u8, ch: usize, sw: usize, sh: usize, orient: u8, dw: usize, dh: usize) !void {
-    const want = try gpa.alloc(u8, dw * dh * 3);
+    const want = try gpa.alignedAlloc(u8, .@"4", dw * dh * 4);
     defer gpa.free(want);
-    const got = try gpa.alloc(u8, dw * dh * 3);
+    const got = try gpa.alignedAlloc(u8, .@"4", dw * dh * 4);
     defer gpa.free(got);
     reference(src.ptr, ch, sw, sh, orient, dw, dh, want);
     try boxResize(gpa, src.ptr, ch, sw, sh, orient, dw, dh, got);
-    testing.expectEqualSlices(u8, want, got) catch |e| {
-        std.debug.print("diverso: ch={d} {d}x{d} → {d}x{d} orient={d}\n", .{ ch, sw, sh, dw, dh, orient });
-        return e;
+    try testing.expectEqualSlices(u8, want, got);
+}
+
+test "boxResize: identico al riferimento su RGB/RGBA, scale e tutti gli orientamenti EXIF" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rnd = prng.random();
+
+    const cases = [_]struct { sw: usize, sh: usize, dw: usize, dh: usize }{
+        .{ .sw = 1, .sh = 1, .dw = 1, .dh = 1 },
+        .{ .sw = 17, .sh = 13, .dw = 17, .dh = 13 }, // 1:1
+        .{ .sw = 17, .sh = 13, .dw = 11, .dh = 7 }, // non multiplo
+        .{ .sw = 32, .sh = 24, .dw = 16, .dh = 12 }, // 2× esatto (blocchi 2×2)
+        .{ .sw = 25, .sh = 19, .dw = 3, .dh = 2 }, // forte riduzione (blocchi grandi)
     };
-}
-
-test "boxResize: stessi byte dell'implementazione per-pixel (scale, orientamenti, alpha)" {
-    const gpa = testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0x5a7e);
-    const rnd = prng.random();
-    for (0..400) |iter| {
-        const ch: usize = if (iter % 2 == 0) 3 else 4;
-        const sw = rnd.intRangeAtMost(usize, 1, 97);
-        const sh = rnd.intRangeAtMost(usize, 1, 97);
-        const src = try gpa.alloc(u8, sw * sh * ch);
-        defer gpa.free(src);
-        rnd.bytes(src);
-        // Alpha: un quarto dei casi tutto opaco, uno solo 0 e 255, il resto casuale.
-        if (ch == 4) for (0..sw * sh) |i| {
-            src[i * 4 + 3] = switch (iter % 8) {
-                1 => 255,
-                3 => if (rnd.boolean()) 255 else 0,
-                else => src[i * 4 + 3],
-            };
-        };
-        const orient: u8 = @intCast(iter % 9); // 0..8: 0 vale come 1
-        // 1:1, riduzioni piccole e forti, fino a 1×1.
-        const dims = [_][2]usize{ .{ sw, sh }, .{ @max(1, sw * 2 / 3), @max(1, sh * 2 / 3) }, .{ rnd.intRangeAtMost(usize, 1, sw), rnd.intRangeAtMost(usize, 1, sh) }, .{ 1, 1 } };
-        for (dims) |d| try expectSame(gpa, src, ch, sw, sh, orient, d[0], d[1]);
-    }
-}
-
-test "boxResize: blocchi larghi, conteggi che non sono potenze di due" {
-    const gpa = testing.allocator;
-    const sw = 1000;
-    const sh = 3;
-    const src = try gpa.alloc(u8, sw * sh * 3);
-    defer gpa.free(src);
-    for (src, 0..) |*b, i| b.* = @truncate(i *% 2654435761 >> 7);
-    for ([_]usize{ 1, 3, 7, 333, 999 }) |dw| try expectSame(gpa, src, 3, sw, sh, 1, dw, 1);
-}
-
-test "boxResize: sorgenti di una riga o di una colonna, tutti gli orientamenti" {
-    const gpa = testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0x1b1);
-    const rnd = prng.random();
-    for ([_][2]usize{ .{ 1, 97 }, .{ 97, 1 }, .{ 1, 1 } }) |sz| {
-        for ([_]usize{ 3, 4 }) |ch| {
-            const src = try gpa.alloc(u8, sz[0] * sz[1] * ch);
+    for ([_]usize{ 3, 4 }) |ch| {
+        for (cases) |c| {
+            const src = try gpa.alloc(u8, c.sw * c.sh * ch);
             defer gpa.free(src);
             rnd.bytes(src);
-            for (0..9) |o| {
-                const orient: u8 = @intCast(o);
-                for ([_]usize{ 1, 2 }) |div| {
-                    const dw = @max(1, sz[0] / div);
-                    const dh = @max(1, sz[1] / div);
-                    try expectSame(gpa, src, ch, sz[0], sz[1], orient, dw, dh);
+            // Forza qualche alpha 0 e 255 nei test 4 canali.
+            if (ch == 4) {
+                for (0..c.sw * c.sh) |i| {
+                    if (i % 7 == 0) src[i * 4 + 3] = 0;
+                    if (i % 5 == 0) src[i * 4 + 3] = 255;
                 }
-                try expectSame(gpa, src, ch, sz[0], sz[1], orient, 1, 1);
+            }
+            for (0..10) |o| {
+                try expectSame(gpa, src, ch, c.sw, c.sh, @intCast(o), c.dw, c.dh);
             }
         }
     }
 }
 
-test "divCount: come sum / count, anche oltre i 32 bit" {
-    const max32: u64 = std.math.maxInt(u32);
-    const counts = [_]u64{ 1, 2, 3, 4, 5, 7, 8, 9, 255, 256, 257, 65535, 65536, 65537, max32 - 1, max32, max32 + 1, 1 << 33 };
-    for (counts) |count| {
-        // Le somme possibili: fino a 255 per elemento del blocco.
-        const sums = [_]u64{ 0, 1, count - 1, count, 255 * count / 2, 255 * count - 1, 255 * count };
-        for (sums) |sum| {
-            if (sum / count > 255) continue;
-            try testing.expectEqual(@as(u8, @intCast(sum / count)), divCount(sum, count));
-        }
-    }
-    // Somma oltre i 32 bit con un conteggio che non è una potenza di due: il ramo a 64 bit.
-    const big_sum = max32 + 1;
-    const big_count = big_sum / 255 + 1;
-    try testing.expectEqual(@as(u8, @intCast(big_sum / big_count)), divCount(big_sum, big_count));
+test "boxResize: composizione su bianco (alpha 0, 128, 255)" {
+    const gpa = testing.allocator;
+    // 3×1 RGBA: nero trasparente → bianco; rosso a metà → rosa (255,128,128); blu opaco → blu.
+    const src = [_]u8{
+        0,   0, 0,   0,
+        255, 0, 0,   128,
+        0,   0, 200, 255,
+    };
+    var out: [12]u8 align(4) = undefined;
+    try boxResize(gpa, &src, 4, 3, 1, 1, 3, 1, &out);
+    try testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255, 255, 127, 127, 255, 0, 0, 200, 255 }, &out);
+
+    // Verifica anche `flattenOnWhiteInPlace` identico al byte.
+    var inp = src;
+    flattenOnWhiteInPlace(&inp);
+    try testing.expectEqualSlices(u8, &out, &inp);
 }

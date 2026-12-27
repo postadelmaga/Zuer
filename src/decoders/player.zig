@@ -234,11 +234,11 @@ fn ensureAvRuntime() bool {
 pub const Frame = struct {
     width: usize,
     height: usize,
-    /// Pixel impacchettati, righe contigue senza padding. Formato secondo il player:
-    /// RGB24 (3 B/px) per il poster one-shot, di proprietà del chiamante; RGBA (4 B/px)
-    /// per il player live, che PRESTA il proprio `scratch` (valido fino al prossimo
-    /// `nextFrame`/`deinit`: da consumare subito, non liberare).
-    pixels: []u8,
+    /// Pixel RGBA32 allineati a 4, righe contigue senza padding. Per il poster
+    /// one-shot sono di proprietà del chiamante (`decoder.ImageData`); per il
+    /// player live `nextFrame` PRESTA il proprio `scratch` (valido fino al
+    /// prossimo `nextFrame`/`deinit`: da consumare subito, non liberare).
+    pixels: []align(4) u8,
     /// Timestamp di presentazione in secondi (0 se il container non lo fornisce).
     pts_s: f64 = 0,
 };
@@ -617,34 +617,28 @@ pub const Player = struct {
     last_out_pts: f64 = -1,
     resume_after_pts: f64 = -1,
 
-    // Formato di uscita e buffer di scaling. Il player live (`Player.open`) emette
-    // RGBA (il formato di presentazione) riusando `scratch`: niente malloc per-frame
-    // né passaggio scalare RGB→RGBA a valle. `nextFrame` restituisce allora un Frame
-    // che PRESTA `scratch`, valido fino alla chiamata successiva o a `deinit`. Il
-    // poster one-shot (`openEx(…, false)`/`firstVideoFrame`) resta invece su RGB24 di
-    // proprietà del chiamante (lo consuma `decoder.ImageData`, RGB 24-bit).
-    out_fmt: c_int = c.AV_PIX_FMT_RGB24,
-    out_bpp: usize = 3,
+    // Formato di uscita e buffer di scaling: sia il player live sia il poster
+    // one-shot (`firstVideoFrame` → `decoder.ImageData`) emettono RGBA32
+    // allineato a 4. Il player live (`Player.open`) riusa `scratch`.
+    out_fmt: c_int = c.AV_PIX_FMT_RGBA,
+    out_bpp: usize = 4,
     reuse: bool = false,
-    scratch: []u8 = &.{},
+    scratch: []align(4) u8 = &.{},
     scratch_gpa: ?std.mem.Allocator = null,
 
     pub fn open(path: [*:0]const u8) Error!Player {
         var p = try openEx(path, true);
-        // Player live: emette RGBA riusando il buffer di scaling.
-        p.out_fmt = c.AV_PIX_FMT_RGBA;
-        p.out_bpp = 4;
         p.reuse = true;
         return p;
     }
 
     /// Buffer di destinazione per `need` byte: con `reuse` cresce `scratch` solo se
     /// necessario e ne PRESTA una fetta; altrimenti alloca di proprietà del chiamante.
-    fn outBuf(self: *Player, need: usize, allocator: std.mem.Allocator) Error![]u8 {
-        if (!self.reuse) return allocator.alloc(u8, need) catch return Error.OutOfMemory;
+    fn outBuf(self: *Player, need: usize, allocator: std.mem.Allocator) Error![]align(4) u8 {
+        if (!self.reuse) return allocator.alignedAlloc(u8, .@"4", need) catch return Error.OutOfMemory;
         if (self.scratch.len < need) {
             self.scratch = if (self.scratch.len == 0)
-                allocator.alloc(u8, need) catch return Error.OutOfMemory
+                allocator.alignedAlloc(u8, .@"4", need) catch return Error.OutOfMemory
             else
                 allocator.realloc(self.scratch, need) catch return Error.OutOfMemory;
             self.scratch_gpa = allocator;

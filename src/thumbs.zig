@@ -225,7 +225,7 @@ const thumb_max: usize = 256;
 const ThumbPix = struct { rgba: []align(4) u8, w: u32, h: u32 };
 
 fn makeThumb(gpa: std.mem.Allocator, pixels: []const u8, sw: usize, sh: usize) ?ThumbPix {
-    if (sw == 0 or sh == 0 or pixels.len < sw * sh * 3) return null;
+    if (sw == 0 or sh == 0 or pixels.len < sw * sh * 4) return null;
     const fw: f32 = @floatFromInt(sw);
     const fh: f32 = @floatFromInt(sh);
     const fmax: f32 = @floatFromInt(thumb_max);
@@ -250,7 +250,7 @@ fn makeThumb(gpa: std.mem.Allocator, pixels: []const u8, sw: usize, sh: usize) ?
             while (sy < y1) : (sy += step_y) {
                 var sx = x0;
                 while (sx < x1) : (sx += step_x) {
-                    const o = (sy * sw + sx) * 3;
+                    const o = (sy * sw + sx) * 4;
                     r += pixels[o];
                     g += pixels[o + 1];
                     b += pixels[o + 2];

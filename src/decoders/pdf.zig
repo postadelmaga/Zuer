@@ -71,10 +71,10 @@ extern fn closedir(dirp: *DIR) c_int;
 /// dell'explorer), ma costa una frazione del rendering a 200 DPI.
 const coarse_scale = "1024";
 
-/// Tetto sui pixel di UNA pagina (era implicito nel limite di `readFileLibc`):
+/// Tetto sui pixel RGBA32 di UNA pagina (4/3 del vecchio tetto RGB24 da 256 MiB):
 /// un PDF ostile con un MediaBox assurdo non deve poter chiedere allocazioni
 /// senza fondo, né via pdftoppm né via un file di cache manomesso.
-const max_page_bytes: usize = 256 * 1024 * 1024;
+const max_page_bytes: usize = 350 * 1024 * 1024;
 
 pub fn decode(path: []const u8, io: std.Io, filename: []const u8, allocator: std.mem.Allocator) Decoded {
     return decodeTier(path, io, filename, allocator, false);
@@ -420,7 +420,7 @@ fn pageCacheKey(fkey: u64, flag: []const u8, value: []const u8, page: usize) u64
 const Page = struct {
     width: usize,
     height: usize,
-    pixels: []u8,
+    pixels: []align(4) u8,
     /// Conteggio pagine letto dalla cache su disco (0 = ignoto).
     pages: u32 = 0,
     /// true se i pixel vengono dalla cache: non vanno riscritti.
@@ -552,19 +552,35 @@ fn readPpmFile(gpa: std.mem.Allocator, path: [:0]const u8) ?Page {
     // Un PDF ostile può dichiarare un MediaBox enorme: dimensioni fuori da
     // ogni ragionevolezza vengono rifiutate prima di allocare.
     if (width == 0 or height == 0 or width > 20000 or height > 20000) return null;
-    const expected = width * height * 3;
-    if (expected > max_page_bytes) return null;
+    const expected_rgb = width * height * 3;
+    const expected_rgba = width * height * 4;
+    if (expected_rgba > max_page_bytes) return null;
 
-    const pixels = gpa.alloc(u8, expected) catch return null;
-    var filled = @min(expected, n - pos);
-    @memcpy(pixels[0..filled], head[pos .. pos + filled]);
-    while (filled < expected) {
-        const r = read(fd, pixels.ptr + filled, expected - filled);
+    // Leggiamo il P6 RGB in coda al buffer RGBA finale (`[n_px .. 4*n_px]`) e poi
+    // espandiamo in avanti RGB→RGBA (a=255) sullo STESSO buffer: zero seconda
+    // allocazione anche sul ripiego CLI `pdftoppm`.
+    const pixels = gpa.alignedAlloc(u8, .@"4", expected_rgba) catch return null;
+    const rgb_off = expected_rgba - expected_rgb;
+    var filled = @min(expected_rgb, n - pos);
+    @memcpy(pixels[rgb_off .. rgb_off + filled], head[pos .. pos + filled]);
+    while (filled < expected_rgb) {
+        const r = read(fd, pixels.ptr + rgb_off + filled, expected_rgb - filled);
         if (r <= 0) {
             gpa.free(pixels);
             return null;
         }
         filled += @intCast(r);
+    }
+    const n_px = width * height;
+    for (0..n_px) |i| {
+        const s = rgb_off + i * 3;
+        const r_b = pixels[s + 0];
+        const g_b = pixels[s + 1];
+        const b_b = pixels[s + 2];
+        pixels[i * 4 + 0] = r_b;
+        pixels[i * 4 + 1] = g_b;
+        pixels[i * 4 + 2] = b_b;
+        pixels[i * 4 + 3] = 255;
     }
     return .{ .width = width, .height = height, .pixels = pixels };
 }
@@ -615,7 +631,9 @@ fn ppmToken(bytes: []const u8, pos: *usize) ![]const u8 {
 /// su tutti e tre). Su Android resta spenta.
 const cache_enabled = builtin.abi != .android;
 
-const cache_magic = "ZPG1";
+// "ZPG2" = pixel RGBA32 (prima "ZPG1" era RGB24: le voci vecchie vengono
+// ignorate e rigenerate automaticamente).
+const cache_magic = "ZPG2";
 const cache_header_len = 16;
 
 /// Cap LRU di `~/.cache/zuer/pdf`: oltre questa soglia l'eviction
@@ -651,9 +669,9 @@ fn cacheRead(gpa: std.mem.Allocator, key: u64) ?Page {
     // 1×1: il PPM degenere di pdftoppm su una pagina troppo grande, salvato in
     // cache dalle versioni ≤ 1.0.0 (vedi renderPoppler): si ignora e si rifà.
     if (w == 0 or h == 0 or w > 20000 or h > 20000 or (w <= 1 and h <= 1)) return null;
-    const n = @as(usize, w) * h * 3;
+    const n = @as(usize, w) * h * 4;
     if (n > max_page_bytes) return null;
-    const buf = gpa.alloc(u8, n) catch return null;
+    const buf = gpa.alignedAlloc(u8, .@"4", n) catch return null;
     if (!dc.readExact(fd, buf, cache_header_len)) {
         gpa.free(buf);
         return null;
@@ -668,7 +686,7 @@ fn cacheRead(gpa: std.mem.Allocator, key: u64) ?Page {
 /// un'ottimizzazione, non deve mai far fallire il decode.
 fn cacheWrite(gpa: std.mem.Allocator, key: u64, p: Page, total_pages: usize) void {
     if (!cache_enabled) return;
-    if (p.pixels.len != p.width * p.height * 3) return;
+    if (p.pixels.len != p.width * p.height * 4) return;
     const dir = dc.cacheDir(gpa, "pdf") orelse return;
     defer gpa.free(dir);
     const path = std.fmt.allocPrintSentinel(gpa, "{s}/{x}.zpg", .{ dir, key }, 0) catch return;

@@ -31,7 +31,7 @@ pub const Scale = union(enum) {
     fit: u32,
 };
 
-pub const Raster = struct { width: usize, height: usize, pixels: []u8 };
+pub const Raster = struct { width: usize, height: usize, pixels: []align(4) u8 };
 
 const FPDF_DOCUMENT = *opaque {};
 const FPDF_PAGE = *opaque {};
@@ -49,8 +49,8 @@ const LibraryConfig = extern struct {
 const FPDF_ERR_PASSWORD: c_ulong = 4;
 const FPDF_ERR_SECURITY: c_ulong = 5;
 const FPDF_ANNOT: c_int = 0x01;
-const FPDF_REVERSE_BYTE_ORDER: c_int = 0x10; // RGB invece del BGR nativo di Windows
-const FPDFBitmap_BGR: c_int = 2; // 3 byte per pixel: con REVERSE_BYTE_ORDER è RGB
+const FPDF_REVERSE_BYTE_ORDER: c_int = 0x10; // RGBA invece del BGRA nativo di Windows
+const FPDFBitmap_BGRA: c_int = 4; // 4 byte per pixel: con REVERSE_BYTE_ORDER è RGBA
 
 // FPDF_CALLCONV è __stdcall su Win32, che su x86-64 coincide con la convenzione C.
 const Api = struct {
@@ -257,17 +257,20 @@ pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page: 
         return error.PdfPageTooLarge;
     const w: usize = @intFromFloat(wf);
     const h: usize = @intFromFloat(hf);
-    if (w * h * 3 > max_bytes) return error.PdfPageTooLarge;
+    const rgba_len = std.math.mul(usize, w * h, 4) catch return error.PdfPageTooLarge;
+    if (rgba_len > max_bytes) return error.PdfPageTooLarge;
 
-    // PDFium disegna DIRETTAMENTE nel buffer finale (RGB, stride w*3): nessuna
-    // bitmap di lavoro né conversione.
-    const rgb = try gpa.alloc(u8, w * h * 3);
-    errdefer gpa.free(rgb);
-    const bmp = a.FPDFBitmap_CreateEx(@intCast(w), @intCast(h), FPDFBitmap_BGR, rgb.ptr, @intCast(w * 3)) orelse
+    // PDFium disegna DIRETTAMENTE nel buffer finale RGBA32 allineato a 4
+    // (stride w*4): nessuna bitmap intermedia né conversione RGB→RGBA.
+    const rgba = try gpa.alignedAlloc(u8, .@"4", rgba_len);
+    errdefer gpa.free(rgba);
+    const bmp = a.FPDFBitmap_CreateEx(@intCast(w), @intCast(h), FPDFBitmap_BGRA, rgba.ptr, @intCast(w * 4)) orelse
         return error.PdfRenderFailed;
     defer a.FPDFBitmap_Destroy(bmp);
-    // Fondo bianco: la pagina PDF è trasparente dove non disegna nulla.
+    // Fondo bianco opaco: la pagina PDF è trasparente dove non disegna nulla.
     _ = a.FPDFBitmap_FillRect(bmp, 0, 0, @intCast(w), @intCast(h), 0xFFFFFFFF);
     a.FPDF_RenderPageBitmap(bmp, pg, 0, 0, @intCast(w), @intCast(h), 0, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER);
-    return .{ .width = w, .height = h, .pixels = rgb };
+    // Garantisce A = 255 anche su pagine con blend mode insoliti.
+    for (0..w * h) |i| rgba[i * 4 + 3] = 255;
+    return .{ .width = w, .height = h, .pixels = rgba };
 }

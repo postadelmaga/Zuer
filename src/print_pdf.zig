@@ -31,7 +31,7 @@ pub fn build(gpa: std.mem.Allocator, content: *const decoder_mod.Decoded, name_i
     switch (content.*) {
         .image => |img| {
             const rot = try rotate(gpa, img.pixels, img.width, img.height, rotation);
-            defer if (rot.owned) gpa.free(rot.px);
+            defer gpa.free(rot.px);
             const landscape = rot.w > rot.h;
             const pw = if (landscape) pdf_writer.a4_h else pdf_writer.a4_w;
             const ph = if (landscape) pdf_writer.a4_w else pdf_writer.a4_h;
@@ -424,32 +424,44 @@ fn textRun(arena: std.mem.Allocator, cs: *std.ArrayList(u8), pm: *PrintMeasurer,
     try cs.appendSlice(arena, "> Tj\n");
 }
 
-const Rotated = struct { px: []const u8, w: usize, h: usize, owned: bool };
+const Rotated = struct { px: []u8, w: usize, h: usize };
 
-/// Ruota un'immagine RGB di `quarters` quarti di giro orari.
+/// Converte un'immagine RGBA32 in RGB24 composto su bianco (per lo stream
+/// `/DeviceRGB` del PDF) e la ruota di `quarters` quarti di giro orari.
 fn rotate(gpa: std.mem.Allocator, px: []const u8, w: usize, h: usize, quarters: u2) !Rotated {
-    if (quarters == 0) return .{ .px = px, .w = w, .h = h, .owned = false };
     const out = try gpa.alloc(u8, w * h * 3);
-    const nw = if (quarters == 2) w else h;
-    const nh = if (quarters == 2) h else w;
+    const nw = if (quarters == 0 or quarters == 2) w else h;
+    const nh = if (quarters == 0 or quarters == 2) h else w;
     for (0..h) |y| for (0..w) |x| {
         const d: [2]usize = switch (quarters) {
+            0 => .{ x, y },
             1 => .{ h - 1 - y, x },
             2 => .{ w - 1 - x, h - 1 - y },
             3 => .{ y, w - 1 - x },
-            0 => unreachable,
         };
-        const si = (y * w + x) * 3;
+        const si = (y * w + x) * 4;
         const di = (d[1] * nw + d[0]) * 3;
-        @memcpy(out[di..][0..3], px[si..][0..3]);
+        const a: u32 = px[si + 3];
+        if (a == 255) {
+            out[di + 0] = px[si + 0];
+            out[di + 1] = px[si + 1];
+            out[di + 2] = px[si + 2];
+        } else {
+            out[di + 0] = @intCast((@as(u32, px[si + 0]) * a + 255 * (255 - a) + 127) / 255);
+            out[di + 1] = @intCast((@as(u32, px[si + 1]) * a + 255 * (255 - a) + 127) / 255);
+            out[di + 2] = @intCast((@as(u32, px[si + 2]) * a + 255 * (255 - a) + 127) / 255);
+        }
     };
-    return .{ .px = out, .w = nw, .h = nh, .owned = true };
+    return .{ .px = out, .w = nw, .h = nh };
 }
 
 test "rotate: quarti di giro" {
     const gpa = std.testing.allocator;
-    // 2×1: A B  →  orario: colonna A sopra B.
-    const px = [_]u8{ 1, 1, 1, 2, 2, 2 };
+    // 2×1 RGBA: A B  →  orario: colonna A sopra B.
+    const px = [_]u8{ 1, 1, 1, 255, 2, 2, 2, 255 };
+    const r0 = try rotate(gpa, &px, 2, 1, 0);
+    defer gpa.free(r0.px);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 2, 2, 2 }, r0.px);
     const r1 = try rotate(gpa, &px, 2, 1, 1);
     defer gpa.free(r1.px);
     try std.testing.expectEqual(@as(usize, 1), r1.w);
@@ -517,8 +529,9 @@ test "markdown annidato oltre la larghezza della pagina" {
 
 test "immagine larga: A4 orizzontale" {
     const gpa = std.testing.allocator;
-    const px = try gpa.alloc(u8, 40 * 10 * 3);
+    const px = try gpa.alignedAlloc(u8, .@"4", 40 * 10 * 4);
     @memset(px, 128);
+    for (0..40 * 10) |i| px[i * 4 + 3] = 255;
     px[0] = 255;
     const img: decoder_mod.Decoded = .{ .image = .{ .width = 40, .height = 10, .pixels = px, .name = "x" } };
     defer gpa.free(px);

@@ -29,7 +29,6 @@ const max_tabs = compose.max_tabs;
 const gui_state_mod = @import("gui_state.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
 const freeTextLines = gui_state_mod.freeTextLines;
-const rgbToRgba = gui_state_mod.rgbToRgba;
 // Navigazione/caricamento latest-wins (navigate/applyDecoded/loadWorker/prefetch).
 const nav = @import("nav.zig");
 // Callback input zrame (tastiera/rotella/mouse) + comandi di vista.
@@ -141,7 +140,8 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) void {
             defer img.deinit(state.gpa);
             tb_local.w = @intCast(img.width);
             tb_local.h = @intCast(img.height);
-            tb_local.rgba = rgbToRgba(state.gpa, img.pixels, tb_local.w, tb_local.h) catch &.{};
+            tb_local.rgba = @constCast(img.pixels);
+            img.pixels = &.{};
             tb_local.count = if (tb_local.rgba.len > 0) @min(wb.sheets.len, max_tabs) else 0;
         } else |_| {}
     }

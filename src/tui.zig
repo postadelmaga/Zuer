@@ -782,7 +782,7 @@ pub const TuiSink = struct {
                     const out_h = @as(f32, @floatFromInt(img.height)) * scale;
                     const cell_cols = @max(1, @as(usize, @intFromFloat(out_w / @as(f32, @floatFromInt(size.cell_w)))));
                     const cell_rows = @max(1, @as(usize, @intFromFloat(out_h / @as(f32, @floatFromInt(size.cell_h)))));
-                    try kittyTransmit(writer, img.pixels, img.width, img.height, 24, cell_cols, cell_rows);
+                    try kittyTransmit(writer, img.pixels, img.width, img.height, 32, cell_cols, cell_rows);
                     self.kitty_image_shown = true;
                     return;
                 }
@@ -815,15 +815,15 @@ pub const TuiSink = struct {
                 const src_x = @min(img.width - 1, @as(usize, @intFromFloat(@round(@as(f32, @floatFromInt(x)) / scale))));
                 const src_y1 = @min(img.height - 1, @as(usize, @intFromFloat(@round(@as(f32, @floatFromInt(y)) / scale))));
 
-                const r1 = img.pixels[(src_y1 * img.width + src_x) * 3 + 0];
-                const g1 = img.pixels[(src_y1 * img.width + src_x) * 3 + 1];
-                const b1 = img.pixels[(src_y1 * img.width + src_x) * 3 + 2];
+                const r1 = img.pixels[(src_y1 * img.width + src_x) * 4 + 0];
+                const g1 = img.pixels[(src_y1 * img.width + src_x) * 4 + 1];
+                const b1 = img.pixels[(src_y1 * img.width + src_x) * 4 + 2];
 
                 if (y + 1 < render_h) {
                     const src_y2 = @min(img.height - 1, @as(usize, @intFromFloat(@round(@as(f32, @floatFromInt(y + 1)) / scale))));
-                    const r2 = img.pixels[(src_y2 * img.width + src_x) * 3 + 0];
-                    const g2 = img.pixels[(src_y2 * img.width + src_x) * 3 + 1];
-                    const b2 = img.pixels[(src_y2 * img.width + src_x) * 3 + 2];
+                    const r2 = img.pixels[(src_y2 * img.width + src_x) * 4 + 0];
+                    const g2 = img.pixels[(src_y2 * img.width + src_x) * 4 + 1];
+                    const b2 = img.pixels[(src_y2 * img.width + src_x) * 4 + 2];
 
                     try writer.print("\x1B[48;2;{d};{d};{d}m\x1B[38;2;{d};{d};{d}m▄", .{ r1, g1, b1, r2, g2, b2 });
                 } else {

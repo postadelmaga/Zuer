@@ -817,7 +817,7 @@ fn paint(gpa: std.mem.Allocator, raster: *glyph.Raster, rows: []const Row, name:
     const n_rows: usize = @max(rows.len, 1);
     const height: usize = @as(usize, @intCast(2 * pad_y)) + n_rows * @as(usize, @intCast(line_h));
 
-    const pixels = try gpa.alloc(u8, width * height * 3);
+    const pixels = try gpa.alignedAlloc(u8, .@"4", width * height * 4);
     errdefer gpa.free(pixels);
     fillBackground(pixels, bg_color);
 
@@ -851,10 +851,11 @@ fn paint(gpa: std.mem.Allocator, raster: *glyph.Raster, rows: []const Row, name:
 
 fn fillBackground(pixels: []u8, color: Rgb) void {
     var i: usize = 0;
-    while (i + 3 <= pixels.len) : (i += 3) {
+    while (i + 4 <= pixels.len) : (i += 4) {
         pixels[i + 0] = color.r;
         pixels[i + 1] = color.g;
         pixels[i + 2] = color.b;
+        pixels[i + 3] = 255;
     }
 }
 
@@ -876,12 +877,13 @@ fn fillRect(pixels: []u8, w: usize, h: usize, x0: i32, y0: i32, x1: i32, y1: i32
     const xb: i32 = @min(x1, @as(i32, @intCast(w)));
     while (y < ymax) : (y += 1) {
         var x: i32 = xa;
-        const base = @as(usize, @intCast(y)) * w * 3;
+        const base = @as(usize, @intCast(y)) * w * 4;
         while (x < xb) : (x += 1) {
-            const idx = base + @as(usize, @intCast(x)) * 3;
+            const idx = base + @as(usize, @intCast(x)) * 4;
             pixels[idx + 0] = color.r;
             pixels[idx + 1] = color.g;
             pixels[idx + 2] = color.b;
+            pixels[idx + 3] = 255;
         }
     }
 }
@@ -1029,7 +1031,7 @@ fn paintTable(gpa: std.mem.Allocator, raster: *glyph.Raster, c: decoder_mod.CsvD
     if (ncols == 0) {
         const width: usize = @max(opts.width, 2 * @as(usize, @intCast(pad_x)) + 1);
         const height: usize = @intCast(2 * pad_y + row_h);
-        const pixels = try gpa.alloc(u8, width * height * 3);
+        const pixels = try gpa.alignedAlloc(u8, .@"4", width * height * 4);
         errdefer gpa.free(pixels);
         fillBackground(pixels, table_bg);
         try drawText(raster, pixels, @intCast(width), @intCast(height), pad_x, pad_y + ascent, .regular, "(tabella vuota)", fg, @intCast(width));
@@ -1052,7 +1054,7 @@ fn paintTable(gpa: std.mem.Allocator, raster: *glyph.Raster, c: decoder_mod.CsvD
     const w_i: i32 = @intCast(width);
     const h_i: i32 = @intCast(height);
 
-    const pixels = try gpa.alloc(u8, width * height * 3);
+    const pixels = try gpa.alignedAlloc(u8, .@"4", width * height * 4);
     errdefer gpa.free(pixels);
     fillBackground(pixels, table_bg);
 
@@ -1116,7 +1118,7 @@ pub fn renderTabBar(gpa: std.mem.Allocator, cache: *glyph.RasterCache, sheets: [
     const h: usize = @intCast(tab_bar_h);
     const w_i: i32 = @intCast(w);
 
-    const pixels = try gpa.alloc(u8, w * h * 3);
+    const pixels = try gpa.alignedAlloc(u8, .@"4", w * h * 4);
     errdefer gpa.free(pixels);
     fillBackground(pixels, c_tab_bar_bg);
 

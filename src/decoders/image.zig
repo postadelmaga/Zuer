@@ -335,6 +335,16 @@ fn decodeSystem(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
         return .{ .img = try finishC(rc, px, w, h, filename, max_dim, allocator), .color_managed = already_srgb != 0 };
     } else if (comptime is_macos) {
         const r = try imageio.decode(allocator, file_bytes, max_dim, max_source_pixels);
+        if (r.width <= max_dim and r.height <= max_dim) {
+            errdefer allocator.free(r.rgba);
+            return .{ .img = .{
+                .width = r.width,
+                .height = r.height,
+                .pixels = r.rgba,
+                .name = try allocator.dupe(u8, filename),
+                .has_alpha = false,
+            }, .color_managed = true };
+        }
         defer allocator.free(r.rgba);
         return .{ .img = try resizeToFit(r.rgba.ptr, 4, r.width, r.height, 1, filename, max_dim, allocator), .color_managed = true };
     } else return error.UnsupportedImageFormat;
@@ -344,12 +354,36 @@ fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
     if (file_bytes.len == 0 or file_bytes.len > std.math.maxInt(c_int)) return error.UnsupportedImageFormat;
 
     // Fast-path runtime (dlopen su Linux): TurboJPEG con IDCT scale-on-decode e
-    // libspng SIMD. Se la libreria manca o rifiuta il file si ripiega su stb_image.
+    // libspng SIMD. Quando le dimensioni stanno già entro `max_dim` e non c'è
+    // rotazione EXIF, cedono direttamente il proprio buffer `[]align(4) u8` RGBA
+    // senza alcuna copia intermedia.
     if (try fast.decodeJpeg(allocator, file_bytes, max_dim, max_source_pixels)) |raw| {
+        const orient = exif.orientation(file_bytes);
+        if (orient <= 1 and raw.width <= max_dim and raw.height <= max_dim) {
+            errdefer allocator.free(raw.pixels);
+            return .{
+                .width = raw.width,
+                .height = raw.height,
+                .pixels = raw.pixels,
+                .name = try allocator.dupe(u8, filename),
+                .has_alpha = false,
+            };
+        }
         defer allocator.free(raw.pixels);
-        return resizeToFit(raw.pixels.ptr, raw.channels, raw.width, raw.height, exif.orientation(file_bytes), filename, max_dim, allocator);
+        return resizeToFit(raw.pixels.ptr, raw.channels, raw.width, raw.height, orient, filename, max_dim, allocator);
     }
     if (try fast.decodePng(allocator, file_bytes, max_source_pixels)) |raw| {
+        if (raw.width <= max_dim and raw.height <= max_dim) {
+            errdefer allocator.free(raw.pixels);
+            if (raw.has_alpha) fit.flattenOnWhiteInPlace(raw.pixels);
+            return .{
+                .width = raw.width,
+                .height = raw.height,
+                .pixels = raw.pixels,
+                .name = try allocator.dupe(u8, filename),
+                .has_alpha = false,
+            };
+        }
         defer allocator.free(raw.pixels);
         return resizeToFit(raw.pixels.ptr, raw.channels, raw.width, raw.height, 1, filename, max_dim, allocator);
     }
@@ -494,7 +528,7 @@ fn resizeToFit(src: [*]const u8, ch: usize, src_w: usize, src_h: usize, orient: 
 
     const name = try allocator.dupe(u8, filename);
     errdefer allocator.free(name);
-    const pixels = try allocator.alloc(u8, dst_w * dst_h * 3);
+    const pixels = try allocator.alignedAlloc(u8, .@"4", dst_w * dst_h * 4);
     errdefer allocator.free(pixels);
     try fit.boxResize(allocator, src, ch, src_w, src_h, orient, dst_w, dst_h, pixels);
 
@@ -503,6 +537,7 @@ fn resizeToFit(src: [*]const u8, ch: usize, src_w: usize, src_h: usize, orient: 
         .height = out_h,
         .pixels = pixels,
         .name = name,
+        .has_alpha = false,
     };
 }
 
@@ -631,20 +666,30 @@ fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const 
     const name = try allocator.dupe(u8, filename);
     errdefer allocator.free(name);
 
-    const pixels = if (hdr_cicp) |c| blk: {
+    const out = try allocator.alignedAlloc(u8, .@"4", width * height * 4);
+    errdefer allocator.free(out);
+    if (hdr_cicp) |c| {
         const hdr = try allocator.create(icc.HdrTransform);
         defer allocator.destroy(hdr);
         if (!hdr.init(c)) return error.InvalidImageMetadata;
-        const out = try allocator.alloc(u8, width * height * 3);
         hdr.apply16BeTo8(convert_result.stdout[pos .. pos + expected_bytes], out);
-        break :blk out;
-    } else try allocator.dupe(u8, convert_result.stdout[pos .. pos + expected_bytes]);
+    } else {
+        const src = convert_result.stdout[pos .. pos + expected_bytes];
+        const n = width * height;
+        for (0..n) |i| {
+            out[i * 4 + 0] = src[i * 3 + 0];
+            out[i * 4 + 1] = src[i * 3 + 1];
+            out[i * 4 + 2] = src[i * 3 + 2];
+            out[i * 4 + 3] = 255;
+        }
+    }
 
     return .{
         .width = width,
         .height = height,
-        .pixels = pixels,
+        .pixels = out,
         .name = name,
+        .has_alpha = false,
     };
 }
 

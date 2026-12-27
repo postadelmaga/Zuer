@@ -19,18 +19,16 @@
 
 void zuer_img_free(void *p) { free(p); }
 
-/* Decodifica direttamente in un buffer malloc (niente copia: un 4K RGBA sono
- * 33 MB): RGB se il bitstream non ha alfa, RGBA altrimenti. */
-static int webp_into(const uint8_t *data, size_t len, int has_alpha, int w, int h, unsigned char **out, int *ch) {
-    int c = has_alpha ? 4 : 3;
-    size_t stride = (size_t)w * c, n = stride * (size_t)h;
+/* Decodifica direttamente in RGBA32 (buffer malloc): per bitstream opachi
+ * libwebp scrive A=255. */
+static int webp_into(const uint8_t *data, size_t len, int w, int h, unsigned char **out, int *ch) {
+    size_t stride = (size_t)w * 4, n = stride * (size_t)h;
     unsigned char *buf = (unsigned char *)malloc(n);
     if (!buf) return -2;
-    uint8_t *r = has_alpha ? WebPDecodeRGBAInto(data, len, buf, n, (int)stride)
-                           : WebPDecodeRGBInto(data, len, buf, n, (int)stride);
+    uint8_t *r = WebPDecodeRGBAInto(data, len, buf, n, (int)stride);
     if (!r) { free(buf); return -1; }
     *out = buf;
-    *ch = c;
+    *ch = 4;
     return 0;
 }
 
@@ -42,7 +40,7 @@ int zuer_webp_decode(const uint8_t *data, size_t len, int max_pixels, unsigned c
     if (!f.has_animation) {
         *w = f.width;
         *h = f.height;
-        return webp_into(data, len, f.has_alpha, f.width, f.height, out, ch);
+        return webp_into(data, len, f.width, f.height, out, ch);
     }
     /* Animato: il primo fotogramma, come per le GIF. */
     WebPData wd = { data, len };
@@ -56,7 +54,7 @@ int zuer_webp_decode(const uint8_t *data, size_t len, int max_pixels, unsigned c
             ff.width > 0 && ff.height > 0 && (int64_t)ff.width * ff.height <= max_pixels) {
             *w = ff.width;
             *h = ff.height;
-            rc = webp_into(it.fragment.bytes, it.fragment.size, 1, ff.width, ff.height, out, ch);
+            rc = webp_into(it.fragment.bytes, it.fragment.size, ff.width, ff.height, out, ch);
         }
         WebPDemuxReleaseIterator(&it);
     }

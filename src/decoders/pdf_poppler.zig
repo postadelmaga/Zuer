@@ -11,7 +11,7 @@ pub const Stamp = doc_cache_mod.Stamp;
 const enabled = builtin.os.tag == .linux and builtin.abi != .android;
 
 pub const Scale = union(enum) { dpi: u32, fit: u32 };
-pub const Rendered = struct { width: usize, height: usize, pixels: []u8, total_pages: usize };
+pub const Rendered = struct { width: usize, height: usize, pixels: []align(4) u8, total_pages: usize };
 
 const GError = extern struct {
     domain: u32,
@@ -212,8 +212,8 @@ pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page_1
         return error.PdfPageTooLarge;
     const w: usize = @intFromFloat(w_f);
     const h: usize = @intFromFloat(h_f);
-    const rgb_len = std.math.mul(usize, w * h, 3) catch return error.PdfPageTooLarge;
-    if (rgb_len > max_bytes) return error.PdfPageTooLarge;
+    const rgba_len = std.math.mul(usize, w * h, 4) catch return error.PdfPageTooLarge;
+    if (rgba_len > max_bytes) return error.PdfPageTooLarge;
 
     const surf = api.cairoSurfaceCreate(CAIRO_FORMAT_RGB24, @intCast(w), @intCast(h)) orelse return error.OutOfMemory;
     defer api.cairoSurfaceDestroy(surf);
@@ -232,17 +232,19 @@ pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page_1
     if (stride_c < @as(c_int, @intCast(w * 4))) return error.PdfToPpmFailed;
     const stride: usize = @intCast(stride_c);
 
-    const rgb = try gpa.alloc(u8, w * h * 3);
-    errdefer gpa.free(rgb);
+    const rgba = try gpa.alignedAlloc(u8, .@"4", rgba_len);
+    errdefer gpa.free(rgba);
     // CAIRO_FORMAT_RGB24 su little-endian: word u32 = 0x00RRGGBB → byte [B, G, R, X].
+    // Convertiamo direttamente in RGBA32 [R, G, B, 255] allineato a 4.
     for (0..h) |y| {
         const srow = data + y * stride;
-        const drow = rgb[y * w * 3 ..][0 .. w * 3];
+        const drow = rgba[y * w * 4 ..][0 .. w * 4];
         for (0..w) |x| {
-            drow[x * 3 + 0] = srow[x * 4 + 2];
-            drow[x * 3 + 1] = srow[x * 4 + 1];
-            drow[x * 3 + 2] = srow[x * 4 + 0];
+            drow[x * 4 + 0] = srow[x * 4 + 2];
+            drow[x * 4 + 1] = srow[x * 4 + 1];
+            drow[x * 4 + 2] = srow[x * 4 + 0];
+            drow[x * 4 + 3] = 255;
         }
     }
-    return .{ .width = w, .height = h, .pixels = rgb, .total_pages = total };
+    return .{ .width = w, .height = h, .pixels = rgba, .total_pages = total };
 }

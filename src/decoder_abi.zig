@@ -175,16 +175,23 @@ pub const MeshData = struct {
 pub const ImageData = struct {
     width: usize,
     height: usize,
-    pixels: []const u8, // RGB 24-bit
+    /// Pixel RGBA 32-bit NON premoltiplicati (byte R, G, B, A), allineati a 4
+    /// nel tipo così `SafeAllocator` vede lo stesso allineamento tra allocazione
+    /// nel plugin e `free` nell'host (o dopo il trasferimento a `static_rgba`).
+    pixels: []align(4) const u8,
     name: []const u8,
     // Numero totale di pagine del documento sorgente (PDF e simili), in forma
     // STRUTTURATA: la GUI lo usa per la navigazione PgUp/PgDown invece di
     // parsare la label di presentazione ("(pagina N di M)", fragile perché
     // legata a formato/lingua). 0 = non paginato / sconosciuto.
     total_pages: u32 = 0,
+    /// Vero se l'immagine contiene pixel trasparenti/semitrasparenti (alpha < 255).
+    /// JPEG, PDF e poster video lasciano `false` così il compositore resta sul
+    /// percorso opaco veloce senza alcun costo extra.
+    has_alpha: bool = false,
 
     pub fn deinit(self: *ImageData, allocator: std.mem.Allocator) void {
-        allocator.free(self.pixels);
+        if (self.pixels.len > 0) allocator.free(self.pixels);
         allocator.free(self.name);
     }
 };
@@ -314,9 +321,10 @@ pub const Decoded = union(enum) {
                         .image = .{
                             .width = i.width,
                             .height = i.height,
-                            .pixels = SliceC.fromSlice(i.pixels),
+                            .pixels = Slice4C.fromSlice(i.pixels),
                             .name = SliceC.fromSlice(i.name),
                             .total_pages = i.total_pages,
+                            .has_alpha = i.has_alpha,
                         },
                     },
                 };
@@ -543,6 +551,22 @@ pub const SliceC = extern struct {
     }
 };
 
+/// Come `SliceC` ma con allineamento a 4 byte preservato nel tipo attraverso il
+/// confine C-ABI (usato da `ImageDataC.pixels` RGBA32).
+pub const Slice4C = extern struct {
+    ptr: [*]align(4) const u8,
+    len: usize,
+
+    const empty_buf: [0]u8 align(4) = .{};
+
+    pub fn fromSlice(slice: []align(4) const u8) Slice4C {
+        return .{ .ptr = if (slice.len == 0) &empty_buf else slice.ptr, .len = slice.len };
+    }
+    pub fn toSlice(self: Slice4C) []align(4) const u8 {
+        return if (self.len == 0) &.{} else self.ptr[0..self.len];
+    }
+};
+
 pub const RowC = extern struct {
     ptr: [*]const SliceC,
     len: usize,
@@ -609,12 +633,12 @@ pub const MeshDataC = extern struct {
 pub const ImageDataC = extern struct {
     width: usize,
     height: usize,
-    pixels: SliceC,
+    pixels: Slice4C,
     name: SliceC,
-    // Pagine totali del documento (0 = non paginato/sconosciuto). In CODA alla
-    // struct: gli offset dei campi preesistenti non cambiano. Il layout resta
-    // comunque una modifica ABI (dimensione della struct) → abi_version bumpata.
+    // Pagine totali del documento (0 = non paginato/sconosciuto).
     total_pages: u32 = 0,
+    /// Vero se l'immagine contiene pixel con alpha < 255.
+    has_alpha: bool = false,
 };
 
 pub const DecodedTag = enum(u32) {
@@ -733,6 +757,7 @@ pub const DecodedC = extern struct {
                         .pixels = i.pixels.toSlice(),
                         .name = i.name.toSlice(),
                         .total_pages = i.total_pages,
+                        .has_alpha = i.has_alpha,
                     },
                 };
             },
@@ -778,7 +803,7 @@ pub const DecodedC = extern struct {
             },
             .image => {
                 const i = self.payload.image;
-                allocator.free(i.pixels.toSlice());
+                if (i.pixels.len > 0) allocator.free(i.pixels.toSlice());
                 allocator.free(i.name.toSlice());
             },
         }
@@ -815,7 +840,10 @@ pub fn pluginError(allocator: std.mem.Allocator, comptime fmt: []const u8, args:
 /// v7: `zuer_release_cache` riceve `wait: bool` (false = rilascio non bloccante
 ///     durante la navigazione, true = attesa effettiva e join del reaper prima
 ///     del `dlclose`).
-pub const abi_contract: u32 = 7;
+/// v8: `ImageData.pixels` / `ImageDataC.pixels` passano da RGB24 (`[]const u8`)
+///     a RGBA32 non premoltiplicato allineato a 4 (`[]align(4) const u8` /
+///     `Slice4C`) con campo esplicito `has_alpha: bool`.
+pub const abi_contract: u32 = 8;
 
 /// Versione effettiva confrontata al caricamento: `abi_contract` + versione di
 /// Zig + layout dei tipi std che attraversano il confine (`io_ptr` e
@@ -1143,9 +1171,10 @@ fn sampleDecodedForTest(a: std.mem.Allocator, kind: u8) !Decoded {
         else => return .{ .image = .{
             .width = 2,
             .height = 1,
-            .pixels = try a.alloc(u8, 6),
+            .pixels = try a.alignedAlloc(u8, .@"4", 8),
             .name = try a.dupe(u8, "foto.png"),
             .total_pages = 7,
+            .has_alpha = true,
         } },
     }
 }
@@ -1180,7 +1209,10 @@ test "convertitori ABI: andata e ritorno senza perdere nulla" {
                 try std.testing.expectEqual(m.submeshes[0].tex_pixels.ptr, m.submeshes[1].tex_pixels.ptr);
                 try std.testing.expectEqual(@as(usize, 16), m.submeshes[1].nrm_tex_pixels.len);
             } else try std.testing.expectEqual(@as(usize, 0), m.submeshes.len),
-            .image => |i| try std.testing.expectEqual(@as(u32, 7), i.total_pages),
+            .image => |i| {
+                try std.testing.expectEqual(@as(u32, 7), i.total_pages);
+                try std.testing.expect(i.has_alpha);
+            },
             else => {},
         }
     }

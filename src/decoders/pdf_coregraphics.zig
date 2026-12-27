@@ -21,7 +21,7 @@ pub const Scale = union(enum) {
     fit: u32,
 };
 
-pub const Raster = struct { width: usize, height: usize, pixels: []u8 };
+pub const Raster = struct { width: usize, height: usize, pixels: []align(4) u8 };
 
 const CFTypeRef = ?*anyopaque;
 const CGFloat = f64;
@@ -173,15 +173,17 @@ pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page: 
         return error.PdfPageTooLarge;
     const w: usize = @intFromFloat(wf);
     const h: usize = @intFromFloat(hf);
-    if (w * h * 3 > max_bytes) return error.PdfPageTooLarge;
+    const rgba_len = std.math.mul(usize, w * h, 4) catch return error.PdfPageTooLarge;
+    if (rgba_len > max_bytes) return error.PdfPageTooLarge;
 
-    // Bitmap RGBX di lavoro, poi compattata in RGB nel buffer finale.
+    // Disegna direttamente nel buffer RGBA32 finale (`kCGImageAlphaNoneSkipLast`
+    // su sfondo bianco opaco → nessuna premoltiplicazione né secondo buffer).
     const stride = w * 4;
-    const rgbx = try gpa.alloc(u8, stride * h);
-    defer gpa.free(rgbx);
+    const rgba = try gpa.alignedAlloc(u8, .@"4", rgba_len);
+    errdefer gpa.free(rgba);
     const cs = a.CGColorSpaceCreateDeviceRGB() orelse return error.PdfRenderFailed;
     defer a.CGColorSpaceRelease(cs);
-    const ctx = a.CGBitmapContextCreate(rgbx.ptr, w, h, 8, stride, cs, kCGImageAlphaNoneSkipLast) orelse
+    const ctx = a.CGBitmapContextCreate(rgba.ptr, w, h, 8, stride, cs, kCGImageAlphaNoneSkipLast) orelse
         return error.PdfRenderFailed;
     defer a.CGContextRelease(ctx);
 
@@ -212,12 +214,7 @@ pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page: 
     a.CGContextTranslateCTM(ctx, -box.origin.x, -box.origin.y);
     a.CGContextDrawPDFPage(ctx, pg);
 
-    // La riga 0 del buffer di un bitmap context è il bordo SUPERIORE dell'immagine.
-    const rgb = try gpa.alloc(u8, w * h * 3);
-    for (0..w * h) |i| {
-        rgb[i * 3 + 0] = rgbx[i * 4 + 0];
-        rgb[i * 3 + 1] = rgbx[i * 4 + 1];
-        rgb[i * 3 + 2] = rgbx[i * 4 + 2];
-    }
-    return .{ .width = w, .height = h, .pixels = rgb };
+    // `NoneSkipLast` lascia il 4° byte indefinito: garantiamo A = 255 sul posto.
+    for (0..w * h) |i| rgba[i * 4 + 3] = 255;
+    return .{ .width = w, .height = h, .pixels = rgba };
 }

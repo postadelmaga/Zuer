@@ -14,7 +14,7 @@
 
 const std = @import("std");
 
-pub const Raster = struct { width: usize, height: usize, rgba: []u8 };
+pub const Raster = struct { width: usize, height: usize, rgba: []align(4) u8 };
 
 const CFTypeRef = ?*anyopaque;
 const CGFloat = f64;
@@ -141,7 +141,7 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, max_dim: usize, max_pix
     if (w == 0 or h == 0) return error.InvalidImageSize;
     if (w * h > max_pixels) return error.ImageTooLarge;
 
-    const rgba = try gpa.alloc(u8, w * h * 4);
+    const rgba = try gpa.alignedAlloc(u8, .@"4", w * h * 4);
     errdefer gpa.free(rgba);
     const cs = (if (api_.srgb) |*s| s.CGColorSpaceCreateWithName(s.kCGColorSpaceSRGB.*) else null) orelse
         a.CGColorSpaceCreateDeviceRGB() orelse return error.ImageIoFailed;

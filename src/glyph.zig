@@ -243,10 +243,11 @@ pub const Raster = struct {
         }
     };
 
-    /// Disegna un codepoint dentro il buffer RGB (buf_w*buf_h*3) fondendo il
-    /// colore sopra lo sfondo esistente secondo la copertura del glifo. pen_x è il
-    /// bordo sinistro della cella, baseline_y la baseline. Non avanza la penna: in
-    /// modalità monospazio il chiamante usa `advance` per la griglia.
+    /// Disegna un codepoint dentro il buffer RGBA32 (buf_w*buf_h*4) fondendo il
+    /// colore sopra lo sfondo esistente secondo la copertura del glifo (lascia
+    /// intatto il canale alpha). pen_x è il bordo sinistro della cella,
+    /// baseline_y la baseline. Non avanza la penna: in modalità monospazio il
+    /// chiamante usa `advance` per la griglia.
     pub fn drawCodepoint(
         self: *Raster,
         buf: []u8,
@@ -272,7 +273,7 @@ pub const Raster = struct {
                 if (px < 0 or px >= buf_w) continue;
                 const cov = g.bitmap[@intCast(gy * g.w + gx)];
                 if (cov == 0) continue;
-                const idx: usize = @intCast((py * buf_w + px) * 3);
+                const idx: usize = @intCast((py * buf_w + px) * 4);
                 blend(buf[idx .. idx + 3], color, cov);
             }
         }

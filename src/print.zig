@@ -215,30 +215,25 @@ fn prepareLocked(app_state: *GuiAppState) ?Job {
                 var w = img.width;
                 var h = img.height;
                 const rot = sh.rotation;
-                const px: []u8 = if (img.pixels.len >= w * h * 3)
-                    gpa.dupe(u8, img.pixels[0 .. w * h * 3]) catch break :blk false
+                const src_rgba: []const u8 = if (img.pixels.len >= w * h * 4)
+                    img.pixels[0 .. w * h * 4]
                 else blk_rgba: {
-                    // `decoded.image.pixels` viene liberato dopo `rgbToRgba`:
-                    // estrai RGB da `static_rgba` (che resta nell'orientamento nativo;
-                    // `job.rotation` viene applicato una volta sola da `print_pdf.build`).
+                    // I pixel dell'immagine sono stati trasferiti in `static_rgba`
+                    // (orientamento nativo; `job.rotation` viene applicato una volta
+                    // sola da `print_pdf.build`).
                     if (sh.static_w == 0 or sh.static_h == 0) break :blk false;
                     w = sh.static_w;
                     h = sh.static_h;
-                    const n_px = w * h;
-                    if (sh.static_rgba.len < n_px * 4) break :blk false;
-                    const out_rgb = gpa.alloc(u8, n_px * 3) catch break :blk false;
-                    for (0..n_px) |i| {
-                        out_rgb[i * 3 + 0] = sh.static_rgba[i * 4 + 0];
-                        out_rgb[i * 3 + 1] = sh.static_rgba[i * 4 + 1];
-                        out_rgb[i * 3 + 2] = sh.static_rgba[i * 4 + 2];
-                    }
-                    break :blk_rgba out_rgb;
+                    if (sh.static_rgba.len < w * h * 4) break :blk false;
+                    break :blk_rgba sh.static_rgba[0 .. w * h * 4];
                 };
+                const px = gpa.alignedAlloc(u8, .@"4", src_rgba.len) catch break :blk false;
+                @memcpy(px, src_rgba);
                 const nm = gpa.dupe(u8, img.name) catch {
                     gpa.free(px);
                     break :blk false;
                 };
-                job.content = .{ .image = .{ .width = w, .height = h, .pixels = px, .name = nm } };
+                job.content = .{ .image = .{ .width = w, .height = h, .pixels = px, .name = nm, .has_alpha = sh.static_has_alpha } };
                 job.rotation = rot;
                 what = "immagine";
                 break :blk true;

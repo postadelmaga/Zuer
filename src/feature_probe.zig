@@ -126,12 +126,16 @@ fn probeDoc(io: std.Io, gpa: std.mem.Allocator, path: []const u8, page: ?usize) 
         .workbook => |w| report(w.sheets.len > 0, "{s}: cartella di lavoro, {d} fogli", .{ base, w.sheets.len }),
         .mesh => |m| report(m.vertices.len > 0, "{s}: mesh, {d} vertici", .{ base, m.vertices.len }),
         .image => |im| {
-            // Pagina PDF/poster: non vuota e non tutta di un colore.
+            // Pagina PDF/poster/immagine: non vuota e non tutta di un colore
+            // (confronta solo R,G,B così A=255 non falsa il contrasto).
             var lo: u8 = 255;
             var hi: u8 = 0;
-            for (im.pixels) |p| {
-                lo = @min(lo, p);
-                hi = @max(hi, p);
+            var i: usize = 0;
+            while (i + 4 <= im.pixels.len) : (i += 4) {
+                inline for (0..3) |c| {
+                    lo = @min(lo, im.pixels[i + c]);
+                    hi = @max(hi, im.pixels[i + c]);
+                }
             }
             report(im.width > 0 and im.height > 0 and hi > lo, "{s}: immagine {d}x{d}, pagine {d}, contrasto {d}..{d} ({s})", .{ base, im.width, im.height, im.total_pages, lo, hi, im.name });
         },
@@ -148,7 +152,7 @@ fn probePixel(io: std.Io, gpa: std.mem.Allocator, path: []const u8, v: [5]f64, t
     };
     const x: usize = @intFromFloat(@min(@as(f64, @floatFromInt(im.width - 1)), @max(0, v[0] * @as(f64, @floatFromInt(im.width)))));
     const y: usize = @intFromFloat(@min(@as(f64, @floatFromInt(im.height - 1)), @max(0, v[1] * @as(f64, @floatFromInt(im.height)))));
-    const px = im.pixels[(y * im.width + x) * 3 ..][0..3];
+    const px = im.pixels[(y * im.width + x) * 4 ..][0..3];
     var ok = true;
     for (px, v[2..5]) |got, want| {
         if (@abs(@as(f64, @floatFromInt(got)) - want) > tol) ok = false;
@@ -204,7 +208,10 @@ fn probeDump(io: std.Io, gpa: std.mem.Allocator, path: []const u8, out: []const 
     var buf: [64 * 1024]u8 = undefined;
     var w = f.writer(io, &buf);
     w.interface.print("P6\n{d} {d}\n255\n", .{ im.width, im.height }) catch return report(false, "dump: scrittura", .{});
-    w.interface.writeAll(im.pixels) catch return report(false, "dump: scrittura", .{});
+    var i: usize = 0;
+    while (i + 4 <= im.pixels.len) : (i += 4) {
+        w.interface.writeAll(im.pixels[i..][0..3]) catch return report(false, "dump: scrittura", .{});
+    }
     w.interface.flush() catch return report(false, "dump: scrittura", .{});
     report(true, "dump: {s} → {s} ({d}x{d})", .{ std.fs.path.basename(path), out, im.width, im.height });
 }

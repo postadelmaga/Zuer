@@ -604,9 +604,11 @@ fn thumbWorker(state: *GuiAppState, gen: u32, which: ThumbList) void {
 
         var d = decoder_mod.decode(jpg, state.io, state.gpa);
         defer d.deinit(state.gpa);
-        if (d != .image) continue;
-        const img = d.image;
-        const rgba = gui_state_mod.rgbToRgba(state.gpa, img.pixels, @intCast(img.width), @intCast(img.height)) catch continue;
+        if (d != .image or d.image.pixels.len == 0) continue;
+        const img_w: u32 = @intCast(d.image.width);
+        const img_h: u32 = @intCast(d.image.height);
+        const rgba: []align(4) u8 = @constCast(d.image.pixels);
+        d.image.pixels = &.{};
 
         state.shared.mutex.lockUncancelable(state.io);
         const yt2 = &state.shared.yt;
@@ -622,8 +624,8 @@ fn thumbWorker(state: *GuiAppState, gen: u32, which: ThumbList) void {
             if (std.mem.eql(u8, r.id, id)) {
                 if (r.thumb_w == 0) {
                     r.thumb_rgba = rgba;
-                    r.thumb_w = @intCast(img.width);
-                    r.thumb_h = @intCast(img.height);
+                    r.thumb_w = img_w;
+                    r.thumb_h = img_h;
                     installed = true;
                 }
                 break;

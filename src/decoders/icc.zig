@@ -24,29 +24,30 @@ pub const Transform = struct {
     /// Luce lineare in [0, 1] (a passi di 1/(enc_n−1)) → byte sRGB.
     enc: [enc_n]u8,
 
-    /// Converte sul posto pixel RGB a 8 bit. I colori fuori dalla gamma sRGB
-    /// si tagliano, come il rendering colorimetrico relativo dei profili a matrice.
-    pub fn apply(t: *const Transform, rgb: []u8) void {
+    /// Converte sul posto pixel RGBA a 8 bit (lascia intatto il canale alpha).
+    /// I colori fuori dalla gamma sRGB si tagliano, come il rendering colorimetrico
+    /// relativo dei profili a matrice.
+    pub fn apply(t: *const Transform, rgba: []u8) void {
         // Virgola fissa: luce lineare a 2^24, matrice a 2^20, somma a 64 bit (i
         // primari validati in `Profile.parse` la tengono lontana dal traboccare),
         // indice di `enc` clampato. Senza controlli di sicurezza: 22 ms per 3,7 MP
         // invece di 108 (stessi byte del float, entro 1 livello da lcms).
         @setRuntimeSafety(false);
-        // Matrice in variabili locali: le scritture di byte in `rgb` potrebbero
+        // Matrice in variabili locali: le scritture di byte in `rgba` potrebbero
         // toccare `t` (un u8 può fare alias di tutto), e il compilatore la
         // rileggerebbe a ogni pixel.
         const m = t.m;
         var i: usize = 0;
-        while (i + 3 <= rgb.len) : (i += 3) {
-            const r = t.lin[0][rgb[i]];
-            const g = t.lin[1][rgb[i + 1]];
-            const b = t.lin[2][rgb[i + 2]];
+        while (i + 4 <= rgba.len) : (i += 4) {
+            const r = t.lin[0][rgba[i]];
+            const g = t.lin[1][rgba[i + 1]];
+            const b = t.lin[2][rgba[i + 2]];
             var out: [3]u8 = undefined;
             inline for (0..3) |c| {
                 const v = (m[c][0] * r + m[c][1] * g + m[c][2] * b + (1 << 29)) >> 30;
                 out[c] = t.enc[@intCast(std.math.clamp(v, 0, enc_n - 1))];
             }
-            rgb[i..][0..3].* = out;
+            rgba[i..][0..3].* = out;
         }
     }
 };
@@ -389,31 +390,32 @@ pub const HdrTransform = struct {
         return out;
     }
 
-    /// Converte pixel RGB a 16 bit big-endian (come PPM P6 a 65535) in RGB sRGB
-    /// a 8 bit. `out_rgb8.len` deve essere almeno `(rgb16_be.len / 6) * 3`.
-    pub fn apply16BeTo8(t: *const HdrTransform, rgb16_be: []const u8, out_rgb8: []u8) void {
+    /// Converte pixel RGB a 16 bit big-endian (come PPM P6 a 65535) in RGBA sRGB
+    /// a 8 bit (`a = 255`). `out_rgba8.len` deve essere almeno `(rgb16_be.len / 6) * 4`.
+    pub fn apply16BeTo8(t: *const HdrTransform, rgb16_be: []const u8, out_rgba8: []u8) void {
         @setRuntimeSafety(false);
-        const n_px = @min(rgb16_be.len / 6, out_rgb8.len / 3);
+        const n_px = @min(rgb16_be.len / 6, out_rgba8.len / 4);
         var p: usize = 0;
         while (p < n_px) : (p += 1) {
             const src = p * 6;
             const r16 = std.mem.readInt(u16, rgb16_be[src..][0..2], .big);
             const g16 = std.mem.readInt(u16, rgb16_be[src + 2 ..][0..2], .big);
             const b16 = std.mem.readInt(u16, rgb16_be[src + 4 ..][0..2], .big);
-            out_rgb8[p * 3 ..][0..3].* = t.mapPixel(r16, g16, b16);
+            out_rgba8[p * 4 ..][0..3].* = t.mapPixel(r16, g16, b16);
+            out_rgba8[p * 4 + 3] = 255;
         }
     }
 
-    /// Ripiego a 8 bit sul posto (quando il codec non espone 16 bit, es. PNG
-    /// `cICP` o WIC).
-    pub fn apply8(t: *const HdrTransform, rgb8: []u8) void {
+    /// Ripiego a 8 bit sul posto su RGBA (quando il codec non espone 16 bit, es.
+    /// PNG `cICP` o WIC): il canale alpha non passa dal profilo colore.
+    pub fn apply8(t: *const HdrTransform, rgba8: []u8) void {
         @setRuntimeSafety(false);
         var i: usize = 0;
-        while (i + 3 <= rgb8.len) : (i += 3) {
-            const r16: u16 = (@as(u16, rgb8[i]) << 8) | rgb8[i];
-            const g16: u16 = (@as(u16, rgb8[i + 1]) << 8) | rgb8[i + 1];
-            const b16: u16 = (@as(u16, rgb8[i + 2]) << 8) | rgb8[i + 2];
-            rgb8[i..][0..3].* = t.mapPixel(r16, g16, b16);
+        while (i + 4 <= rgba8.len) : (i += 4) {
+            const r16: u16 = (@as(u16, rgba8[i]) << 8) | rgba8[i];
+            const g16: u16 = (@as(u16, rgba8[i + 1]) << 8) | rgba8[i + 1];
+            const b16: u16 = (@as(u16, rgba8[i + 2]) << 8) | rgba8[i + 2];
+            rgba8[i..][0..3].* = t.mapPixel(r16, g16, b16);
         }
     }
 };
@@ -977,20 +979,22 @@ test "ProPhoto (gamma 1,8): grigi sulla curva sRGB, bianco e nero fermi" {
     const t = try testing.allocator.create(Transform);
     defer testing.allocator.destroy(t);
     try testing.expect(init(t, p));
-    var px = [_]u8{ 0, 0, 0, 255, 255, 255, 128, 128, 128, 30, 30, 30 };
+    var px = [_]u8{ 0, 0, 0, 17, 255, 255, 255, 200, 128, 128, 128, 99, 30, 30, 30, 0 };
     t.apply(&px);
-    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255, 255, 255 }, px[0..6]);
-    // Un grigio resta grigio e cade dove dice la curva: (v/255)^1,8 → sRGB.
-    for ([_]u8{ 128, 30 }, 0..) |v, k| {
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 17, 255, 255, 255, 200 }, px[0..8]);
+    // Un grigio resta grigio e cade dove dice la curva: (v/255)^1,8 → sRGB; alpha intatta.
+    for ([_]u8{ 128, 30 }, [_]u8{ 99, 0 }, 0..) |v, a, k| {
         const lin = std.math.pow(f64, @as(f64, @floatFromInt(v)) / 255.0, 1.8008); // gamma u8Fixed8
         const want: i32 = @intFromFloat(@round(linearToSrgb(lin) * 255));
-        for (0..3) |c| try testing.expect(@abs(@as(i32, px[6 + k * 3 + c]) - want) <= 1);
+        for (0..3) |c| try testing.expect(@abs(@as(i32, px[8 + k * 4 + c]) - want) <= 1);
+        try testing.expectEqual(a, px[8 + k * 4 + 3]);
     }
-    // Il rosso ProPhoto puro è fuori gamma sRGB: si taglia a un rosso saturo.
-    var red = [_]u8{ 255, 0, 0 };
+    // Il rosso ProPhoto puro è fuori gamma sRGB: si taglia a un rosso saturo, alpha intatta.
+    var red = [_]u8{ 255, 0, 0, 123 };
     t.apply(&red);
     try testing.expectEqual(@as(u8, 255), red[0]);
     try testing.expect(red[1] == 0 and red[2] == 0);
+    try testing.expectEqual(@as(u8, 123), red[3]);
 }
 
 test "profili non gestiti: niente conversione, niente panic" {
@@ -1152,20 +1156,21 @@ test "CICP: Display P3, BT.2020, BT.601, EBU come lcms, sRGB e HDR senza convers
     };
     for (cases) |k| {
         try testing.expect(initCicp(t, k.c));
-        var px = k.in;
+        var px = [4]u8{ k.in[0], k.in[1], k.in[2], 77 };
         t.apply(&px);
         for (0..3) |i| testing.expect(@abs(@as(i16, px[i]) - k.out[i]) <= 1) catch |e| {
             std.debug.print("{any} {any}: {any}, atteso {any}\n", .{ k.c, k.in, px, k.out });
             return e;
         };
+        try testing.expectEqual(@as(u8, 77), px[3]);
     }
     // Stesso bianco D65 e curva sRGB: i grigi non cambiano.
     for ([_]Cicp{ p3, bt2020 }) |c| {
         try testing.expect(initCicp(t, c));
         for (0..256) |v| {
-            var px: [3]u8 = @splat(@intCast(v));
+            var px = [4]u8{ @intCast(v), @intCast(v), @intCast(v), 255 };
             t.apply(&px);
-            try testing.expectEqual(@as([3]u8, @splat(@intCast(v))), px);
+            try testing.expectEqual([4]u8{ @intCast(v), @intCast(v), @intCast(v), 255 }, px);
         }
     }
     // Già sRGB, HDR (PQ, HLG), bianco DCI, codici riservati: niente conversione.
@@ -1183,12 +1188,13 @@ test "CICP: Display P3, BT.2020, BT.601, EBU come lcms, sRGB e HDR senza convers
     try testing.expect(initCicp(t, p3));
     var prng = std.Random.DefaultPrng.init(0x93);
     for (0..4096) |_| {
-        var a: [3]u8 = undefined;
+        var a: [4]u8 = undefined;
         prng.random().bytes(&a);
         var b = a;
         t.apply(&a);
         t2.apply(&b);
         for (0..3) |i| try testing.expect(@abs(@as(i16, a[i]) - b[i]) <= 1);
+        try testing.expectEqual(a[3], b[3]);
     }
 }
 
@@ -1382,9 +1388,9 @@ test "scala di grigi, PSD, PNG con cICP" {
     // gamma 2,2 nei mezzitoni (come il "Dot Gain 20%" di Photoshop).
     try testing.expect(init(t, try makeGrayProfile(a, "curv\x00\x00\x00\x00\x00\x00\x00\x00")));
     for ([_][2]u8{ .{ 32, 99 }, .{ 128, 188 }, .{ 200, 229 } }) |k| {
-        var px: [3]u8 = @splat(k[0]);
+        var px = [4]u8{ k[0], k[0], k[0], 255 };
         t.apply(&px);
-        try testing.expectEqual(@as([3]u8, @splat(k[1])), px);
+        try testing.expectEqual([4]u8{ k[1], k[1], k[1], 255 }, px);
     }
     var table: std.ArrayList(u8) = .empty;
     try table.appendSlice(a, "curv\x00\x00\x00\x00\x00\x00\x01\x00");
@@ -1397,9 +1403,10 @@ test "scala di grigi, PSD, PNG con cICP" {
     }
     try testing.expect(init(t, try makeGrayProfile(a, table.items)));
     for ([_][2]u8{ .{ 32, 23 }, .{ 128, 122 }, .{ 200, 197 } }) |k| {
-        var px: [3]u8 = @splat(k[0]);
+        var px = [4]u8{ k[0], k[0], k[0], 42 };
         t.apply(&px);
-        for (px) |c| try testing.expect(@abs(@as(i16, c) - k[1]) <= 1);
+        for (px[0..3]) |c| try testing.expect(@abs(@as(i16, c) - k[1]) <= 1);
+        try testing.expectEqual(@as(u8, 42), px[3]);
     }
     // Grigio con la curva sRGB: niente da convertire.
     const srgb_rgb = try makeProfile(a, srgb_colorants, 0);
@@ -1477,7 +1484,7 @@ test "file troncati o corrotti: niente panic" {
 
     const t = try gpa.create(Transform);
     defer gpa.destroy(t);
-    var px = [_]u8{ 10, 200, 30 };
+    var px = [_]u8{ 10, 200, 30, 255 };
     const psd = try testPsd(arena_state.allocator(), prof);
     const png_cicp = try withCicp(arena_state.allocator(), png.items, 0);
     const gray_prof = try makeGrayProfile(arena_state.allocator(), "curv\x00\x00\x00\x00\x00\x00\x00\x01\x01\xcd\x00\x00");
@@ -1545,16 +1552,18 @@ test "HDR CICP (PQ e HLG): mappatura BT.2390 / BT.2408 verso sRGB" {
         std.mem.writeInt(u16, in16[0..2], v16, .big);
         std.mem.writeInt(u16, in16[2..4], v16, .big);
         std.mem.writeInt(u16, in16[4..6], v16, .big);
-        var out8: [3]u8 = undefined;
+        var out8: [4]u8 = undefined;
         hdr.apply16BeTo8(&in16, &out8);
-        for (out8) |c| try testing.expect(@abs(@as(i16, c) - k.want) <= 1);
+        for (out8[0..3]) |c| try testing.expect(@abs(@as(i16, c) - k.want) <= 1);
+        try testing.expectEqual(@as(u8, 255), out8[3]);
         try testing.expect(out8[0] >= prev);
         prev = out8[0];
 
-        // Ripiego a 8 bit: coerente entro 2 livelli (quantizzazione a 8 bit).
-        var p8 = [3]u8{ @intCast(v16 >> 8), @intCast(v16 >> 8), @intCast(v16 >> 8) };
+        // Ripiego a 8 bit: coerente entro 2 livelli (quantizzazione a 8 bit), alpha intatta.
+        var p8 = [4]u8{ @intCast(v16 >> 8), @intCast(v16 >> 8), @intCast(v16 >> 8), 88 };
         hdr.apply8(&p8);
         try testing.expect(@abs(@as(i16, p8[0]) - k.want) <= 2);
+        try testing.expectEqual(@as(u8, 88), p8[3]);
     }
 
     // HLG (BT.2020): segnale 0 = 0, 50% ≈ 137, 75% (= 203 nit BT.2408) = 229, 100% = 255.
@@ -1573,16 +1582,17 @@ test "HDR CICP (PQ e HLG): mappatura BT.2390 / BT.2408 verso sRGB" {
         std.mem.writeInt(u16, in16[0..2], v16, .big);
         std.mem.writeInt(u16, in16[2..4], v16, .big);
         std.mem.writeInt(u16, in16[4..6], v16, .big);
-        var out8: [3]u8 = undefined;
+        var out8: [4]u8 = undefined;
         hdr.apply16BeTo8(&in16, &out8);
-        for (out8) |c| try testing.expect(@abs(@as(i16, c) - k.want) <= 1);
+        for (out8[0..3]) |c| try testing.expect(@abs(@as(i16, c) - k.want) <= 1);
+        try testing.expectEqual(@as(u8, 255), out8[3]);
         try testing.expect(out8[0] >= prev);
         prev = out8[0];
     }
 
     // Rosso puro BT.2020 in HLG: canale rosso saturato, verde/blu a 0 (nessun NaN/clipping invertito).
     var red16 = [6]u8{ 0xFF, 0xFF, 0, 0, 0, 0 };
-    var red8: [3]u8 = undefined;
+    var red8: [4]u8 = undefined;
     hdr.apply16BeTo8(&red16, &red8);
-    try testing.expectEqual([3]u8{ 255, 0, 0 }, red8);
+    try testing.expectEqual([4]u8{ 255, 0, 0, 255 }, red8);
 }

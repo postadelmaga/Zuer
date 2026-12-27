@@ -25,7 +25,6 @@ const GuiAppState = gui_state_mod.GuiAppState;
 const Prefetched = gui_state_mod.Prefetched;
 const resetScroll = gui_state_mod.resetScroll;
 const freeTextLines = gui_state_mod.freeTextLines;
-const rgbToRgba = gui_state_mod.rgbToRgba;
 const isPdfPath = gui_state_mod.isPdfPath;
 const build_options = @import("build_options");
 /// Vulkan mesh/text renderer available (Linux + Windows). Comptime so the GPU code links
@@ -368,8 +367,12 @@ pub fn prepareFor(state: *GuiAppState, d: *decoder_mod.Decoded, path: []const u8
             // trova i file già pronti e li apre soltanto.
             if (native) prewarmVt(state.gpa, m);
         },
-        .image => |img| {
-            if (rgbToRgba(state.gpa, img.pixels, @intCast(img.width), @intCast(img.height)) catch null) |r| {
+        .image => |*img| {
+            // Il decoder produce già RGBA32 allineato a 4: prendiamo possesso
+            // diretto del buffer senza copia né allocazione, azzerando `img.pixels`.
+            if (img.pixels.len > 0) {
+                const r: []align(4) u8 = @constCast(img.pixels);
+                img.pixels = &.{};
                 pre.rgba = r;
                 // Costruisci la piramide mip QUI fuori lock: il renderWorker la
                 // riceve pronta allo swap senza bloccare `shared.mutex` al primo frame.
@@ -506,7 +509,7 @@ pub const PreparedInstall = union(enum) {
 
 /// Prepara FUORI da `shared.mutex` l'installazione di un file o messaggio
 /// decodificato (da loader, decodeInitial, cache di prefetch o `showMessage`):
-/// tutte le allocazioni grandi (`stageToGpu`, `rgbToRgba`, `MipChain`), I/O
+/// tutte le allocazioni grandi (`stageToGpu`, `MipChain`), I/O
 /// media (`openVideo`) e copie di stringhe avvengono qui. In caso di errore
 /// prende possesso e libera `new_decoded_in` e `pre_in`.
 pub fn prepareFileInstall(state: *GuiAppState, new_decoded_in: decoder_mod.Decoded, pre_in: Prepared, new_path: []const u8) !PreparedInstall {
@@ -551,9 +554,10 @@ pub fn prepareFileInstall(state: *GuiAppState, new_decoded_in: decoder_mod.Decod
                 if (native) prewarmVt(state.gpa, &new_decoded.mesh);
             }
         } else if (new_decoded == .image) {
-            const img = new_decoded.image;
-            if (rgba == null) {
-                rgba = try rgbToRgba(state.gpa, img.pixels, @intCast(img.width), @intCast(img.height));
+            const img = &new_decoded.image;
+            if (rgba == null and img.pixels.len > 0) {
+                rgba = @constCast(img.pixels);
+                img.pixels = &.{};
                 mips.ensure(state.gpa, rgba.?, @intCast(img.width), @intCast(img.height), 0);
             }
         }
@@ -822,6 +826,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                 state.shared.static_rgba = &.{};
                 state.shared.static_w = 0;
                 state.shared.static_h = 0;
+                state.shared.static_has_alpha = false;
 
                 const m = state.shared.decoded.mesh;
                 if (c.stage) |st| {
@@ -867,6 +872,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                 const img = state.shared.decoded.image;
                 state.gpa.free(state.shared.static_rgba);
                 state.shared.static_serial +%= 1;
+                state.shared.static_has_alpha = img.has_alpha;
                 if (c.rgba) |r| {
                     c.rgba = null;
                     state.shared.static_rgba = r;
@@ -892,6 +898,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                 state.shared.static_rgba = &.{};
                 state.shared.static_w = 0;
                 state.shared.static_h = 0;
+                state.shared.static_has_alpha = false;
             }
 
             if (has_video) {
@@ -905,6 +912,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                     state.shared.static_rgba = pv.first.rgba;
                     state.shared.static_w = pv.first.w;
                     state.shared.static_h = pv.first.h;
+                    state.shared.static_has_alpha = false;
                     state.shared.is_text = false;
                     state.shared.is_table = false;
                 } else {
@@ -926,6 +934,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
             s.first_rgba = &.{};
             state.shared.static_w = s.first_w;
             state.shared.static_h = s.first_h;
+            state.shared.static_has_alpha = false;
 
             state.shared.is_mesh = false;
             state.shared.is_text = false;
