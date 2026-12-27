@@ -149,7 +149,7 @@ pub fn stageToGpu(gpa: std.mem.Allocator, decoded: *const Decoded) ?GpuStage {
             // staging buffer on Windows.
             if (builtin.os.tag != .linux) return null;
             if (img.pixels.len == 0) return null;
-            var buffer = stageAlloc(gpa, img.pixels.len, "zuer/image-rgb8") catch return null;
+            var buffer = stageAlloc(gpa, img.pixels.len, "zuer/image-rgba8") catch return null;
             buffer.write(0, img.pixels) catch {
                 buffer.deinit(gpa);
                 return null;

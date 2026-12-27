@@ -219,7 +219,8 @@ questo equivale a lanciare `zuer-gui <percorso>`:
   (`nav.showMessage`), non solo una riga su stderr.
 
 **Errori e cache di prefetch.** Il contenuto che si lascia viene parcheggiato nella
-cache sotto il suo percorso (`parkOutgoingLocked`), così tornando indietro non si
+cache sotto il suo percorso (`parkOutgoingLocked`, con tetto `ZUER_PREFETCH_MAX_MB`
+di default a 64 MiB per coprire immagini RGBA32 fino a 4096²), così tornando indietro non si
 ridecodifica. Un messaggio d'errore (file non trovato, permessi, decode fallito) non
 è il contenuto del file: lo si installa con `applyMessage`, che imposta
 `shared.source` a `.message`, e non viene mai parcheggiato. Altrimenti un file creato

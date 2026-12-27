@@ -33,9 +33,9 @@ const zscroll = zicro.scroll;
 pub const Prefetched = struct {
     decoded: decoder_mod.Decoded,
     stage: ?loader_mod.GpuStage = null,
-    /// Immagini: pixel già espansi in RGBA (calcolati fuori lock dal prefetch o
-    /// parcheggiati alla navigazione), così il cache-hit è uno swap di puntatore
-    /// buffer RGBA32 preso in possesso dal decoder + mip preparate fuori lock.
+    /// Immagini: buffer RGBA32 preso in possesso dal decoder (o parcheggiato
+    /// alla navigazione), con mip già preparate fuori lock, così il cache-hit è
+    /// un semplice swap di puntatore.
     rgba: ?[]align(4) u8 = null,
     /// Catena mip dell'immagine (costruita fuori lock su `rgba`), pronta allo swap.
     mips: compose.MipChain = .{},

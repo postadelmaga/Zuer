@@ -667,12 +667,13 @@ fn csvBytes(c: decoder_mod.CsvData) usize {
     return n;
 }
 
-/// Cap di RAM della cache di prefetch (`ZUER_PREFETCH_MAX_MB`, default 48 MB),
-/// applicato ai byte DECODIFICATI (non alla taglia su disco). Letto una volta.
+/// Cap di RAM della cache di prefetch (`ZUER_PREFETCH_MAX_MB`, default 64 MiB),
+/// applicato ai byte DECODIFICATI (non alla taglia su disco): 64 MiB copre fino
+/// a un'immagine RGBA32 4096×4096 (64 MiB). Letto una volta.
 var prefetch_max_cached: ?u64 = null;
 pub fn prefetchMaxBytes() u64 {
     if (prefetch_max_cached) |v| return v;
-    var mb: u64 = 48;
+    var mb: u64 = 64;
     if (getenv("ZUER_PREFETCH_MAX_MB")) |v| {
         if (std.fmt.parseInt(u64, std.mem.span(v), 10) catch null) |n| mb = n;
     }

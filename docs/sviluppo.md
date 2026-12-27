@@ -103,6 +103,7 @@ in sync (office e PDF inclusi: il PDF usa `pdfium.dll`, installata accanto all'a
 | `ZUER_GPU=<indice\|nome>` | forza la GPU (es. `ZUER_GPU=intel` o `ZUER_GPU=0`); zuer logga i device che vede. Off-Linux preferisce l'**integrata** (readback economico) |
 | `ZUER_WORKERS=<n>` | numero massimo di worker dello scheduler condiviso (default: core logici − 1) |
 | `ZUER_THUMB_JOBS=<n>` | job paralleli delle miniature per cartella (default 2, mai oltre `ZUER_WORKERS`) |
+| `ZUER_PREFETCH_MAX_MB=<n>` | tetto di RAM decodificata per voce nella cache di prefetch (default 64 MiB, copre immagini RGBA32 fino a 4096²) |
 | `ZUER_TRACE=1` | diagnostica su stderr: avvio del motore video, contesto GL, ricomposizioni e costo dell'overlay al secondo, riga "fine sessione" (frame, persi, pacing, A/V) |
 | `ZUER_MPV_OPTS=k=v,…` | opzioni passate a mpv (es. `hwdec=no`, `ao=null` per i test muti) |
 | `ZUER_VIDEO_PLANE=0` | niente piano dmabuf: frame letti dalla GPU e composti in CPU |
