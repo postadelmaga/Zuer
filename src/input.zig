@@ -15,6 +15,7 @@ const videomod = @import("video.zig");
 const nav = @import("nav.zig");
 const yt_search = @import("yt_search.zig");
 const file_explorer = @import("file_explorer.zig");
+const search_bar = @import("search_bar.zig");
 const print_mod = @import("print.zig");
 const pitch_shift = @import("pitch_shift.zig");
 const gui_state_mod = @import("gui_state.zig");
@@ -45,6 +46,7 @@ const KEY_SPACE: u32 = 57;
 const KEY_0: u32 = 11;
 const KEY_Q: u32 = 16;
 const KEY_ENTER: u32 = 28;
+const KEY_KPENTER: u32 = 96;
 const KEY_Y: u32 = 21;
 const KEY_BACKSPACE: u32 = 14;
 const KEY_DELETE: u32 = 111;
@@ -698,7 +700,8 @@ fn gridStep(app_state: *GuiAppState, key: u32) void {
 }
 
 /// Callback `on_text` di zrame (traduzione xkbcommon layout-correct, additiva a
-/// `on_key`): digitazione nel campo query dell'overlay YouTube.
+/// `on_key`): digitazione nel campo query dell'overlay YouTube o della barra di
+/// ricerca nel documento.
 pub fn textCallback(win: *zrame.Window, bytes: [4]u8, len: u8, user: ?*anyopaque) void {
     const app_state: *GuiAppState = @ptrCast(@alignCast(user orelse return));
     if (len == 0 or len > 4) return;
@@ -709,19 +712,84 @@ pub fn textCallback(win: *zrame.Window, bytes: [4]u8, len: u8, user: ?*anyopaque
         yt.swallow_text = false;
         return;
     }
-    if (!yt.isActive()) {
-        // Niente campo di testo aperto: un simbolo può essere una scorciatoia.
-        if (len == 1 and !app_state.shared.fx.isActive()) {
-            app_state.shared.mutex.unlock(app_state.io);
-            defer app_state.shared.mutex.lockUncancelable(app_state.io);
-            handleSymbol(app_state, win, bytes[0]);
-        }
+    if (yt.isActive()) {
+        if (app_state.ctrl_down) return;
+        // Inserimento al caret (rimpiazza la selezione); invalida i risultati
+        // mostrati, che non corrispondono più alla query.
+        yt_search.editQuery(app_state, .{ .insert = bytes[0..len] });
         return;
     }
-    if (app_state.ctrl_down) return;
-    // Inserimento al caret (rimpiazza la selezione); invalida i risultati
-    // mostrati, che non corrispondono più alla query.
-    yt_search.editQuery(app_state, .{ .insert = bytes[0..len] });
+    const srch = &app_state.shared.search;
+    if (srch.swallow_text) {
+        srch.swallow_text = false;
+        // Ignora solo un eventuale evento di controllo prodotto da Ctrl+F: se il
+        // compositore non ha emesso `on_text` per Ctrl+F, la prima lettera
+        // digitata subito dopo non viene mangiata.
+        if (app_state.ctrl_down or bytes[0] < 0x20) return;
+    }
+    if (srch.open and !app_state.shared.fx.isActive() and app_state.shared.print.phase == .none) {
+        // A barra aperta tutti i caratteri stampabili (inclusi `+`, `-`, `=`, `0`)
+        // vanno al campo di ricerca e mai a `handleSymbol`.
+        if (app_state.ctrl_down or bytes[0] < 0x20) return;
+        search_bar.editQueryLocked(app_state, .{ .insert = bytes[0..len] });
+        return;
+    }
+    // Niente campo di testo aperto: un simbolo può essere una scorciatoia.
+    if (len == 1 and !app_state.shared.fx.isActive()) {
+        app_state.shared.mutex.unlock(app_state.io);
+        defer app_state.shared.mutex.lockUncancelable(app_state.io);
+        handleSymbol(app_state, win, bytes[0]);
+    }
+}
+
+/// Gestisce la tastiera quando la barra di ricerca nel documento è aperta.
+/// Restituisce true se il tasto è stato gestito (o consumato per evitare che
+/// i tasti di stampa attivino scorciatoie come `f`, `r`, `v`, `0`, `e`, `y`).
+fn handleSearchKey(app_state: *GuiAppState, key: u32, ctrl: bool, shift: bool) bool {
+    var nav_delta: i2 = 0;
+    var scroll_delta: f32 = 0;
+    {
+        app_state.shared.mutex.lockUncancelable(app_state.io);
+        defer app_state.shared.mutex.unlock(app_state.io);
+        if (!app_state.shared.search.open) return false;
+        app_state.shared.ui_idle_s = 0;
+        if (ctrl) {
+            switch (key) {
+                KEY_A => search_bar.editQueryLocked(app_state, .select_all),
+                KEY_C => search_bar.copyQueryLocked(app_state),
+                KEY_X => search_bar.editQueryLocked(app_state, .cut),
+                KEY_V => search_bar.startPasteLocked(app_state),
+                KEY_BACKSPACE => search_bar.editQueryLocked(app_state, .{ .backspace = true }),
+                KEY_DELETE => search_bar.editQueryLocked(app_state, .{ .delete = true }),
+                KEY_LEFT => search_bar.editQueryLocked(app_state, .{ .left = .{ .word = true, .extend = shift } }),
+                KEY_RIGHT => search_bar.editQueryLocked(app_state, .{ .right = .{ .word = true, .extend = shift } }),
+                KEY_HOME => search_bar.editQueryLocked(app_state, .{ .home = shift }),
+                KEY_END => search_bar.editQueryLocked(app_state, .{ .end = shift }),
+                else => {},
+            }
+            return true;
+        }
+        switch (key) {
+            KEY_ESC => search_bar.closeLocked(app_state),
+            KEY_ENTER, KEY_KPENTER => search_bar.stepLocked(app_state, if (shift) -1 else 1),
+            KEY_LEFT => search_bar.editQueryLocked(app_state, .{ .left = .{ .word = false, .extend = shift } }),
+            KEY_RIGHT => search_bar.editQueryLocked(app_state, .{ .right = .{ .word = false, .extend = shift } }),
+            KEY_HOME => search_bar.editQueryLocked(app_state, .{ .home = shift }),
+            KEY_END => search_bar.editQueryLocked(app_state, .{ .end = shift }),
+            KEY_BACKSPACE => search_bar.editQueryLocked(app_state, .{ .backspace = false }),
+            KEY_DELETE => search_bar.editQueryLocked(app_state, .{ .delete = false }),
+            KEY_UP => nav_delta = -1,
+            KEY_DOWN => nav_delta = 1,
+            KEY_PGUP => scroll_delta = -scroll_step * 10,
+            KEY_PGDOWN => scroll_delta = scroll_step * 10,
+            // Qualsiasi altro tasto (f, r, v, e, y, h, i, 0, Spazio...) viene
+            // consumato qui: il carattere corrispondente entra via `textCallback`.
+            else => {},
+        }
+    }
+    if (nav_delta != 0) nav.navigate(app_state, nav_delta);
+    if (scroll_delta != 0) scrollText(app_state, scroll_delta);
+    return true;
 }
 
 pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) void {
@@ -738,31 +806,57 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     const ctrl = app_state.ctrl_down;
     const shift = app_state.shift_down;
 
-    // Overlay ricerca YouTube: ha priorità su tutto (col pannello aperto la
-    // tastiera è sua; da chiuso `y` lo apre).
-    if (handleYtKey(app_state, key)) return;
-    // Esploratore file: da chiuso `e` lo apre, da aperto la tastiera è sua
-    // (Esc/e chiudono, frecce/Invio navigano, Backspace sale di cartella).
-    if (file_explorer.handleKey(app_state, key)) return;
+    // Priorità di chiusura (Esc) e di consegna dei tasti:
+    // 1) Overlay YouTube già attivo; 2) Esploratore file già attivo;
+    // 3) Stampa (attiva o Ctrl+P); 4) Ctrl+Q/W; 5) Popup guida/info (Esc);
+    // 6) Ctrl+F (apre/seleziona barra ricerca) e barra ricerca attiva;
+    // 7) Scorciatoie a tasto singolo (y, e, h, i, archivi, navigazione, vista).
+    {
+        app_state.shared.mutex.lockUncancelable(app_state.io);
+        const yt_on = app_state.shared.yt.isActive();
+        const fx_on = app_state.shared.fx.isActive();
+        app_state.shared.mutex.unlock(app_state.io);
+        if (yt_on and handleYtKey(app_state, key)) return;
+        if (fx_on and file_explorer.handleKey(app_state, key)) return;
+    }
     // Stampa: Ctrl+P (⌘P) apre la conferma; col pannello aperto Invio/Esc sono suoi.
     if (print_mod.handleKey(app_state, key)) return;
     if (ctrl and key == KEY_P) {
         print_mod.request(app_state);
         return;
     }
-
-    // Popup: `h` la guida, `i` le informazioni sul file (uno alla volta). Esc
-    // chiude quello aperto.
-    if (!ctrl and (key == KEY_H or key == KEY_I)) {
-        togglePopup(app_state, if (key == KEY_I) .info else .help);
-        return;
-    }
-    if (key == KEY_ESC and closePopup(app_state)) return;
-
-    // Chiusura: Esc (dopo popup, schermo intero e archivi), e Ctrl+Q / Ctrl+W
-    // (Cmd su macOS) come in ogni app.
+    // Chiusura rapida: Ctrl+Q / Ctrl+W (Cmd su macOS) valgono sempre.
     if (ctrl and (key == KEY_Q or key == KEY_W)) {
         win.close();
+        return;
+    }
+    // Esc chiude prima un eventuale popup guida/info aperto sopra il documento.
+    if (key == KEY_ESC and closePopup(app_state)) return;
+
+    // Ctrl+F (⌘F su macOS): apre la barra di ricerca su testo/codice/Markdown/tabelle
+    // (o seleziona tutto il campo se già aperta). No-op su immagini, video, 3D e PDF.
+    if (ctrl and key == KEY_F) {
+        app_state.shared.mutex.lockUncancelable(app_state.io);
+        if (search_bar.isSearchableLocked(app_state)) {
+            app_state.shared.help = false;
+            app_state.shared.info = false;
+            search_bar.openLocked(app_state);
+        }
+        app_state.shared.mutex.unlock(app_state.io);
+        return;
+    }
+
+    // Barra di ricerca nel documento aperta: intercetta i tasti prima delle
+    // scorciatoie a singolo tasto (`y`, `e`, `h`, `i`, `f`, `r`, `v`, `0`, …).
+    if (handleSearchKey(app_state, key, ctrl, shift)) return;
+
+    // Apertura a tasto nudo degli overlay YouTube (`y`) ed Esploratore file (`e`).
+    if (handleYtKey(app_state, key)) return;
+    if (file_explorer.handleKey(app_state, key)) return;
+
+    // Popup: `h` la guida, `i` le informazioni sul file (uno alla volta).
+    if (!ctrl and (key == KEY_H or key == KEY_I)) {
+        togglePopup(app_state, if (key == KEY_I) .info else .help);
         return;
     }
 
@@ -1208,6 +1302,7 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                                 resetScroll(&app_state.shared.sc);
                                 app_state.shared.load_seq +%= 1;
                                 app_state.shared.file_changed = true;
+                                if (app_state.shared.search.open) search_bar.startSearchLocked(app_state, .from_viewport);
                             }
                         }
                     }
