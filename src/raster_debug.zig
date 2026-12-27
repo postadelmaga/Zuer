@@ -71,6 +71,19 @@ pub fn main(init: std.process.Init) !void {
     var img = try text_render.render(gpa, io, &decoded, name, opts);
     defer img.deinit(gpa);
     try w.print("P6\n{d} {d}\n255\n", .{ img.width, img.height });
-    try w.writeAll(img.pixels);
+    var rgb_chunk: [2048 * 3]u8 = undefined;
+    const n_px: usize = img.pixels.len / 4;
+    var px_i: usize = 0;
+    while (px_i < n_px) {
+        const take: usize = @min(@as(usize, 2048), n_px - px_i);
+        for (0..take) |k| {
+            const o = (px_i + k) * 4;
+            rgb_chunk[k * 3 + 0] = img.pixels[o + 0];
+            rgb_chunk[k * 3 + 1] = img.pixels[o + 1];
+            rgb_chunk[k * 3 + 2] = img.pixels[o + 2];
+        }
+        try w.writeAll(rgb_chunk[0 .. take * 3]);
+        px_i += take;
+    }
     try stdout_writer.flush();
 }
