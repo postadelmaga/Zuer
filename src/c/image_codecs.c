@@ -32,14 +32,16 @@ static int webp_into(const uint8_t *data, size_t len, int w, int h, unsigned cha
     return 0;
 }
 
-int zuer_webp_decode(const uint8_t *data, size_t len, int max_pixels, unsigned char **out, int *w, int *h, int *ch) {
+int zuer_webp_decode(const uint8_t *data, size_t len, int max_pixels, unsigned char **out, int *w, int *h, int *ch, int *has_alpha) {
     *out = NULL;
+    *has_alpha = 0;
     WebPBitstreamFeatures f;
     if (WebPGetFeatures(data, len, &f) != VP8_STATUS_OK) return -1;
     if (f.width <= 0 || f.height <= 0 || (int64_t)f.width * f.height > max_pixels) return -3;
     if (!f.has_animation) {
         *w = f.width;
         *h = f.height;
+        *has_alpha = f.has_alpha ? 1 : 0;
         return webp_into(data, len, f.width, f.height, out, ch);
     }
     /* Animato: il primo fotogramma, come per le GIF. */
@@ -54,6 +56,7 @@ int zuer_webp_decode(const uint8_t *data, size_t len, int max_pixels, unsigned c
             ff.width > 0 && ff.height > 0 && (int64_t)ff.width * ff.height <= max_pixels) {
             *w = ff.width;
             *h = ff.height;
+            *has_alpha = ff.has_alpha ? 1 : 0;
             rc = webp_into(it.fragment.bytes, it.fragment.size, ff.width, ff.height, out, ch);
         }
         WebPDemuxReleaseIterator(&it);

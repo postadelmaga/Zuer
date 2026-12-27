@@ -23,16 +23,15 @@ pub fn hasTransparency(rgba: []const u8) bool {
 /// nello spazio della SORGENTE, ≤ di quella sorgente) e scrive in `out` l'immagine
 /// già orientata secondo `orient` (1 = nessun orientamento): `out_w×out_h×4` byte
 /// RGBA non premoltiplicati, con `out_w`/`out_h` scambiati per gli orientamenti 5..8.
+/// `may_have_alpha`: se falso (es. JPEG, PNG RGB senza tRNS, WebP senza alpha),
+/// anche con `ch == 4` usa il percorso opaco senza pesi per alpha e con lo stesso
+/// troncamento intero di `ch == 3` (pixel identici al byte).
 /// Ritorna true se l'output contiene almeno un pixel con alpha < 255.
-///
-/// Per sorgenti a 3 canali ogni pixel è la media intera (troncata) del blocco
-/// sorgente [x0, x1) × [y0, y1) con alpha = 255. Per sorgenti a 4 canali i canali
-/// RGB sono mediati con peso pari all'alpha di ciascun pixel (evita aloni neri o
-/// bianchi ai bordi trasparenti) e l'alpha è la media arrotondata del blocco.
 pub fn boxResize(
     gpa: std.mem.Allocator,
     src: [*]const u8,
     ch: usize,
+    may_have_alpha: bool,
     src_w: usize,
     src_h: usize,
     orient: u8,
@@ -47,6 +46,7 @@ pub fn boxResize(
     const out_h = if (swap) dst_w else dst_h;
     std.debug.assert(out.len == out_w * out_h * 4);
     const oriented = orient >= 2 and orient <= 8;
+    const weighted = ch == 4 and may_have_alpha;
 
     // Fast-path 1:1 senza orientamento: nessuna allocazione delle tabelle bordi.
     if (!oriented and dst_w == src_w and dst_h == src_h) {
@@ -61,7 +61,7 @@ pub fn boxResize(
             return false;
         }
         @memcpy(out, src[0..out.len]);
-        return hasTransparency(out);
+        return if (weighted) hasTransparency(out) else false;
     }
 
     const xs = try gpa.alloc(usize, 2 * dst_w);
@@ -72,10 +72,15 @@ pub fn boxResize(
     blockEdges(ys, src_h, dst_h);
 
     return switch (ch) {
-        inline 3, 4 => |c| if (oriented)
-            resizeLoop(c, true, src, src_w, xs, ys, orient, dst_w, dst_h, out_w, out_h, out)
+        inline 3, 4 => |c| if (weighted)
+            (if (oriented)
+                resizeLoop(c, true, true, src, src_w, xs, ys, orient, dst_w, dst_h, out_w, out_h, out)
+            else
+                resizeLoop(c, false, true, src, src_w, xs, ys, orient, dst_w, dst_h, out_w, out_h, out))
+        else if (oriented)
+            resizeLoop(c, true, false, src, src_w, xs, ys, orient, dst_w, dst_h, out_w, out_h, out)
         else
-            resizeLoop(c, false, src, src_w, xs, ys, orient, dst_w, dst_h, out_w, out_h, out),
+            resizeLoop(c, false, false, src, src_w, xs, ys, orient, dst_w, dst_h, out_w, out_h, out),
         else => unreachable,
     };
 }
@@ -92,6 +97,7 @@ fn blockEdges(edges: []usize, src_n: usize, dst_n: usize) void {
 fn resizeLoop(
     comptime ch: usize,
     comptime oriented: bool,
+    comptime weighted: bool,
     src: [*]const u8,
     src_w: usize,
     xs: []const usize,
@@ -103,6 +109,10 @@ fn resizeLoop(
     out_h: usize,
     out: []align(4) u8,
 ) bool {
+    // Gli indici di `xs`/`ys` e `out` sono già garantiti dagli assert in
+    // `boxResize` e da `blockEdges`: disattiviamo i check per-pixel in
+    // ReleaseSafe così la riduzione su foto da 48 MP scala come ReleaseFast.
+    @setRuntimeSafety(false);
     var has_alpha = false;
     for (0..out_h) |oy| {
         for (0..out_w) |ox| {
@@ -113,17 +123,16 @@ fn resizeLoop(
             const y1 = ys[2 * sp[1] + 1];
             const count: u64 = @intCast((y1 - y0) * (x1 - x0));
             const d = (oy * out_w + ox) * 4;
-            if (ch == 3) {
+            if (!weighted) {
                 var sum = [3]u64{ 0, 0, 0 };
                 for (y0..y1) |sy| {
-                    const row = src + sy * src_w * 3;
+                    const row = src + sy * src_w * ch;
                     for (x0..x1) |sx| {
-                        const s = row + sx * 3;
+                        const s = row + sx * ch;
                         inline for (0..3) |c| sum[c] += s[c];
                     }
                 }
-                inline for (0..3) |c| out[d + c] = divCount(sum[c], count);
-                out[d + 3] = 255;
+                out[d..][0..4].* = .{ divCount(sum[0], count), divCount(sum[1], count), divCount(sum[2], count), 255 };
             } else {
                 var sum = [3]u64{ 0, 0, 0 };
                 var sum_a: u64 = 0;
@@ -236,7 +245,7 @@ fn expectSame(gpa: std.mem.Allocator, src: []const u8, ch: usize, sw: usize, sh:
     const got = try gpa.alignedAlloc(u8, .@"4", dw * dh * 4);
     defer gpa.free(got);
     const want_alpha = reference(src.ptr, ch, sw, sh, orient, dw, dh, want);
-    const got_alpha = try boxResize(gpa, src.ptr, ch, sw, sh, orient, dw, dh, got);
+    const got_alpha = try boxResize(gpa, src.ptr, ch, ch == 4, sw, sh, orient, dw, dh, got);
     try testing.expectEqual(want_alpha, got_alpha);
     try testing.expectEqualSlices(u8, want, got);
 }
@@ -272,6 +281,44 @@ test "boxResize: identico al riferimento su RGB/RGBA, scale e tutti gli orientam
     }
 }
 
+test "boxResize: RGBA opaco identico al byte a RGB su tutte le scale e gli orientamenti EXIF" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x09a4);
+    const rnd = prng.random();
+
+    const cases = [_]struct { sw: usize, sh: usize, dw: usize, dh: usize }{
+        .{ .sw = 1, .sh = 1, .dw = 1, .dh = 1 },
+        .{ .sw = 17, .sh = 13, .dw = 17, .dh = 13 },
+        .{ .sw = 17, .sh = 13, .dw = 11, .dh = 7 },
+        .{ .sw = 32, .sh = 24, .dw = 16, .dh = 12 },
+        .{ .sw = 25, .sh = 19, .dw = 3, .dh = 2 },
+    };
+    for (cases) |c| {
+        const rgb = try gpa.alloc(u8, c.sw * c.sh * 3);
+        defer gpa.free(rgb);
+        rnd.bytes(rgb);
+        const rgba = try gpa.alloc(u8, c.sw * c.sh * 4);
+        defer gpa.free(rgba);
+        for (0..c.sw * c.sh) |i| {
+            rgba[i * 4 + 0] = rgb[i * 3 + 0];
+            rgba[i * 4 + 1] = rgb[i * 3 + 1];
+            rgba[i * 4 + 2] = rgb[i * 3 + 2];
+            rgba[i * 4 + 3] = 255;
+        }
+        const out_rgb = try gpa.alignedAlloc(u8, .@"4", c.dw * c.dh * 4);
+        defer gpa.free(out_rgb);
+        const out_rgba = try gpa.alignedAlloc(u8, .@"4", c.dw * c.dh * 4);
+        defer gpa.free(out_rgba);
+        for (0..10) |o| {
+            const ha3 = try boxResize(gpa, rgb.ptr, 3, false, c.sw, c.sh, @intCast(o), c.dw, c.dh, out_rgb);
+            const ha4 = try boxResize(gpa, rgba.ptr, 4, false, c.sw, c.sh, @intCast(o), c.dw, c.dh, out_rgba);
+            try testing.expect(!ha3);
+            try testing.expect(!ha4);
+            try testing.expectEqualSlices(u8, out_rgb, out_rgba);
+        }
+    }
+}
+
 test "boxResize: bordo netto opaco/trasparente senza aloni" {
     const gpa = testing.allocator;
     // 4×2 RGBA: metà sinistra rosso pieno (255,0,0,255), metà destra trasparente
@@ -283,7 +330,7 @@ test "boxResize: bordo netto opaco/trasparente senza aloni" {
         255, 0, 0, 255, 0, 0, 0, 0,
     };
     var out: [4]u8 align(4) = undefined;
-    const ha1 = try boxResize(gpa, &src_black_t, 4, 2, 2, 1, 1, 1, &out);
+    const ha1 = try boxResize(gpa, &src_black_t, 4, true, 2, 2, 1, 1, 1, &out);
     try testing.expect(ha1);
     try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 128 }, &out);
 
@@ -291,7 +338,7 @@ test "boxResize: bordo netto opaco/trasparente senza aloni" {
         255, 0, 0, 255, 255, 255, 255, 0,
         255, 0, 0, 255, 255, 255, 255, 0,
     };
-    const ha2 = try boxResize(gpa, &src_white_t, 4, 2, 2, 1, 1, 1, &out);
+    const ha2 = try boxResize(gpa, &src_white_t, 4, true, 2, 2, 1, 1, 1, &out);
     try testing.expect(ha2);
     try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 128 }, &out);
 
@@ -300,7 +347,7 @@ test "boxResize: bordo netto opaco/trasparente senza aloni" {
         10, 20, 30, 255, 30, 40, 50, 255,
     };
     var out2: [4]u8 align(4) = undefined;
-    const ha3 = try boxResize(gpa, &src_opaque, 4, 2, 1, 1, 1, 1, &out2);
+    const ha3 = try boxResize(gpa, &src_opaque, 4, true, 2, 1, 1, 1, 1, &out2);
     try testing.expect(!ha3);
     try testing.expectEqualSlices(u8, &.{ 20, 30, 40, 255 }, &out2);
 }

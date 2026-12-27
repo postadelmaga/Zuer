@@ -14,12 +14,13 @@ const builtin = @import("builtin");
 const enabled = builtin.os.tag == .linux and builtin.abi != .android;
 
 pub const RawPixels = struct {
-    /// Pixel RGBA32 (byte R, G, B, A) allineati a 4: possono essere ceduti
-    /// direttamente a `ImageData.pixels` senza copia quando non serve resize/EXIF.
+    /// Pixel RGB24 (`channels = 3`, quando il buffer passerà da `boxResize`) o
+    /// RGBA32 (`channels = 4`, ceduto zero-copy a `ImageData.pixels` quando non
+    /// servono resize/EXIF), sempre allineati a 4.
     pixels: []align(4) u8,
     width: usize,
     height: usize,
-    channels: usize, // sempre 4 (RGBA)
+    channels: usize, // 3 (RGB) o 4 (RGBA)
     has_alpha: bool,
 };
 
@@ -46,7 +47,8 @@ fn dlSym(comptime T: type, handle: *anyopaque, name: [*:0]const u8) ?T {
 
 // ── libturbojpeg.so.0 ───────────────────────────────────────────────────────
 const TjScalingFactor = extern struct { num: c_int, denom: c_int };
-const TJPF_RGBA: c_int = 7; // R, G, B, 0xFF in uscita dalla decompressione
+const TJPF_RGB: c_int = 0; // 3 byte/px quando il buffer passerà da `boxResize`
+const TJPF_RGBA: c_int = 7; // R, G, B, 0xFF per il percorso zero-copy
 const TJCS_CMYK: c_int = 3;
 const TJCS_YCCK: c_int = 4;
 
@@ -103,6 +105,7 @@ pub fn decodeJpeg(
     bytes: []const u8,
     max_dim: usize,
     max_source_pixels: usize,
+    needs_orient: bool,
 ) error{ ImageTooLarge, OutOfMemory }!?RawPixels {
     if (comptime !enabled) return null;
     if (bytes.len < 3 or bytes[0] != 0xFF or bytes[1] != 0xD8 or bytes[2] != 0xFF) return null;
@@ -144,14 +147,20 @@ pub fn decodeJpeg(
         }
     }
 
-    const total = std.math.mul(usize, out_w * out_h, 4) catch return error.ImageTooLarge;
+    // Se sta già entro `max_dim` e non va orientato, decodifica direttamente in
+    // RGBA32 allineato a 4 (zero-copy verso l'host). Se passerà comunque da
+    // `boxResize`, 3 byte/px (RGB) tagliano del 25% traffico RAM e allocazione.
+    const zero_copy = !needs_orient and out_w <= max_dim and out_h <= max_dim;
+    const ch: usize = if (zero_copy) 4 else 3;
+    const tj_fmt: c_int = if (zero_copy) TJPF_RGBA else TJPF_RGB;
+    const total = std.math.mul(usize, out_w * out_h, ch) catch return error.ImageTooLarge;
     const buf = try allocator.alignedAlloc(u8, .@"4", total);
     errdefer allocator.free(buf);
-    if (api.decompress2(h, bytes.ptr, @intCast(bytes.len), buf.ptr, @intCast(out_w), 0, @intCast(out_h), TJPF_RGBA, 0) != 0) {
+    if (api.decompress2(h, bytes.ptr, @intCast(bytes.len), buf.ptr, @intCast(out_w), 0, @intCast(out_h), tj_fmt, 0) != 0) {
         allocator.free(buf);
         return null;
     }
-    return .{ .pixels = buf, .width = out_w, .height = out_h, .channels = 4, .has_alpha = false };
+    return .{ .pixels = buf, .width = out_w, .height = out_h, .channels = ch, .has_alpha = false };
 }
 
 // ── libspng.so.0 ────────────────────────────────────────────────────────────
@@ -216,6 +225,7 @@ fn getSpng() ?*const SpngApi {
 pub fn decodePng(
     allocator: std.mem.Allocator,
     bytes: []const u8,
+    max_dim: usize,
     max_source_pixels: usize,
 ) error{ ImageTooLarge, OutOfMemory }!?RawPixels {
     if (comptime !enabled) return null;
@@ -234,21 +244,25 @@ pub fn decodePng(
     if (w * h > max_source_pixels) return error.ImageTooLarge;
 
     // 4 = gray+alpha, 6 = truecolor+alpha; 0/2/3 possono avere un chunk tRNS.
-    // Decodifichiamo sempre direttamente in RGBA8 allineato a 4 (per PNG opachi
-    // libspng scrive A=255), così il buffer può passare zero-copy all'host.
+    // Quando l'immagine sta entro `max_dim` (o ha alpha) decodifica in RGBA8
+    // allineato a 4 per il percorso zero-copy; per PNG opachi più grandi di
+    // `max_dim` (che passeranno da `boxResize`) usa RGB8 (3 byte/px).
     var trns_dummy: [272]u8 align(4) = undefined;
     const has_trns = api.getTrns(ctx, &trns_dummy) == 0;
     const has_alpha = ihdr.color_type == 4 or ihdr.color_type == 6 or has_trns;
+    const use_rgb = !has_alpha and (w > max_dim or h > max_dim);
+    const fmt: c_int = if (use_rgb) SPNG_FMT_RGB8 else SPNG_FMT_RGBA8;
+    const ch: usize = if (use_rgb) 3 else 4;
 
     var out_size: usize = 0;
-    if (api.decodedImageSize(ctx, SPNG_FMT_RGBA8, &out_size) != 0) return null;
-    if (out_size != w * h * 4) return null;
+    if (api.decodedImageSize(ctx, fmt, &out_size) != 0) return null;
+    if (out_size != w * h * ch) return null;
 
     const buf = try allocator.alignedAlloc(u8, .@"4", out_size);
     errdefer allocator.free(buf);
-    if (api.decodeImage(ctx, buf.ptr, out_size, SPNG_FMT_RGBA8, if (has_alpha) SPNG_DECODE_TRNS else 0) != 0) {
+    if (api.decodeImage(ctx, buf.ptr, out_size, fmt, if (has_alpha) SPNG_DECODE_TRNS else 0) != 0) {
         allocator.free(buf);
         return null;
     }
-    return .{ .pixels = buf, .width = w, .height = h, .channels = 4, .has_alpha = has_alpha };
+    return .{ .pixels = buf, .width = w, .height = h, .channels = ch, .has_alpha = has_alpha };
 }

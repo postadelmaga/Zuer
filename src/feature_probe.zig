@@ -254,9 +254,24 @@ fn probeDump(io: std.Io, gpa: std.mem.Allocator, path: []const u8, out: []const 
     var buf: [64 * 1024]u8 = undefined;
     var w = f.writer(io, &buf);
     w.interface.print("P6\n{d} {d}\n255\n", .{ im.width, im.height }) catch return report(false, "dump: scrittura", .{});
-    var i: usize = 0;
-    while (i + 4 <= im.pixels.len) : (i += 4) {
-        w.interface.writeAll(im.pixels[i..][0..3]) catch return report(false, "dump: scrittura", .{});
+    // PPM P6 (RGB24): impacchetta a blocchi da 2048 pixel per evitare milioni
+    // di chiamate writeAll da 3 byte sulle immagini grandi.
+    var rgb_chunk: [2048 * 3]u8 = undefined;
+    const n_px: usize = im.pixels.len / 4;
+    var px_i: usize = 0;
+    while (px_i < n_px) {
+        const take: usize = @min(@as(usize, 2048), n_px - px_i);
+        {
+            @setRuntimeSafety(false);
+            const src_ptr = im.pixels.ptr + px_i * 4;
+            for (0..take) |k| {
+                rgb_chunk[k * 3 + 0] = src_ptr[k * 4 + 0];
+                rgb_chunk[k * 3 + 1] = src_ptr[k * 4 + 1];
+                rgb_chunk[k * 3 + 2] = src_ptr[k * 4 + 2];
+            }
+        }
+        w.interface.writeAll(rgb_chunk[0 .. take * 3]) catch return report(false, "dump: scrittura", .{});
+        px_i += take;
     }
     w.interface.flush() catch return report(false, "dump: scrittura", .{});
     report(true, "dump: {s} → {s} ({d}x{d})", .{ std.fs.path.basename(path), out, im.width, im.height });

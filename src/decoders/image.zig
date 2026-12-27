@@ -252,7 +252,7 @@ fn svgDim(max_dim: usize) usize {
 
 // ── Codec in C compilati nel plugin (src/c/image_codecs.c, src/c/wic_decode.c) ──
 extern fn zuer_img_free(p: ?*anyopaque) void;
-extern fn zuer_webp_decode(data: [*]const u8, len: usize, max_pixels: c_int, out: *?[*]u8, w: *c_int, h: *c_int, ch: *c_int) c_int;
+extern fn zuer_webp_decode(data: [*]const u8, len: usize, max_pixels: c_int, out: *?[*]u8, w: *c_int, h: *c_int, ch: *c_int, has_alpha: *c_int) c_int;
 extern fn zuer_svg_rgba(data: [*:0]u8, max_dim: c_int, out: *?[*]u8, w: *c_int, h: *c_int) c_int;
 const wic = if (is_windows) struct {
     extern fn zuer_wic_rgba(data: [*]const u8, len: usize, max_pixels: c_int, is_heif: c_int, is_tiff: c_int, out: *?[*]u8, w: *c_int, h: *c_int, already_srgb: *c_int) c_int;
@@ -261,10 +261,10 @@ const imageio = if (is_macos) @import("image_imageio.zig") else struct {};
 
 /// Pixel RGBA da un codec C (malloc): ridimensionati conservando la trasparenza.
 fn finishC(rc: c_int, px: ?[*]u8, w: c_int, h: c_int, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
-    return finishCh(rc, px, 4, w, h, filename, max_dim, allocator);
+    return finishCh(rc, px, 4, true, w, h, filename, max_dim, allocator);
 }
 
-fn finishCh(rc: c_int, px: ?[*]u8, ch: c_int, w: c_int, h: c_int, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
+fn finishCh(rc: c_int, px: ?[*]u8, ch: c_int, may_have_alpha: bool, w: c_int, h: c_int, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
     switch (rc) {
         0 => {},
         -2 => return error.OutOfMemory,
@@ -275,7 +275,7 @@ fn finishCh(rc: c_int, px: ?[*]u8, ch: c_int, w: c_int, h: c_int, filename: []co
     defer zuer_img_free(p);
     if (w <= 0 or h <= 0) return error.InvalidImageSize;
     if (ch != 3 and ch != 4) return error.UnsupportedImageFormat;
-    return resizeToFit(p, @intCast(ch), @intCast(w), @intCast(h), 1, filename, max_dim, allocator);
+    return resizeToFit(p, @intCast(ch), may_have_alpha, @intCast(w), @intCast(h), 1, filename, max_dim, allocator);
 }
 
 fn decodeWebp(file_bytes: []const u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
@@ -283,8 +283,9 @@ fn decodeWebp(file_bytes: []const u8, filename: []const u8, max_dim: usize, allo
     var w: c_int = 0;
     var h: c_int = 0;
     var ch: c_int = 0;
-    const rc = zuer_webp_decode(file_bytes.ptr, file_bytes.len, @intCast(max_source_pixels), &px, &w, &h, &ch);
-    return finishCh(rc, px, ch, w, h, filename, max_dim, allocator);
+    var has_alpha: c_int = 0;
+    const rc = zuer_webp_decode(file_bytes.ptr, file_bytes.len, @intCast(max_source_pixels), &px, &w, &h, &ch, &has_alpha);
+    return finishCh(rc, px, ch, has_alpha != 0, w, h, filename, max_dim, allocator);
 }
 
 /// nanosvg: il parser lavora sul posto, quindi su una copia terminata da NUL.
@@ -346,7 +347,7 @@ fn decodeSystem(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
             }, .color_managed = true };
         }
         defer allocator.free(r.rgba);
-        return .{ .img = try resizeToFit(r.rgba.ptr, 4, r.width, r.height, 1, filename, max_dim, allocator), .color_managed = true };
+        return .{ .img = try resizeToFit(r.rgba.ptr, 4, r.has_alpha, r.width, r.height, 1, filename, max_dim, allocator), .color_managed = true };
     } else return error.UnsupportedImageFormat;
 }
 
@@ -357,9 +358,9 @@ fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
     // libspng SIMD. Quando le dimensioni stanno già entro `max_dim` e non c'è
     // rotazione EXIF, cedono direttamente il proprio buffer `[]align(4) u8` RGBA
     // senza alcuna copia intermedia.
-    if (try fast.decodeJpeg(allocator, file_bytes, max_dim, max_source_pixels)) |raw| {
-        const orient = exif.orientation(file_bytes);
-        if (orient <= 1 and raw.width <= max_dim and raw.height <= max_dim) {
+    const orient = exif.orientation(file_bytes);
+    if (try fast.decodeJpeg(allocator, file_bytes, max_dim, max_source_pixels, orient > 1)) |raw| {
+        if (raw.channels == 4 and orient <= 1 and raw.width <= max_dim and raw.height <= max_dim) {
             errdefer allocator.free(raw.pixels);
             return .{
                 .width = raw.width,
@@ -370,10 +371,10 @@ fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
             };
         }
         defer allocator.free(raw.pixels);
-        return resizeToFit(raw.pixels.ptr, raw.channels, raw.width, raw.height, orient, filename, max_dim, allocator);
+        return resizeToFit(raw.pixels.ptr, raw.channels, raw.has_alpha, raw.width, raw.height, orient, filename, max_dim, allocator);
     }
-    if (try fast.decodePng(allocator, file_bytes, max_source_pixels)) |raw| {
-        if (raw.width <= max_dim and raw.height <= max_dim) {
+    if (try fast.decodePng(allocator, file_bytes, max_dim, max_source_pixels)) |raw| {
+        if (raw.channels == 4 and raw.width <= max_dim and raw.height <= max_dim) {
             errdefer allocator.free(raw.pixels);
             return .{
                 .width = raw.width,
@@ -384,7 +385,7 @@ fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
             };
         }
         defer allocator.free(raw.pixels);
-        return resizeToFit(raw.pixels.ptr, raw.channels, raw.width, raw.height, 1, filename, max_dim, allocator);
+        return resizeToFit(raw.pixels.ptr, raw.channels, raw.has_alpha, raw.width, raw.height, 1, filename, max_dim, allocator);
     }
 
     // Dimensioni dall'header PRIMA di decodificare: il tetto vale anche per stb.
@@ -404,7 +405,7 @@ fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
     defer stbi_image_free(data);
 
     if (w <= 0 or h <= 0) return error.InvalidImageSize;
-    return resizeToFit(data, @intCast(want), @intCast(w), @intCast(h), exif.orientation(file_bytes), filename, max_dim, allocator);
+    return resizeToFit(data, @intCast(want), want == 4, @intCast(w), @intCast(h), exif.orientation(file_bytes), filename, max_dim, allocator);
 }
 
 /// Contenitore ISO-BMFF d'immagine (`....ftyp<brand>`): AVIF o HEIF.
@@ -504,14 +505,14 @@ fn decodeIcoDib(dib: []const u8, filename: []const u8, max_dim: usize, allocator
             }
         }
     }
-    return resizeToFit(data, 4, uw, uh, 1, filename, max_dim, allocator);
+    return resizeToFit(data, 4, true, uw, uh, 1, filename, max_dim, allocator);
 }
 
 /// Ridimensiona i pixel (`ch` = 3 RGB o 4 RGBA) per stare entro max_dim×max_dim
-/// (media per area pesata per alpha, solo riduzione), conservando la trasparenza
-/// e applicando l'orientamento EXIF `orient` (1 = nessuno), in un buffer RGBA32
-/// allineato a 4 di proprietà dell'allocator del chiamante.
-fn resizeToFit(src: [*]const u8, ch: usize, src_w: usize, src_h: usize, orient: u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
+/// (media per area pesata per alpha se `may_have_alpha`, altrimenti media opaca
+/// senza pesi), conservando la trasparenza e applicando l'orientamento EXIF
+/// `orient` (1 = nessuno), in un buffer RGBA32 allineato a 4.
+fn resizeToFit(src: [*]const u8, ch: usize, may_have_alpha: bool, src_w: usize, src_h: usize, orient: u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
     const fw: f32 = @floatFromInt(src_w);
     const fh: f32 = @floatFromInt(src_h);
     const fmax: f32 = @floatFromInt(max_dim);
@@ -528,7 +529,7 @@ fn resizeToFit(src: [*]const u8, ch: usize, src_w: usize, src_h: usize, orient: 
     errdefer allocator.free(name);
     const pixels = try allocator.alignedAlloc(u8, .@"4", dst_w * dst_h * 4);
     errdefer allocator.free(pixels);
-    const has_alpha = try fit.boxResize(allocator, src, ch, src_w, src_h, orient, dst_w, dst_h, pixels);
+    const has_alpha = try fit.boxResize(allocator, src, ch, may_have_alpha, src_w, src_h, orient, dst_w, dst_h, pixels);
 
     return .{
         .width = out_w,
