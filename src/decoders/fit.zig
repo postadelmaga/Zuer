@@ -1,5 +1,6 @@
-//! Riduzione a media per area (box filter) dei pixel decodificati, con alpha
-//! composto su bianco e orientamento EXIF, verso un buffer RGBA32 allineato a 4:
+//! Riduzione a media per area (box filter) dei pixel decodificati, conservando
+//! la trasparenza (media pesata per l'alpha, così ai bordi opaco/trasparente non
+//! compaiono aloni) e l'orientamento EXIF, verso un buffer RGBA32 allineato a 4:
 //! il cuore di `resizeToFit` del plugin immagini. Puro Zig, senza dipendenze:
 //! testato da `zig build test` contro l'implementazione per-pixel di riferimento,
 //! byte per byte.
@@ -7,14 +8,27 @@
 const std = @import("std");
 const exif = @import("exif.zig");
 
+/// Vero se almeno un pixel del buffer RGBA ha alpha < 255. Usato per marcare
+/// `ImageData.has_alpha`: i file RGBA completamente opachi non pagano il
+/// percorso di composizione trasparente e `v` non fa nulla su di essi.
+pub fn hasTransparency(rgba: []const u8) bool {
+    var i: usize = 3;
+    while (i < rgba.len) : (i += 4) {
+        if (rgba[i] < 255) return true;
+    }
+    return false;
+}
+
 /// Riduce `src` (`src_w`×`src_h`, `ch` = 3 RGB o 4 RGBA) a `dst_w`×`dst_h` (taglia
 /// nello spazio della SORGENTE, ≤ di quella sorgente) e scrive in `out` l'immagine
 /// già orientata secondo `orient` (1 = nessun orientamento): `out_w×out_h×4` byte
-/// RGBA (`a = 255`), con `out_w`/`out_h` scambiati per gli orientamenti 5..8.
+/// RGBA non premoltiplicati, con `out_w`/`out_h` scambiati per gli orientamenti 5..8.
+/// Ritorna true se l'output contiene almeno un pixel con alpha < 255.
 ///
-/// Ogni pixel è la media intera (troncata) del blocco sorgente
-/// [x0, x1) × [y0, y1), x0 = dx·src_w / dst_w, x1 = max(x0 + 1, (dx + 1)·src_w / dst_w).
-/// I bordi dei blocchi si calcolano una volta per colonna e per riga.
+/// Per sorgenti a 3 canali ogni pixel è la media intera (troncata) del blocco
+/// sorgente [x0, x1) × [y0, y1) con alpha = 255. Per sorgenti a 4 canali i canali
+/// RGB sono mediati con peso pari all'alpha di ciascun pixel (evita aloni neri o
+/// bianchi ai bordi trasparenti) e l'alpha è la media arrotondata del blocco.
 pub fn boxResize(
     gpa: std.mem.Allocator,
     src: [*]const u8,
@@ -25,7 +39,7 @@ pub fn boxResize(
     dst_w: usize,
     dst_h: usize,
     out: []align(4) u8,
-) error{OutOfMemory}!void {
+) error{OutOfMemory}!bool {
     std.debug.assert(ch == 3 or ch == 4);
     std.debug.assert(dst_w >= 1 and dst_h >= 1 and dst_w <= src_w and dst_h <= src_h);
     const swap = orient >= 5 and orient <= 8;
@@ -34,17 +48,20 @@ pub fn boxResize(
     std.debug.assert(out.len == out_w * out_h * 4);
     const oriented = orient >= 2 and orient <= 8;
 
-    // Fast-path 1:1 senza orientamento: per sorgente 3 canali espande RGB→RGBA
-    // (a=255) senza allocare le tabelle dei bordi.
-    if (ch == 3 and !oriented and dst_w == src_w and dst_h == src_h) {
-        const n = src_w * src_h;
-        for (0..n) |i| {
-            out[i * 4 + 0] = src[i * 3 + 0];
-            out[i * 4 + 1] = src[i * 3 + 1];
-            out[i * 4 + 2] = src[i * 3 + 2];
-            out[i * 4 + 3] = 255;
+    // Fast-path 1:1 senza orientamento: nessuna allocazione delle tabelle bordi.
+    if (!oriented and dst_w == src_w and dst_h == src_h) {
+        if (ch == 3) {
+            const n = src_w * src_h;
+            for (0..n) |i| {
+                out[i * 4 + 0] = src[i * 3 + 0];
+                out[i * 4 + 1] = src[i * 3 + 1];
+                out[i * 4 + 2] = src[i * 3 + 2];
+                out[i * 4 + 3] = 255;
+            }
+            return false;
         }
-        return;
+        @memcpy(out, src[0..out.len]);
+        return hasTransparency(out);
     }
 
     const xs = try gpa.alloc(usize, 2 * dst_w);
@@ -54,29 +71,13 @@ pub fn boxResize(
     blockEdges(xs, src_w, dst_w);
     blockEdges(ys, src_h, dst_h);
 
-    switch (ch) {
+    return switch (ch) {
         inline 3, 4 => |c| if (oriented)
             resizeLoop(c, true, src, src_w, xs, ys, orient, dst_w, dst_h, out_w, out_h, out)
         else
             resizeLoop(c, false, src, src_w, xs, ys, orient, dst_w, dst_h, out_w, out_h, out),
         else => unreachable,
-    }
-}
-
-/// Compone sul posto un buffer RGBA su sfondo bianco (`a = 255`): usato sul
-/// percorso zero-copy 1:1 senza orientamento quando il codec (es. libspng) ha
-/// già decodificato nel buffer finale `[]align(4) u8`.
-pub fn flattenOnWhiteInPlace(rgba: []u8) void {
-    var i: usize = 0;
-    while (i + 4 <= rgba.len) : (i += 4) {
-        const a: u64 = rgba[i + 3];
-        if (a != 255) {
-            inline for (0..3) |c| {
-                rgba[i + c] = @intCast((@as(u64, rgba[i + c]) * a + 255 * (255 - a) + 127) / 255);
-            }
-            rgba[i + 3] = 255;
-        }
-    }
+    };
 }
 
 /// `edges[2i]`, `edges[2i + 1]` = [inizio, fine) del blocco sorgente della cella i.
@@ -101,7 +102,8 @@ fn resizeLoop(
     out_w: usize,
     out_h: usize,
     out: []align(4) u8,
-) void {
+) bool {
+    var has_alpha = false;
     for (0..out_h) |oy| {
         for (0..out_w) |ox| {
             const sp = if (oriented) exif.srcCoord(orient, dst_w, dst_h, ox, oy) else [2]usize{ ox, oy };
@@ -109,26 +111,47 @@ fn resizeLoop(
             const x1 = xs[2 * sp[0] + 1];
             const y0 = ys[2 * sp[1]];
             const y1 = ys[2 * sp[1] + 1];
-            var sum = [3]u64{ 0, 0, 0 };
-            for (y0..y1) |sy| {
-                const row = src + sy * src_w * ch;
-                for (x0..x1) |sx| {
-                    const s = row + sx * ch;
-                    if (ch == 4 and s[3] != 255) {
-                        // Composizione su bianco: c·a + 255·(255−a), in unità 1/255.
-                        const a: u64 = s[3];
-                        inline for (0..3) |c| sum[c] += (@as(u64, s[c]) * a + 255 * (255 - a) + 127) / 255;
-                    } else {
+            const count: u64 = @intCast((y1 - y0) * (x1 - x0));
+            const d = (oy * out_w + ox) * 4;
+            if (ch == 3) {
+                var sum = [3]u64{ 0, 0, 0 };
+                for (y0..y1) |sy| {
+                    const row = src + sy * src_w * 3;
+                    for (x0..x1) |sx| {
+                        const s = row + sx * 3;
                         inline for (0..3) |c| sum[c] += s[c];
                     }
                 }
+                inline for (0..3) |c| out[d + c] = divCount(sum[c], count);
+                out[d + 3] = 255;
+            } else {
+                var sum = [3]u64{ 0, 0, 0 };
+                var sum_a: u64 = 0;
+                for (y0..y1) |sy| {
+                    const row = src + sy * src_w * 4;
+                    for (x0..x1) |sx| {
+                        const s = row + sx * 4;
+                        const a: u64 = s[3];
+                        inline for (0..3) |c| sum[c] += @as(u64, s[c]) * a;
+                        sum_a += a;
+                    }
+                }
+                const out_a: u8 = @intCast((sum_a + count / 2) / count);
+                if (out_a < 255) has_alpha = true;
+                if (sum_a == 0) {
+                    out[d + 0] = 0;
+                    out[d + 1] = 0;
+                    out[d + 2] = 0;
+                    out[d + 3] = 0;
+                } else {
+                    const half = sum_a / 2;
+                    inline for (0..3) |c| out[d + c] = @intCast((sum[c] + half) / sum_a);
+                    out[d + 3] = out_a;
+                }
             }
-            const count: u64 = @intCast((y1 - y0) * (x1 - x0));
-            const d = (oy * out_w + ox) * 4;
-            inline for (0..3) |c| out[d + c] = divCount(sum[c], count);
-            out[d + 3] = 255;
         }
     }
+    return has_alpha;
 }
 
 /// `sum / count` (troncata), con la divisione a 64 bit solo dove serve: i blocchi
@@ -144,11 +167,12 @@ inline fn divCount(sum: u64, count: u64) u8 {
 
 const testing = std.testing;
 
-/// Implementazione per-pixel di riferimento (RGBA opaco con alpha composta su bianco).
-fn reference(src: [*]const u8, ch: usize, src_w: usize, src_h: usize, orient: u8, dst_w: usize, dst_h: usize, out: []u8) void {
+/// Implementazione per-pixel di riferimento (RGB opaco o RGBA pesato per alpha).
+fn reference(src: [*]const u8, ch: usize, src_w: usize, src_h: usize, orient: u8, dst_w: usize, dst_h: usize, out: []u8) bool {
     const swap = orient >= 5 and orient <= 8;
     const out_w = if (swap) dst_h else dst_w;
     const out_h = if (swap) dst_w else dst_h;
+    var has_alpha = false;
     for (0..out_h) |oy| {
         for (0..out_w) |ox| {
             const sp = exif.srcCoord(orient, dst_w, dst_h, ox, oy);
@@ -158,24 +182,52 @@ fn reference(src: [*]const u8, ch: usize, src_w: usize, src_h: usize, orient: u8
             const y1 = @max(y0 + 1, (dy + 1) * src_h / dst_h);
             const x0 = dx * src_w / dst_w;
             const x1 = @max(x0 + 1, (dx + 1) * src_w / dst_w);
-            var sum = [3]u64{ 0, 0, 0 };
-            for (y0..y1) |sy| {
-                for (x0..x1) |sx| {
-                    const s = (sy * src_w + sx) * ch;
-                    if (ch == 4 and src[s + 3] != 255) {
-                        const a: u64 = src[s + 3];
-                        inline for (0..3) |c| sum[c] += (@as(u64, src[s + c]) * a + 255 * (255 - a) + 127) / 255;
-                    } else {
+            const count: u64 = @intCast((y1 - y0) * (x1 - x0));
+            const d = (oy * out_w + ox) * 4;
+            if (ch == 3) {
+                var sum = [3]u64{ 0, 0, 0 };
+                for (y0..y1) |sy| {
+                    for (x0..x1) |sx| {
+                        const s = (sy * src_w + sx) * 3;
                         inline for (0..3) |c| sum[c] += src[s + c];
                     }
                 }
+                inline for (0..3) |c| out[d + c] = @intCast(sum[c] / count);
+                out[d + 3] = 255;
+            } else {
+                var sum = [3]u64{ 0, 0, 0 };
+                var sum_a: u64 = 0;
+                for (y0..y1) |sy| {
+                    for (x0..x1) |sx| {
+                        const s = (sy * src_w + sx) * 4;
+                        const a: u64 = src[s + 3];
+                        inline for (0..3) |c| sum[c] += @as(u64, src[s + c]) * a;
+                        sum_a += a;
+                    }
+                }
+                const out_a: u8 = @intCast((sum_a + count / 2) / count);
+                if (out_a < 255) has_alpha = true;
+                if (sum_a == 0) {
+                    // Nel caso 1:1 non orientato `boxResize` fa memcpy preservando i
+                    // byte RGB anche dove a==0.
+                    if (dst_w == src_w and dst_h == src_h and !(orient >= 2 and orient <= 8)) {
+                        const s = (y0 * src_w + x0) * 4;
+                        inline for (0..4) |c| out[d + c] = src[s + c];
+                    } else {
+                        out[d + 0] = 0;
+                        out[d + 1] = 0;
+                        out[d + 2] = 0;
+                        out[d + 3] = 0;
+                    }
+                } else {
+                    const half = sum_a / 2;
+                    inline for (0..3) |c| out[d + c] = @intCast((sum[c] + half) / sum_a);
+                    out[d + 3] = out_a;
+                }
             }
-            const count: u64 = @intCast((y1 - y0) * (x1 - x0));
-            const d = (oy * out_w + ox) * 4;
-            inline for (0..3) |c| out[d + c] = @intCast(sum[c] / count);
-            out[d + 3] = 255;
         }
     }
+    return has_alpha;
 }
 
 fn expectSame(gpa: std.mem.Allocator, src: []const u8, ch: usize, sw: usize, sh: usize, orient: u8, dw: usize, dh: usize) !void {
@@ -183,8 +235,9 @@ fn expectSame(gpa: std.mem.Allocator, src: []const u8, ch: usize, sw: usize, sh:
     defer gpa.free(want);
     const got = try gpa.alignedAlloc(u8, .@"4", dw * dh * 4);
     defer gpa.free(got);
-    reference(src.ptr, ch, sw, sh, orient, dw, dh, want);
-    try boxResize(gpa, src.ptr, ch, sw, sh, orient, dw, dh, got);
+    const want_alpha = reference(src.ptr, ch, sw, sh, orient, dw, dh, want);
+    const got_alpha = try boxResize(gpa, src.ptr, ch, sw, sh, orient, dw, dh, got);
+    try testing.expectEqual(want_alpha, got_alpha);
     try testing.expectEqualSlices(u8, want, got);
 }
 
@@ -219,20 +272,35 @@ test "boxResize: identico al riferimento su RGB/RGBA, scale e tutti gli orientam
     }
 }
 
-test "boxResize: composizione su bianco (alpha 0, 128, 255)" {
+test "boxResize: bordo netto opaco/trasparente senza aloni" {
     const gpa = testing.allocator;
-    // 3×1 RGBA: nero trasparente → bianco; rosso a metà → rosa (255,128,128); blu opaco → blu.
-    const src = [_]u8{
-        0,   0, 0,   0,
-        255, 0, 0,   128,
-        0,   0, 200, 255,
+    // 4×2 RGBA: metà sinistra rosso pieno (255,0,0,255), metà destra trasparente
+    // con RGB nero (0,0,0,0) nella prima riga e bianco (255,255,255,0) nella seconda.
+    // Riducendo a 2×1 (blocchi 2×2 su ciascuna metà) o a 1×1 (tutto il bordo):
+    // il colore risultante DEVE restare rosso puro (255,0,0), senza alone nero né bianco.
+    const src_black_t = [_]u8{
+        255, 0, 0, 255, 0, 0, 0, 0,
+        255, 0, 0, 255, 0, 0, 0, 0,
     };
-    var out: [12]u8 align(4) = undefined;
-    try boxResize(gpa, &src, 4, 3, 1, 1, 3, 1, &out);
-    try testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255, 255, 127, 127, 255, 0, 0, 200, 255 }, &out);
+    var out: [4]u8 align(4) = undefined;
+    const ha1 = try boxResize(gpa, &src_black_t, 4, 2, 2, 1, 1, 1, &out);
+    try testing.expect(ha1);
+    try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 128 }, &out);
 
-    // Verifica anche `flattenOnWhiteInPlace` identico al byte.
-    var inp = src;
-    flattenOnWhiteInPlace(&inp);
-    try testing.expectEqualSlices(u8, &out, &inp);
+    const src_white_t = [_]u8{
+        255, 0, 0, 255, 255, 255, 255, 0,
+        255, 0, 0, 255, 255, 255, 255, 0,
+    };
+    const ha2 = try boxResize(gpa, &src_white_t, 4, 2, 2, 1, 1, 1, &out);
+    try testing.expect(ha2);
+    try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 128 }, &out);
+
+    // Immagine RGBA completamente opaca → has_alpha = false.
+    const src_opaque = [_]u8{
+        10, 20, 30, 255, 30, 40, 50, 255,
+    };
+    var out2: [4]u8 align(4) = undefined;
+    const ha3 = try boxResize(gpa, &src_opaque, 4, 2, 1, 1, 1, 1, &out2);
+    try testing.expect(!ha3);
+    try testing.expectEqualSlices(u8, &.{ 20, 30, 40, 255 }, &out2);
 }

@@ -908,7 +908,21 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
             }
         },
         KEY_R => rotateView(app_state),
-        KEY_V => if (is_mesh) toggleVoxel(app_state),
+        KEY_V => {
+            if (is_mesh) {
+                toggleVoxel(app_state);
+            } else if (!is_pdf and !is_text) {
+                // Immagini con trasparenza reale: cicla lo sfondo (scacchiera,
+                // vetro, bianco, scuro) senza ridecodificare né ricostruire i mip.
+                // Su immagini opache e PDF non fa nulla.
+                app_state.shared.mutex.lockUncancelable(app_state.io);
+                if (app_state.shared.decoded == .image and app_state.shared.static_has_alpha) {
+                    app_state.shared.alpha_bg = app_state.shared.alpha_bg.next();
+                    app_state.shared.file_changed = true;
+                }
+                app_state.shared.mutex.unlock(app_state.io);
+            }
+        },
         else => {},
     }
 }

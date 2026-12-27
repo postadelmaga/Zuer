@@ -376,7 +376,7 @@ pub fn prepareFor(state: *GuiAppState, d: *decoder_mod.Decoded, path: []const u8
                 pre.rgba = r;
                 // Costruisci la piramide mip QUI fuori lock: il renderWorker la
                 // riceve pronta allo swap senza bloccare `shared.mutex` al primo frame.
-                pre.mips.ensure(state.gpa, r, @intCast(img.width), @intCast(img.height), 0);
+                pre.mips.ensure(state.gpa, r, @intCast(img.width), @intCast(img.height), 0, img.has_alpha);
             }
         },
         else => {},
@@ -558,7 +558,7 @@ pub fn prepareFileInstall(state: *GuiAppState, new_decoded_in: decoder_mod.Decod
             if (rgba == null and img.pixels.len > 0) {
                 rgba = @constCast(img.pixels);
                 img.pixels = &.{};
-                mips.ensure(state.gpa, rgba.?, @intCast(img.width), @intCast(img.height), 0);
+                mips.ensure(state.gpa, rgba.?, @intCast(img.width), @intCast(img.height), 0, img.has_alpha);
             }
         }
         if (has_video and (layout.winKindFromExt(new_path) == .video or layout.isMidiPath(new_path))) {

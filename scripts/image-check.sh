@@ -43,17 +43,31 @@ if [[ $OS == windows ]]; then optional "$IMG/logo.avif"; optional "$IMG/rose.hei
 else must doc "$(W "$IMG/logo.avif")"; must doc "$(W "$IMG/rose.heic")"; fi
 
 echo "── contenuto: colori, trasparenza, orientamento EXIF"
-must pixel "$(W "$IMG/alpha.png")" 0.04 0.05 255 255 255   # trasparente → bianco
-must pixel "$(W "$IMG/alpha.png")" 0.5 0.5 0 0 255
-must pixel "$(W "$IMG/alpha.webp")" 0.04 0.05 255 255 255
-must pixel "$(W "$IMG/alpha.webp")" 0.5 0.5 0 0 255
+must has-alpha "$(W "$IMG/alpha.png")" 1
+must rgba "$(W "$IMG/alpha.png")" 0.04 0.05 0 0 0 0 0         # trasparente reale (a=0)
+must rgba "$(W "$IMG/alpha.png")" 0.5 0.5 0 0 255 255 0
+must has-alpha "$(W "$IMG/alpha.webp")" 1
+must rgba "$(W "$IMG/alpha.webp")" 0.04 0.05 0 0 0 0 0
+must rgba "$(W "$IMG/alpha.webp")" 0.5 0.5 0 0 255 255 0
+must has-alpha "$(W "$IMG/logo.svg")" 1
+must rgba "$(W "$IMG/logo.svg")" 0.99 0.02 0 0 0 0 0          # SVG senza sfondo bianco forzato
+must rgba "$(W "$IMG/logo.svg")" 0.05 0.3 0 0 255 255 48
+must has-alpha "$(W "$IMG/logo.svgz")" 1
+must rgba "$(W "$IMG/logo.svgz")" 0.99 0.02 0 0 0 0 0
+must rgba "$(W "$IMG/logo.svgz")" 0.05 0.3 0 0 255 255 48
+must has-alpha "$(W "$IMG/rose.jpg")" 0
+must has-alpha "$(W "$IMG/logo.png")" 0
+# Verifica anche nanosvg (senza rsvg-convert nel PATH): niente sfondo bianco forzato.
+if [[ $OS != windows ]]; then
+  run_no_rsvg() { PATH=/nonexistent "$PROBE" "$@" 2>&1 | tr -d '\r'; return "${PIPESTATUS[0]}"; }
+  run_no_rsvg has-alpha "$(W "$IMG/logo.svg")" 1 || FAIL=1
+  run_no_rsvg rgba "$(W "$IMG/logo.svg")" 0.99 0.02 0 0 0 0 0 || FAIL=1
+  run_no_rsvg rgba "$(W "$IMG/logo.svg")" 0.05 0.3 0 0 255 255 48 || FAIL=1
+fi
 must pixel "$(W "$IMG/anim.webp")" 0.5 0.5 255 0 0          # primo fotogramma
 must pixel "$(W "$IMG/png-entry.ico")" 0.5 0.5 0 0 255      # vince la voce PNG 64x64
 must pixel "$(W "$IMG/icon8.ico")" 0.2 0.5 255 0 0          # DIB a palette
 must pixel "$(W "$IMG/icon8.ico")" 0.8 0.5 255 255 255
-must pixel "$(W "$IMG/logo.svg")" 0.05 0.3 0 0 255
-must pixel "$(W "$IMG/logo.svg")" 0.99 0.02 255 255 255
-must pixel "$(W "$IMG/logo.svgz")" 0.05 0.3 0 0 255
 # Sorgente 200x100: metà sinistra rossa, destra blu.
 must pixel "$(W "$IMG/orient6.jpg")" 0.5 0.2 255 0 0        # 90° orario: rosso in alto
 must pixel "$(W "$IMG/orient6.jpg")" 0.5 0.8 0 0 255

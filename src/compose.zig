@@ -348,12 +348,37 @@ pub fn rotateRgba(gpa: std.mem.Allocator, src: []const u8, w: u32, h: u32, quart
     return dst;
 }
 
+/// Sfondo di presentazione delle immagini con trasparenza (`has_alpha`), ciclato
+/// col tasto `v` e mantenuto fra un'immagine e l'altra nella sessione.
+/// - `checker`: scacchiera neutra (predefinita), fissa rispetto alla finestra
+///   con quadretti costanti durante zoom, pan e rotazione;
+/// - `glass`: vetro della finestra (alpha non premoltiplicata come `composeTextFrame`);
+/// - `light`: bianco pieno;
+/// - `dark`: scuro neutro.
+pub const AlphaBg = enum {
+    checker,
+    glass,
+    light,
+    dark,
+
+    pub fn next(self: AlphaBg) AlphaBg {
+        return switch (self) {
+            .checker => .glass,
+            .glass => .light,
+            .light => .dark,
+            .dark => .checker,
+        };
+    }
+};
+
 /// Catena mip dell'immagine statica: livello 0 = il buffer sorgente (NON
 /// posseduto), i successivi sono riduzioni box-filter 2× possedute. `composeFrame`
 /// campiona bilineare dal livello più vicino alla scala di presentazione, così le
 /// foto ridotte nella finestra non mostrano aliasing/shimmer (nearest solo oltre
 /// 4× di ingrandimento, dove i pixel sono l'informazione). Ricostruita pigramente
 /// quando il buffer sorgente cambia (`ensure`); ~1/3 della memoria dell'immagine.
+/// Quando `has_alpha` è vero i livelli sono ridotti pesando i colori per l'alpha
+/// (`downsample2xAlpha`) così ai bordi opaco/trasparente non compaiono aloni.
 pub const MipChain = struct {
     const max_levels = 8;
     levels: [max_levels][]const u8 = @splat(&[_]u8{}),
@@ -362,17 +387,19 @@ pub const MipChain = struct {
     n: u8 = 0,
     src_ptr: ?[*]const u8 = null,
     src_serial: u32 = 0,
+    src_has_alpha: bool = false,
 
     /// (Ri)costruisce la catena se `src` è cambiato. `serial` identifica il
     /// contenuto (cresce a ogni immagine nuova): puntatore e dimensioni da soli
     /// non distinguono due foto della stessa fotocamera allocate, una dopo
     /// l'altra, allo stesso indirizzo — si vedrebbero i mip della precedente.
-    pub fn ensure(self: *MipChain, gpa: std.mem.Allocator, src: []const u8, w: u32, h: u32, serial: u32) void {
+    pub fn ensure(self: *MipChain, gpa: std.mem.Allocator, src: []const u8, w: u32, h: u32, serial: u32, has_alpha: bool) void {
         if (self.src_ptr) |p| {
-            if (p == src.ptr and self.ws[0] == w and self.hs[0] == h and self.src_serial == serial) return;
+            if (p == src.ptr and self.ws[0] == w and self.hs[0] == h and self.src_serial == serial and self.src_has_alpha == has_alpha) return;
         }
         self.release(gpa);
         self.src_serial = serial;
+        self.src_has_alpha = has_alpha;
         if (w == 0 or h == 0 or src.len < @as(usize, w) * h * 4) return;
         self.levels[0] = src;
         self.ws[0] = w;
@@ -388,7 +415,10 @@ pub const MipChain = struct {
             const nh = ph / 2;
             if (nw == 0 or nh == 0) break;
             const buf = gpa.alloc(u8, @as(usize, nw) * nh * 4) catch break;
-            downsample2x(self.levels[self.n - 1], pw, buf, nw, nh);
+            if (has_alpha)
+                downsample2xAlpha(self.levels[self.n - 1], pw, buf, nw, nh)
+            else
+                downsample2x(self.levels[self.n - 1], pw, buf, nw, nh);
             self.levels[self.n] = buf;
             self.ws[self.n] = nw;
             self.hs[self.n] = nh;
@@ -409,7 +439,8 @@ pub const MipChain = struct {
     }
 };
 
-/// Riduzione 2× a media di blocchi 2×2 (box filter), RGBA8 con SIMD a 4 canali.
+/// Riduzione 2× a media di blocchi 2×2 (box filter), RGBA8 con SIMD a 4 canali
+/// per immagini opache.
 fn downsample2x(src: []const u8, sw: u32, dst: []u8, dw: u32, dh: u32) void {
     @setRuntimeSafety(false);
     const V4 = @Vector(4, u16);
@@ -434,12 +465,324 @@ fn downsample2x(src: []const u8, sw: u32, dst: []u8, dw: u32, dh: u32) void {
     }
 }
 
+/// Riduzione 2× a blocchi 2×2 pesata per l'alpha: evita aloni scuri o chiari
+/// sui bordi tra pixel opachi e pixel trasparenti.
+fn downsample2xAlpha(src: []const u8, sw: u32, dst: []u8, dw: u32, dh: u32) void {
+    @setRuntimeSafety(false);
+    const stride: usize = @as(usize, sw) * 4;
+    var y: u32 = 0;
+    while (y < dh) : (y += 1) {
+        const r0 = @as(usize, y) * 2 * stride;
+        const r1 = r0 + stride;
+        const doff = @as(usize, y) * dw * 4;
+        var x: u32 = 0;
+        while (x < dw) : (x += 1) {
+            const c0 = r0 + @as(usize, x) * 8;
+            const c1 = r1 + @as(usize, x) * 8;
+            const p00 = src[c0..][0..4];
+            const p01 = src[c0 + 4 ..][0..4];
+            const p10 = src[c1..][0..4];
+            const p11 = src[c1 + 4 ..][0..4];
+            const a00: u32 = p00[3];
+            const a01: u32 = p01[3];
+            const a10: u32 = p10[3];
+            const a11: u32 = p11[3];
+            const a_sum = a00 + a01 + a10 + a11;
+            const d = dst[doff + @as(usize, x) * 4 ..][0..4];
+            if (a_sum == 0) {
+                d.* = .{ 0, 0, 0, 0 };
+            } else {
+                const half = a_sum / 2;
+                inline for (0..3) |k| {
+                    const num = @as(u32, p00[k]) * a00 + @as(u32, p01[k]) * a01 + @as(u32, p10[k]) * a10 + @as(u32, p11[k]) * a11;
+                    d[k] = @intCast((num + half) / a_sum);
+                }
+                d[3] = @intCast((a_sum + 2) >> 2);
+            }
+        }
+    }
+}
+
+/// Dimensione del quadretto della scacchiera neutra in pixel di finestra (costante
+/// con zoom, pan e rotazione).
+pub const checker_tile_px: u32 = 12;
+const checker_light: u32 = 204;
+const checker_dark: u32 = 153;
+const bg_dark_rgb = [3]u32{ 24, 24, 28 };
+
+/// Compone un pixel straight RGBA `(r, g, b, a)` sullo sfondo `alpha_bg` alle
+/// coordinate finestra `(dx, dy)`. In modalità `.glass` conserva lo straight
+/// alpha (convenzione di `composeTextFrame` / `chrome.stageFrame`).
+inline fn compositeAlphaPixel(dst: *[4]u8, r: u8, g: u8, b: u8, a: u8, dx: u32, dy: u32, alpha_bg: AlphaBg) void {
+    if (alpha_bg == .glass) {
+        if (a == 0) {
+            dst.* = .{ 0, 0, 0, 0 };
+        } else {
+            dst.* = .{ r, g, b, a };
+        }
+        return;
+    }
+    if (a == 255) {
+        dst.* = .{ r, g, b, 255 };
+        return;
+    }
+    const bg: [3]u32 = switch (alpha_bg) {
+        .checker => blk: {
+            const tile = ((dx / checker_tile_px) ^ (dy / checker_tile_px)) & 1;
+            const c = if (tile == 0) checker_light else checker_dark;
+            break :blk .{ c, c, c };
+        },
+        .light => .{ 255, 255, 255 },
+        .dark => bg_dark_rgb,
+        .glass => unreachable,
+    };
+    if (a == 0) {
+        dst.* = .{ @intCast(bg[0]), @intCast(bg[1]), @intCast(bg[2]), 255 };
+        return;
+    }
+    const af: u32 = a;
+    const inv: u32 = 255 - af;
+    dst[0] = @intCast((@as(u32, r) * af + bg[0] * inv + 127) / 255);
+    dst[1] = @intCast((@as(u32, g) * af + bg[1] * inv + 127) / 255);
+    dst[2] = @intCast((@as(u32, b) * af + bg[2] * inv + 127) / 255);
+    dst[3] = 255;
+}
+
+/// Bilineare pesato per l'alpha sui 4 texel `(a, b, c, d)` con pesi frazionari
+/// `(wu, wv)` in `0..255`: evita aloni sui bordi tra colore opaco e trasparente.
+inline fn sampleBilinearAlpha(a: *const [4]u8, b: *const [4]u8, c: *const [4]u8, d: *const [4]u8, wu: u32, wv: u32) [4]u8 {
+    const iw = 256 - wu;
+    const ih = 256 - wv;
+    const wa0: u64 = @as(u64, iw * ih) * a[3];
+    const wa1: u64 = @as(u64, wu * ih) * b[3];
+    const wa2: u64 = @as(u64, iw * wv) * c[3];
+    const wa3: u64 = @as(u64, wu * wv) * d[3];
+    const sum_wa = wa0 + wa1 + wa2 + wa3;
+    if (sum_wa == 0) return .{ 0, 0, 0, 0 };
+    const half = sum_wa / 2;
+    const out_a: u8 = @intCast((sum_wa + 32768) >> 16);
+    var out: [4]u8 = undefined;
+    inline for (0..3) |k| {
+        const num = @as(u64, a[k]) * wa0 + @as(u64, b[k]) * wa1 + @as(u64, c[k]) * wa2 + @as(u64, d[k]) * wa3;
+        out[k] = @intCast((num + half) / sum_wa);
+    }
+    out[3] = out_a;
+    return out;
+}
+
+/// Percorso di composizione per immagini con trasparenza (`has_alpha = true`):
+/// bilineare pesato per alpha o nearest, poi composizione sullo sfondo scelto
+/// (`alpha_bg`) con scacchiera fissa in coordinate finestra. Separato dal loop
+/// opaco così quest'ultimo non paga alcun costo aggiuntivo.
+fn composeAlphaFrame(
+    composited_rgba: []align(4) u8,
+    W: u32,
+    start_x: u32,
+    end_x: u32,
+    start_y: u32,
+    end_y: u32,
+    fit_x: i32,
+    fit_y: i32,
+    src: []const u8,
+    sw: u32,
+    sh: u32,
+    rw: u32,
+    rh: u32,
+    rotation: u2,
+    inv_w: u64,
+    inv_h: u64,
+    bilinear: bool,
+    alpha_bg: AlphaBg,
+) void {
+    @setRuntimeSafety(false);
+    const row_px = end_x - start_x;
+    const start_rx = @as(u64, @intCast(@as(i32, @intCast(start_x)) - fit_x));
+    const sw_us: usize = sw;
+
+    if (bilinear) {
+        const half: i64 = 1 << 31;
+        const step: i64 = @intCast(inv_w);
+        const start_u_fp: i64 = @as(i64, @intCast((start_rx * 2 + 1) * inv_w / 2)) - half;
+        var py = start_y;
+        while (py < end_y) : (py += 1) {
+            const idx_row = py * W * 4;
+            if (start_x > 0) @memset(composited_rgba[idx_row .. idx_row + start_x * 4], 0);
+            if (end_x < W) @memset(composited_rgba[idx_row + end_x * 4 .. idx_row + W * 4], 0);
+
+            const ry = @as(u64, @intCast(@as(i32, @intCast(py)) - fit_y));
+            var v_fp: i64 = @as(i64, @intCast((ry * 2 + 1) * inv_h / 2)) - half;
+            if (v_fp < 0) v_fp = 0;
+            const lv0: u32 = @min(@as(u32, @intCast(v_fp >> 32)), rh - 1);
+            const lv1: u32 = @min(lv0 + 1, rh - 1);
+            const wv: u32 = @intCast((v_fp >> 24) & 0xFF);
+            const dst_bytes = composited_rgba[idx_row + start_x * 4 ..][0 .. row_px * 4];
+            var u_fp: i64 = start_u_fp;
+
+            switch (rotation) {
+                0 => {
+                    const row0 = src[@as(usize, lv0) * sw_us * 4 ..];
+                    const row1 = src[@as(usize, lv1) * sw_us * 4 ..];
+                    var i: usize = 0;
+                    while (i < row_px) : (i += 1) {
+                        const uc: i64 = if (u_fp < 0) 0 else u_fp;
+                        const lu0: u32 = @min(@as(u32, @intCast(uc >> 32)), rw - 1);
+                        const lu1: u32 = @min(lu0 + 1, rw - 1);
+                        const wu: u32 = @intCast((uc >> 24) & 0xFF);
+                        const px = sampleBilinearAlpha(
+                            row0[@as(usize, lu0) * 4 ..][0..4],
+                            row0[@as(usize, lu1) * 4 ..][0..4],
+                            row1[@as(usize, lu0) * 4 ..][0..4],
+                            row1[@as(usize, lu1) * 4 ..][0..4],
+                            wu,
+                            wv,
+                        );
+                        compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], px[0], px[1], px[2], px[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                        u_fp += step;
+                    }
+                },
+                1 => {
+                    const sx0: usize = lv0;
+                    const sx1: usize = lv1;
+                    var i: usize = 0;
+                    while (i < row_px) : (i += 1) {
+                        const uc: i64 = if (u_fp < 0) 0 else u_fp;
+                        const lu0: u32 = @min(@as(u32, @intCast(uc >> 32)), rw - 1);
+                        const lu1: u32 = @min(lu0 + 1, rw - 1);
+                        const wu: u32 = @intCast((uc >> 24) & 0xFF);
+                        const sy0: usize = sh - 1 - lu0;
+                        const sy1: usize = sh - 1 - lu1;
+                        const px = sampleBilinearAlpha(
+                            src[(sy0 * sw_us + sx0) * 4 ..][0..4],
+                            src[(sy1 * sw_us + sx0) * 4 ..][0..4],
+                            src[(sy0 * sw_us + sx1) * 4 ..][0..4],
+                            src[(sy1 * sw_us + sx1) * 4 ..][0..4],
+                            wu,
+                            wv,
+                        );
+                        compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], px[0], px[1], px[2], px[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                        u_fp += step;
+                    }
+                },
+                2 => {
+                    const row0 = src[@as(usize, sh - 1 - lv0) * sw_us * 4 ..];
+                    const row1 = src[@as(usize, sh - 1 - lv1) * sw_us * 4 ..];
+                    var i: usize = 0;
+                    while (i < row_px) : (i += 1) {
+                        const uc: i64 = if (u_fp < 0) 0 else u_fp;
+                        const lu0: u32 = @min(@as(u32, @intCast(uc >> 32)), rw - 1);
+                        const lu1: u32 = @min(lu0 + 1, rw - 1);
+                        const wu: u32 = @intCast((uc >> 24) & 0xFF);
+                        const sx0: usize = sw - 1 - lu0;
+                        const sx1: usize = sw - 1 - lu1;
+                        const px = sampleBilinearAlpha(
+                            row0[sx0 * 4 ..][0..4],
+                            row0[sx1 * 4 ..][0..4],
+                            row1[sx0 * 4 ..][0..4],
+                            row1[sx1 * 4 ..][0..4],
+                            wu,
+                            wv,
+                        );
+                        compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], px[0], px[1], px[2], px[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                        u_fp += step;
+                    }
+                },
+                3 => {
+                    const sx0: usize = sw - 1 - lv0;
+                    const sx1: usize = sw - 1 - lv1;
+                    var i: usize = 0;
+                    while (i < row_px) : (i += 1) {
+                        const uc: i64 = if (u_fp < 0) 0 else u_fp;
+                        const lu0: u32 = @min(@as(u32, @intCast(uc >> 32)), rw - 1);
+                        const lu1: u32 = @min(lu0 + 1, rw - 1);
+                        const wu: u32 = @intCast((uc >> 24) & 0xFF);
+                        const sy0: usize = lu0;
+                        const sy1: usize = lu1;
+                        const px = sampleBilinearAlpha(
+                            src[(sy0 * sw_us + sx0) * 4 ..][0..4],
+                            src[(sy1 * sw_us + sx0) * 4 ..][0..4],
+                            src[(sy0 * sw_us + sx1) * 4 ..][0..4],
+                            src[(sy1 * sw_us + sx1) * 4 ..][0..4],
+                            wu,
+                            wv,
+                        );
+                        compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], px[0], px[1], px[2], px[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                        u_fp += step;
+                    }
+                },
+            }
+        }
+        return;
+    }
+
+    // Nearest: con `.checker` non si copia la riga precedente perché la scacchiera
+    // cambia in base a `py` della finestra.
+    var py = start_y;
+    while (py < end_y) : (py += 1) {
+        const idx_row = py * W * 4;
+        if (start_x > 0) @memset(composited_rgba[idx_row .. idx_row + start_x * 4], 0);
+        if (end_x < W) @memset(composited_rgba[idx_row + end_x * 4 .. idx_row + W * 4], 0);
+
+        const ry = @as(u64, @intCast(@as(i32, @intCast(py)) - fit_y));
+        const v = @min(@as(u32, @intCast((ry * inv_h) >> 32)), rh - 1);
+        const dst_bytes = composited_rgba[idx_row + start_x * 4 ..][0 .. row_px * 4];
+        var rx_fp = start_rx * inv_w;
+
+        switch (rotation) {
+            0 => {
+                const s_row_offset: usize = @as(usize, v) * sw_us;
+                var i: usize = 0;
+                while (i < row_px) : (i += 1) {
+                    const sx = @min(@as(u32, @intCast(rx_fp >> 32)), sw - 1);
+                    rx_fp += inv_w;
+                    const p = src[(s_row_offset + sx) * 4 ..][0..4];
+                    compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                }
+            },
+            1 => {
+                const sx: usize = v;
+                var i: usize = 0;
+                while (i < row_px) : (i += 1) {
+                    const u = @min(@as(u32, @intCast(rx_fp >> 32)), rw - 1);
+                    rx_fp += inv_w;
+                    const sy: usize = sh - 1 - u;
+                    const p = src[(sy * sw_us + sx) * 4 ..][0..4];
+                    compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                }
+            },
+            2 => {
+                const s_row_offset: usize = @as(usize, sh - 1 - v) * sw_us;
+                var i: usize = 0;
+                while (i < row_px) : (i += 1) {
+                    const u = @min(@as(u32, @intCast(rx_fp >> 32)), rw - 1);
+                    rx_fp += inv_w;
+                    const sx: usize = sw - 1 - u;
+                    const p = src[(s_row_offset + sx) * 4 ..][0..4];
+                    compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                }
+            },
+            3 => {
+                const sx: usize = sw - 1 - v;
+                var i: usize = 0;
+                while (i < row_px) : (i += 1) {
+                    const u = @min(@as(u32, @intCast(rx_fp >> 32)), rw - 1);
+                    rx_fp += inv_w;
+                    const sy: usize = u;
+                    const p = src[(sy * sw_us + sx) * 4 ..][0..4];
+                    compositeAlphaPixel(dst_bytes[i * 4 ..][0..4], p[0], p[1], p[2], p[3], start_x + @as(u32, @intCast(i)), py, alpha_bg);
+                }
+            },
+        }
+    }
+}
+
 /// Compositing di un'immagine (o frame mesh/video) in aspect-fit a tutto schermo con
 /// rotazione O(1) (`rotation`: quarti di giro orari), zoom e pan. Copre SEMPRE
 /// l'intero buffer W×H (margini azzerati riga per riga): il chiamante non deve
 /// pulirlo prima. `src_rgba` e `mips` restano nell'orientamento nativo (`src_w × src_h`):
 /// con `mips` campiona bilineare dal livello mip più vicino alla scala (con dimensioni
 /// ruotate); senza, bilineare sul sorgente; nearest a scala 1:1 esatta e oltre 4×.
+/// Se `has_alpha` è falso usa il percorso opaco senza alcun costo aggiuntivo;
+/// altrimenti applica campionamento pesato per alpha e composizione su `alpha_bg`.
 pub fn composeFrame(
     composited_rgba: []align(4) u8,
     W: u32,
@@ -452,6 +795,8 @@ pub fn composeFrame(
     pan_x: f32,
     pan_y: f32,
     mips: ?*const MipChain,
+    has_alpha: bool,
+    alpha_bg: AlphaBg,
 ) void {
     // Sorgente vuota (es. video non apribile → dims 0): riempi lo sfondo e
     // basta — l'aspect 0/0 darebbe NaN e il panic di @intFromFloat qui sotto.
@@ -523,6 +868,11 @@ pub fn composeFrame(
     const exact = inv_w == (@as(u64, 1) << 32) and inv_h == (@as(u64, 1) << 32);
     const scale = @as(f32, @floatFromInt(fit_w_zoomed)) / @as(f32, @floatFromInt(rw));
     const bilinear = !exact and scale < 4.0;
+
+    if (has_alpha) {
+        composeAlphaFrame(composited_rgba, W, start_x, end_x, start_y, end_y, fit_x, fit_y, src, sw, sh, rw, rh, rotation, inv_w, inv_h, bilinear, alpha_bg);
+        return;
+    }
 
     // Loop caldo per-pixel (ricampionamento del frame ogni present): gli indici sono
     // già clampati (`@min` con rw-1/rh-1), quindi disattiviamo i controlli di
@@ -768,7 +1118,7 @@ test "zoom al 100%: copia esatta della sorgente, senza ricampionare" {
         defer gpa.free(out);
         // Il fattore del doppio click (input.toggleFitActual).
         const z100 = @as(f32, @floatFromInt(sw)) / aspect_fit.sizePx(sw, sh, W, H).?[0];
-        composeFrame(out, W, H, src, sw, sh, 0, z100, 0, 0, null);
+        composeFrame(out, W, H, src, sw, sh, 0, z100, 0, 0, null, false, .checker);
         const fit_x = @divFloor(@as(i64, W) - sw, 2);
         const fit_y = @divFloor(@as(i64, H) - sh, 2);
         for (0..H) |y| for (0..W) |x| {
@@ -892,8 +1242,8 @@ test "composeFrame rotazione O(1): identita pixel per pixel con rotateRgba sui 4
             const phys = try rotateRgba(gpa, src, c.sw, c.sh, rot);
             defer gpa.free(phys);
 
-            composeFrame(out_direct, c.W, c.H, src, c.sw, c.sh, rot, z, c.px, c.py, null);
-            composeFrame(out_ref, c.W, c.H, phys, rdims[0], rdims[1], 0, z, c.px, c.py, null);
+            composeFrame(out_direct, c.W, c.H, src, c.sw, c.sh, rot, z, c.px, c.py, null, false, .checker);
+            composeFrame(out_ref, c.W, c.H, phys, rdims[0], rdims[1], 0, z, c.px, c.py, null, false, .checker);
             try std.testing.expectEqualSlices(u8, out_ref, out_direct);
         }
     }
@@ -918,7 +1268,7 @@ test "composeFrame rotazione O(1) con MipChain: identita esatta per dimensioni d
 
         var mc_native: MipChain = .{};
         defer mc_native.deinit(gpa);
-        mc_native.ensure(gpa, src, sw, sh, 1);
+        mc_native.ensure(gpa, src, sw, sh, 1, false);
         try std.testing.expect(mc_native.n >= 3);
 
         const out_direct = try gpa.alignedAlloc(u8, .@"4", @as(usize, W) * H * 4);
@@ -932,15 +1282,15 @@ test "composeFrame rotazione O(1) con MipChain: identita esatta per dimensioni d
             defer gpa.free(phys);
             var mc_ref: MipChain = .{};
             defer mc_ref.deinit(gpa);
-            mc_ref.ensure(gpa, phys, rdims[0], rdims[1], 1);
+            mc_ref.ensure(gpa, phys, rdims[0], rdims[1], 1, false);
 
             for ([_]struct { z: f32, px: f32, py: f32 }{
                 .{ .z = 1.0, .px = 0, .py = 0 }, // usa livello mip 2 (256×192 / 192×256)
                 .{ .z = 2.0, .px = 35, .py = -20 }, // usa livello mip 1 (512×384 / 384×512)
                 .{ .z = 3.5, .px = -40, .py = 50 }, // usa livello 0
             }) |v| {
-                composeFrame(out_direct, W, H, src, sw, sh, rot, v.z, v.px, v.py, &mc_native);
-                composeFrame(out_ref, W, H, phys, rdims[0], rdims[1], 0, v.z, v.px, v.py, &mc_ref);
+                composeFrame(out_direct, W, H, src, sw, sh, rot, v.z, v.px, v.py, &mc_native, false, .checker);
+                composeFrame(out_ref, W, H, phys, rdims[0], rdims[1], 0, v.z, v.px, v.py, &mc_ref, false, .checker);
                 try std.testing.expectEqualSlices(u8, out_ref, out_direct);
             }
         }
@@ -962,7 +1312,7 @@ test "composeFrame rotazione O(1) con MipChain: identita esatta per dimensioni d
 
         var mc_native: MipChain = .{};
         defer mc_native.deinit(gpa);
-        mc_native.ensure(gpa, src, sw, sh, 1);
+        mc_native.ensure(gpa, src, sw, sh, 1, false);
 
         const out_direct = try gpa.alignedAlloc(u8, .@"4", @as(usize, W) * H * 4);
         defer gpa.free(out_direct);
@@ -971,7 +1321,7 @@ test "composeFrame rotazione O(1) con MipChain: identita esatta per dimensioni d
 
         for ([_]u2{ 0, 1, 2, 3 }) |rot| {
             // A zoom 1.2 in 400×300 viene selezionato il livello mip 1 (512×384).
-            composeFrame(out_direct, W, H, src, sw, sh, rot, 1.2, 15, -10, &mc_native);
+            composeFrame(out_direct, W, H, src, sw, sh, rot, 1.2, 15, -10, &mc_native, false, .checker);
             const mip1_rot = try rotateRgba(gpa, mc_native.levels[1], mc_native.ws[1], mc_native.hs[1], rot);
             defer gpa.free(mip1_rot);
             const m1d = rotatedDims(mc_native.ws[1], mc_native.hs[1], rot);
@@ -991,8 +1341,118 @@ test "composeFrame rotazione O(1) con MipChain: identita esatta per dimensioni d
             mc_syn.hs[1] = m1d[1];
             mc_syn.n = 2;
             mc_syn.src_ptr = dummy.ptr;
-            composeFrame(out_ref, W, H, dummy, l0d[0], l0d[1], 0, 1.2, 15, -10, &mc_syn);
+            composeFrame(out_ref, W, H, dummy, l0d[0], l0d[1], 0, 1.2, 15, -10, &mc_syn, false, .checker);
             try std.testing.expectEqualSlices(u8, out_ref, out_direct);
         }
     }
+}
+
+test "trasparenza: bordo netto opaco/trasparente senza aloni in bilineare e MipChain" {
+    const gpa = std.testing.allocator;
+
+    // 1) Bilineare livello 0: metà sinistra rosso puro opaco (255,0,0,255),
+    //    metà destra nero trasparente (0,0,0,0) o bianco trasparente (255,255,255,0).
+    //    In modalità `.glass` ogni pixel del bordo con alpha > 0 deve restare
+    //    rosso puro (R=255, G=0, B=0), mai scurito verso il nero né schiarito verso il bianco.
+    for ([_][4]u8{ .{ 0, 0, 0, 0 }, .{ 255, 255, 255, 0 } }) |tpx| {
+        const sw: u32 = 8;
+        const sh: u32 = 4;
+        const src = try gpa.alignedAlloc(u8, .@"4", sw * sh * 4);
+        defer gpa.free(src);
+        for (0..sh) |y| for (0..sw) |x| {
+            const o = (y * sw + x) * 4;
+            src[o..][0..4].* = if (x < sw / 2) .{ 255, 0, 0, 255 } else tpx;
+        };
+        const W: u32 = 24;
+        const H: u32 = 12;
+        const out = try gpa.alignedAlloc(u8, .@"4", W * H * 4);
+        defer gpa.free(out);
+        composeFrame(out, W, H, src, sw, sh, 0, 1.0, 0, 0, null, true, .glass);
+
+        var saw_semi = false;
+        for (0..H) |y| for (0..W) |x| {
+            const p = out[(y * W + x) * 4 ..][0..4];
+            if (p[3] > 0) {
+                if (p[3] < 255) saw_semi = true;
+                try std.testing.expectEqual(@as(u8, 255), p[0]);
+                try std.testing.expectEqual(@as(u8, 0), p[1]);
+                try std.testing.expectEqual(@as(u8, 0), p[2]);
+            }
+        };
+        try std.testing.expect(saw_semi);
+    }
+
+    // 2) MipChain con has_alpha = true (1024×512): metà sinistra verde puro (0,220,0,255),
+    //    metà destra nero trasparente (0,0,0,0), spostata di 1 px (x=511 opaco, x=512 trasparente)
+    //    così il blocco 2×2 del livello mip 1 mescola opaco e trasparente.
+    {
+        const sw: u32 = 1024;
+        const sh: u32 = 512;
+        const src = try gpa.alignedAlloc(u8, .@"4", sw * sh * 4);
+        defer gpa.free(src);
+        for (0..sh) |y| for (0..sw) |x| {
+            const o = (y * sw + x) * 4;
+            src[o..][0..4].* = if (x < 511) .{ 0, 220, 0, 255 } else .{ 0, 0, 0, 0 };
+        };
+        var mc: MipChain = .{};
+        defer mc.deinit(gpa);
+        mc.ensure(gpa, src, sw, sh, 1, true);
+        try std.testing.expect(mc.n >= 2);
+        // Al confine x=255 del livello 1 (colonne 510 opaca + 511 trasparente):
+        // alpha = 128 e colore ancora puro (0, 220, 0), nessun alone nero!
+        const edge = mc.levels[1][255 * 4 ..][0..4];
+        try std.testing.expectEqualSlices(u8, &.{ 0, 220, 0, 128 }, edge);
+    }
+}
+
+test "trasparenza: 4 sfondi e scacchiera fissa nella finestra con zoom, pan e rotazione" {
+    const gpa = std.testing.allocator;
+    // 2×2 completamente trasparente (a=0) e un pixel blu semitrasparente.
+    const sw: u32 = 40;
+    const sh: u32 = 40;
+    const src = try gpa.alignedAlloc(u8, .@"4", sw * sh * 4);
+    defer gpa.free(src);
+    @memset(src, 0);
+
+    const W: u32 = 80;
+    const H: u32 = 80;
+    const out = try gpa.alignedAlloc(u8, .@"4", W * H * 4);
+    defer gpa.free(out);
+
+    // 1) Scacchiera: un punto fisso (dx, dy) dentro l'immagine deve avere lo
+    //    stesso colore di scacchiera cambiando zoom, pan e rotazione!
+    const px_a: u32 = 30;
+    const py_a: u32 = 30;
+    const px_b: u32 = 30 + checker_tile_px;
+    const py_b: u32 = 30;
+    composeFrame(out, W, H, src, sw, sh, 0, 1.0, 0, 0, null, true, .checker);
+    const col_a = out[(py_a * W + px_a) * 4 ..][0..4].*;
+    const col_b = out[(py_b * W + px_b) * 4 ..][0..4].*;
+    try std.testing.expect(col_a[0] != col_b[0]);
+    try std.testing.expectEqual(@as(u8, 255), col_a[3]);
+
+    for ([_]struct { rot: u2, z: f32, px: f32, py: f32 }{
+        .{ .rot = 1, .z = 1.0, .px = 0, .py = 0 },
+        .{ .rot = 2, .z = 1.5, .px = 7, .py = -5 },
+        .{ .rot = 3, .z = 5.0, .px = -3, .py = 4 }, // nearest >= 4x
+    }) |c| {
+        composeFrame(out, W, H, src, sw, sh, c.rot, c.z, c.px, c.py, null, true, .checker);
+        try std.testing.expectEqualSlices(u8, &col_a, out[(py_a * W + px_a) * 4 ..][0..4]);
+        try std.testing.expectEqualSlices(u8, &col_b, out[(py_b * W + px_b) * 4 ..][0..4]);
+    }
+
+    // 2) Vetro, bianco, scuro su pixel con alpha = 0 e alpha = 128.
+    src[0..4].* = .{ 200, 100, 50, 128 };
+    // Vetro: conserva straight alpha; trasparente puro → (0,0,0,0).
+    composeFrame(out, 40, 40, src, sw, sh, 0, 1.0, 0, 0, null, true, .glass);
+    try std.testing.expectEqualSlices(u8, &.{ 200, 100, 50, 128 }, out[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, out[4..8]);
+    // Bianco: alpha 0 → (255,255,255,255).
+    composeFrame(out, 40, 40, src, sw, sh, 0, 1.0, 0, 0, null, true, .light);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255 }, out[4..8]);
+    try std.testing.expectEqual(@as(u8, 255), out[3]);
+    // Scuro: alpha 0 → (24,24,28,255).
+    composeFrame(out, 40, 40, src, sw, sh, 0, 1.0, 0, 0, null, true, .dark);
+    try std.testing.expectEqualSlices(u8, &.{ 24, 24, 28, 255 }, out[4..8]);
+    try std.testing.expectEqual(@as(u8, 255), out[3]);
 }

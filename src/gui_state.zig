@@ -181,6 +181,9 @@ pub const GuiAppState = struct {
         /// Vero se `static_rgba` proviene da un'immagine con pixel trasparenti
         /// (`ImageData.has_alpha`): abilita la composizione su sfondo e il tasto `v`.
         static_has_alpha: bool = false,
+        /// Sfondo di presentazione per le immagini con trasparenza (tasto `v`):
+        /// inizia sulla scacchiera neutra e si mantiene fra immagini nella sessione.
+        alpha_bg: compose.AlphaBg = .checker,
         /// Larghezza di finestra per cui il documento testuale/tabella/markdown
         /// corrente è stato impaginato (`rasterizeText`): usata da `compose.textBlitGeom`
         /// e `compose.textScrollContentW` per tenere stabile il testo e non far

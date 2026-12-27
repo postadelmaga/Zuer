@@ -543,3 +543,20 @@ test "immagine larga: A4 orizzontale" {
     defer gpa.free(pdf2);
     try std.testing.expect(std.mem.indexOf(u8, pdf2, "/MediaBox [0 0 595.28 841.89]") != null);
 }
+
+test "stampa immagine con trasparenza: composta su bianco" {
+    const gpa = std.testing.allocator;
+    // 3×1 RGBA: trasparente nero → bianco (255,255,255); rosso al 50% → (255,127,127); blu opaco → (0,0,200).
+    const px = [_]u8{
+        0,   0, 0,   0,
+        255, 0, 0,   128,
+        0,   0, 200, 255,
+    };
+    const r0 = try rotate(gpa, &px, 3, 1, 0);
+    defer gpa.free(r0.px);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255, 127, 127, 0, 0, 200 }, r0.px);
+
+    const r1 = try rotate(gpa, &px, 3, 1, 1);
+    defer gpa.free(r1.px);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255, 127, 127, 0, 0, 200 }, r1.px);
+}

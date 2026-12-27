@@ -245,23 +245,50 @@ fn makeThumb(gpa: std.mem.Allocator, pixels: []const u8, sw: usize, sh: usize) ?
             var r: u32 = 0;
             var g: u32 = 0;
             var b: u32 = 0;
+            var a_sum: u32 = 0;
             var cnt: u32 = 0;
             var sy = y0;
             while (sy < y1) : (sy += step_y) {
                 var sx = x0;
                 while (sx < x1) : (sx += step_x) {
                     const o = (sy * sw + sx) * 4;
-                    r += pixels[o];
-                    g += pixels[o + 1];
-                    b += pixels[o + 2];
+                    const a: u32 = pixels[o + 3];
+                    r += @as(u32, pixels[o]) * a;
+                    g += @as(u32, pixels[o + 1]) * a;
+                    b += @as(u32, pixels[o + 2]) * a;
+                    a_sum += a;
                     cnt += 1;
                 }
             }
             const o = (dy * dw + dx) * 4;
-            rgba[o] = @intCast(r / cnt);
-            rgba[o + 1] = @intCast(g / cnt);
-            rgba[o + 2] = @intCast(b / cnt);
-            rgba[o + 3] = 255;
+            const avg_a: u32 = (a_sum + cnt / 2) / cnt;
+            if (avg_a == 255) {
+                const half = a_sum / 2;
+                rgba[o] = @intCast((r + half) / a_sum);
+                rgba[o + 1] = @intCast((g + half) / a_sum);
+                rgba[o + 2] = @intCast((b + half) / a_sum);
+                rgba[o + 3] = 255;
+            } else {
+                // Scacchiera neutra da 8 px: leggibile sia per loghi scuri sia chiari.
+                const tile = ((dx / 8) ^ (dy / 8)) & 1;
+                const bg: u32 = if (tile == 0) 204 else 153;
+                if (a_sum == 0) {
+                    rgba[o] = @intCast(bg);
+                    rgba[o + 1] = @intCast(bg);
+                    rgba[o + 2] = @intCast(bg);
+                    rgba[o + 3] = 255;
+                } else {
+                    const half = a_sum / 2;
+                    const sr = (r + half) / a_sum;
+                    const sg = (g + half) / a_sum;
+                    const sb = (b + half) / a_sum;
+                    const inv = 255 - avg_a;
+                    rgba[o] = @intCast((sr * avg_a + bg * inv + 127) / 255);
+                    rgba[o + 1] = @intCast((sg * avg_a + bg * inv + 127) / 255);
+                    rgba[o + 2] = @intCast((sb * avg_a + bg * inv + 127) / 255);
+                    rgba[o + 3] = 255;
+                }
+            }
         }
     }
     return .{ .rgba = rgba, .w = @intCast(dw), .h = @intCast(dh) };
@@ -289,13 +316,13 @@ const thumb_header_len: usize = 12;
 /// Dimensione della voce più grande possibile: header + miniatura `thumb_max`².
 const thumb_file_max: usize = thumb_header_len + thumb_max * thumb_max * 4;
 /// Vedi `thumbCacheName`: entra nel nome del file di cache.
-const thumb_pixels_rev: u8 = 3;
+const thumb_pixels_rev: u8 = 4;
 
-/// Formati da cui il plugin immagini legge un profilo ICC o i codici CICP
-/// (src/decoders/icc.zig).
-fn iccFormat(name: []const u8) bool {
+/// Formati immagine i cui pixel dipendono da profili ICC/CICP o dalla gestione
+/// del canale alpha (src/decoders/icc.zig, #71).
+fn pixelRevFormat(name: []const u8) bool {
     const ext = decoder_mod.getExtension(name);
-    inline for (.{ "jpg", "jpeg", "jpe", "jfif", "png", "tif", "tiff", "webp", "heic", "heif", "hif", "avif", "psd" }) |x| {
+    inline for (.{ "jpg", "jpeg", "jpe", "jfif", "png", "tif", "tiff", "webp", "heic", "heif", "hif", "avif", "psd", "svg", "svgz", "ico", "gif", "tga", "bmp", "jxl", "exr", "dds" }) |x| {
         if (extEqCi(ext, x)) return true;
     }
     return false;
@@ -313,13 +340,13 @@ var tmp_seq: std.atomic.Value(u64) = .init(0);
 /// Il chiamante libera. null solo in OOM.
 fn thumbCacheName(gpa: std.mem.Allocator, real_dir: []const u8, name: []const u8, mtime_ns: i128, size: u64) ?[]u8 {
     var h = std.hash.Wyhash.init(0x7a756572); // "zuer"
-    // Revisione dei pixel delle immagini con profilo colore possibile: cambia
-    // quando il decode dà colori diversi a parità di file, così le miniature
-    // vecchie non restano in cache. 2 = profili ICC e CICP SDR applicati (prima
-    // le immagini ProPhoto/Adobe RGB/P3 uscivano coi colori grezzi); 3 = HDR PQ
-    // e HLG mappati in sRGB. Solo per questi formati: le miniature di video,
-    // PDF e documenti (costose) restano valide.
-    if (iccFormat(name)) h.update(&.{thumb_pixels_rev});
+    // Revisione dei pixel delle immagini con profilo colore o alpha possibile:
+    // cambia quando il decode dà pixel diversi a parità di file, così le
+    // miniature vecchie non restano in cache. 2 = profili ICC e CICP SDR;
+    // 3 = HDR PQ e HLG mappati in sRGB; 4 = trasparenza reale composta su
+    // scacchiera neutra. Solo per questi formati: le miniature di video, PDF e
+    // documenti (costose) restano valide.
+    if (pixelRevFormat(name)) h.update(&.{thumb_pixels_rev});
     h.update(real_dir);
     h.update("/");
     h.update(name);

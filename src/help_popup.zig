@@ -39,10 +39,10 @@ pub const sections = [_]Section{
         .{ .k = "v", .d = "solo audio / video" },
         .{ .k = "c  n  o", .d = "YouTube: sottotitoli, coda, web" },
     } },
-    .{ .title = "Testo, PDF, 3D", .entries = &.{
+    .{ .title = "Immagini, testo, PDF, 3D", .entries = &.{
         .{ .k = "PagSu PagGiù", .d = "scorri / pagina" },
         .{ .k = mod ++ "A", .d = "seleziona tutto il testo" },
-        .{ .k = "v", .d = "voxel (modelli 3D)" },
+        .{ .k = "v", .d = "sfondo trasparente / voxel 3D" },
         .{ .k = "Invio  Esc", .d = "archivi: apri voce / elenco" },
     } },
     .{ .title = "Ricerca YouTube", .entries = &.{

@@ -9,12 +9,13 @@
 //! un RAW da 50 MP si decodifica già ridotto. Se la miniatura fallisce si ripiega
 //! sull'immagine intera.
 //!
-//! I pixel escono già composti su bianco (la bitmap è riempita di bianco prima di
-//! disegnarci l'immagine): RGBA con alpha 255, allocati con `gpa`.
+//! I pixel conservano la trasparenza reale: il contesto viene azzerato prima di
+//! disegnare l'immagine e i canali premoltiplicati (`kCGImageAlphaPremultipliedLast`)
+//! vengono riconvertiti a straight RGBA, allocati con `gpa`.
 
 const std = @import("std");
 
-pub const Raster = struct { width: usize, height: usize, rgba: []align(4) u8 };
+pub const Raster = struct { width: usize, height: usize, rgba: []align(4) u8, has_alpha: bool };
 
 const CFTypeRef = ?*anyopaque;
 const CGFloat = f64;
@@ -35,8 +36,6 @@ const Core = struct {
     CGColorSpaceRelease: *const fn (CFTypeRef) callconv(.c) void,
     CGBitmapContextCreate: *const fn (?*anyopaque, usize, usize, usize, usize, CFTypeRef, u32) callconv(.c) CFTypeRef,
     CGContextRelease: *const fn (CFTypeRef) callconv(.c) void,
-    CGContextSetRGBFillColor: *const fn (CFTypeRef, CGFloat, CGFloat, CGFloat, CGFloat) callconv(.c) void,
-    CGContextFillRect: *const fn (CFTypeRef, CGRect) callconv(.c) void,
     CGContextDrawImage: *const fn (CFTypeRef, CGRect, CFTypeRef) callconv(.c) void,
 };
 
@@ -143,6 +142,7 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, max_dim: usize, max_pix
 
     const rgba = try gpa.alignedAlloc(u8, .@"4", w * h * 4);
     errdefer gpa.free(rgba);
+    @memset(rgba, 0);
     const cs = (if (api_.srgb) |*s| s.CGColorSpaceCreateWithName(s.kCGColorSpaceSRGB.*) else null) orelse
         a.CGColorSpaceCreateDeviceRGB() orelse return error.ImageIoFailed;
     defer a.CGColorSpaceRelease(cs);
@@ -150,8 +150,26 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, max_dim: usize, max_pix
         return error.ImageIoFailed;
     defer a.CGContextRelease(ctx);
     const rect: CGRect = .{ .x = 0, .y = 0, .w = @floatFromInt(w), .h = @floatFromInt(h) };
-    a.CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
-    a.CGContextFillRect(ctx, rect);
     a.CGContextDrawImage(ctx, rect, img);
-    return .{ .width = w, .height = h, .rgba = rgba };
+
+    // CoreGraphics scrive RGB premoltiplicati per alpha: riconverti a straight RGBA.
+    var has_alpha = false;
+    var i: usize = 0;
+    while (i < rgba.len) : (i += 4) {
+        const al = rgba[i + 3];
+        if (al < 255) {
+            has_alpha = true;
+            if (al == 0) {
+                rgba[i + 0] = 0;
+                rgba[i + 1] = 0;
+                rgba[i + 2] = 0;
+            } else {
+                inline for (0..3) |c| {
+                    const v = (@as(u32, rgba[i + c]) * 255 + al / 2) / al;
+                    rgba[i + c] = @intCast(@min(v, 255));
+                }
+            }
+        }
+    }
+    return .{ .width = w, .height = h, .rgba = rgba, .has_alpha = has_alpha };
 }

@@ -872,7 +872,7 @@ fn renderWorker(
                     } else {
                         // composeFrame copre l'intero buffer fr.w×fr.h (interno + margini
                         // azzerati riga per riga): nessun memset preventivo.
-                        compose.composeFrame(composited_rgba.*, fr.w, fr.h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, 0, 1.0, 0.0, 0.0, null);
+                        compose.composeFrame(composited_rgba.*, fr.w, fr.h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, 0, 1.0, 0.0, 0.0, null, false, .checker);
                     }
                     const raster: ?*glyph.Raster = if (name_raster) |*r| r else null;
                     // Sottotitoli YouTube (toggle `c`): cue corrente sopra i controlli,
@@ -1195,9 +1195,9 @@ fn renderWorker(
                     const vz = input.viewZoom(state.shared.zoom, pdf_fs, cur_w, cur_h, dims[0], dims[1]);
                     // Mantieni l'immagine sempre centrata / dentro i bordi (no re-center manuale).
                     input.clampImagePan(&state.shared.pan_x, &state.shared.pan_y, vz, cur_w, cur_h, dims[0], dims[1]);
-                    // Catena mip nell'orientamento nativo (nessun rebuild su rotazione).
-                    state.shared.mips.ensure(state.gpa, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.static_serial);
-                    compose.composeFrame(composited_rgba.*, cur_w, cur_h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, &state.shared.mips);
+                    // Catena mip nell'orientamento nativo (nessun rebuild su rotazione o cambio sfondo).
+                    state.shared.mips.ensure(state.gpa, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.static_serial, state.shared.static_has_alpha);
+                    compose.composeFrame(composited_rgba.*, cur_w, cur_h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, &state.shared.mips, state.shared.static_has_alpha, state.shared.alpha_bg);
                 }
             }
 
@@ -1293,7 +1293,7 @@ fn renderWorker(
                     // Il readback appartiene al renderer (2 slot pipelined) e il
                     // worker è l'unico a chiamare render: lo slot resta valido
                     // fino al prossimo render, quindi comporre fuori dal lock è sicuro.
-                    compose.composeFrame(composited_rgba.*, cur_w, cur_h, mr, cur_w, cur_h, 0, 1.0, 0.0, 0.0, null);
+                    compose.composeFrame(composited_rgba.*, cur_w, cur_h, mr, cur_w, cur_h, 0, 1.0, 0.0, 0.0, null, false, .checker);
                 }
                 if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, mesh_name_buf[0..mesh_name_len], label_alpha, null);
                 // Overlay (esploratore file + YouTube) anche sulle mesh: qui il frame

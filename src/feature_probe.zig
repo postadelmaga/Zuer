@@ -23,6 +23,10 @@
 //!                                       colore del pixel in (fx, fy) ∈ [0,1]² entro
 //!                                       ±48 per canale (ordine dei byte, orientamento),
 //!                                       o entro ±toll (gestione del colore)
+//!   feature-probe rgba <file> <fx> <fy> <r> <g> <b> <a> [toll]
+//!                                       come `pixel` ma verifica anche il canale alpha
+//!                                       (per a=0 verifica solo che il pixel sia trasparente)
+//!   feature-probe has-alpha <file> <0|1> verifica `ImageData.has_alpha`
 //!   feature-probe fail <file> <testo>  il decode DEVE fallire con un errore che
 //!                                       contiene <testo> (file corrotti, troppo grandi)
 //!   feature-probe contains <file> <testo>  il testo/la tabella decodificati contengono <testo>
@@ -91,6 +95,16 @@ pub fn main(init: std.process.Init) !u8 {
         for (&v) |*x| x.* = std.fmt.parseFloat(f64, args.next() orelse return usage()) catch return usage();
         const tol = if (args.next()) |t| std.fmt.parseFloat(f64, t) catch return usage() else 48;
         probePixel(io, gpa, path, v, tol);
+    } else if (std.mem.eql(u8, cmd, "rgba")) {
+        const path = args.next() orelse return usage();
+        var v: [6]f64 = undefined;
+        for (&v) |*x| x.* = std.fmt.parseFloat(f64, args.next() orelse return usage()) catch return usage();
+        const tol = if (args.next()) |t| std.fmt.parseFloat(f64, t) catch return usage() else 48;
+        probeRgba(io, gpa, path, v, tol);
+    } else if (std.mem.eql(u8, cmd, "has-alpha")) {
+        const path = args.next() orelse return usage();
+        const want = std.fmt.parseInt(u8, args.next() orelse return usage(), 10) catch return usage();
+        probeHasAlpha(io, gpa, path, want != 0);
     } else if (std.mem.eql(u8, cmd, "fail")) {
         const path = args.next() orelse return usage();
         probeFail(io, gpa, path, args.next() orelse return usage());
@@ -158,6 +172,38 @@ fn probePixel(io: std.Io, gpa: std.mem.Allocator, path: []const u8, v: [5]f64, t
         if (@abs(@as(f64, @floatFromInt(got)) - want) > tol) ok = false;
     }
     report(ok, "{s}: pixel ({d},{d}) di {d}x{d} = {d},{d},{d} (atteso {d},{d},{d})", .{ base, x, y, im.width, im.height, px[0], px[1], px[2], v[2], v[3], v[4] });
+}
+
+fn probeRgba(io: std.Io, gpa: std.mem.Allocator, path: []const u8, v: [6]f64, tol: f64) void {
+    var d = decoder.decode(path, io, gpa);
+    defer d.deinit(gpa);
+    const base = std.fs.path.basename(path);
+    const im = switch (d) {
+        .image => |im| im,
+        else => return report(false, "{s}: non è un'immagine", .{base}),
+    };
+    const x: usize = @intFromFloat(@min(@as(f64, @floatFromInt(im.width - 1)), @max(0, v[0] * @as(f64, @floatFromInt(im.width)))));
+    const y: usize = @intFromFloat(@min(@as(f64, @floatFromInt(im.height - 1)), @max(0, v[1] * @as(f64, @floatFromInt(im.height)))));
+    const px = im.pixels[(y * im.width + x) * 4 ..][0..4];
+    var ok = @abs(@as(f64, @floatFromInt(px[3])) - v[5]) <= tol;
+    // Per pixel completamente trasparenti (atteso a=0) i canali RGB non hanno significato visivo.
+    if (v[5] > 0) {
+        for (px[0..3], v[2..5]) |got, want| {
+            if (@abs(@as(f64, @floatFromInt(got)) - want) > tol) ok = false;
+        }
+    }
+    report(ok, "{s}: rgba ({d},{d}) di {d}x{d} = {d},{d},{d},{d} (atteso {d},{d},{d},{d})", .{ base, x, y, im.width, im.height, px[0], px[1], px[2], px[3], v[2], v[3], v[4], v[5] });
+}
+
+fn probeHasAlpha(io: std.Io, gpa: std.mem.Allocator, path: []const u8, want: bool) void {
+    var d = decoder.decode(path, io, gpa);
+    defer d.deinit(gpa);
+    const base = std.fs.path.basename(path);
+    const im = switch (d) {
+        .image => |im| im,
+        else => return report(false, "{s}: non è un'immagine", .{base}),
+    };
+    report(im.has_alpha == want, "{s}: has_alpha={} (atteso {})", .{ base, im.has_alpha, want });
 }
 
 fn probeFail(io: std.Io, gpa: std.mem.Allocator, path: []const u8, want: []const u8) void {

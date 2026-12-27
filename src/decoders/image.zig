@@ -87,7 +87,8 @@ pub fn decodeWithMax(path: []const u8, file_bytes: []const u8, filename: []const
     //   5. codec di sistema: ImageIO su macOS, WIC su Windows (TIFF, HEIC/AVIF…);
     //   6. ImageMagick, non su Windows (là `convert.exe` è lo strumento di sistema
     //      che converte i FILESYSTEM FAT in NTFS: mai lanciarlo).
-    // L'alpha si compone sempre su bianco, come i viewer di documenti.
+    // La trasparenza reale (alpha non premoltiplicata) è conservata fino al
+    // compositing finale (sfondo scelto dall'utente nella GUI, bianco in stampa).
     var last_err: anyerror = error.UnsupportedImageFormat;
 
     if (hasSvgExtension(filename)) {
@@ -152,7 +153,7 @@ const is_macos = builtin.os.tag == .macos;
 /// sRGB, sui pixel già ridotti: senza, un'immagine ProPhoto appare spenta e con
 /// le tinte sbagliate (gli altri visualizzatori il profilo lo applicano). Best
 /// effort: senza profilo, con un profilo già sRGB o non gestito, o senza memoria,
-/// i pixel restano come sono. stb, libwebp, WIC e ImageMagick (con `ppm:-`, anche
+/// i pixel restano come sono. stb, libwebp, WIC e ImageMagick (con `pam:-`, anche
 /// per HEIC e AVIF via libheif) danno tutti i valori del file senza conversione.
 fn toSrgb(img: ImageData, file_bytes: []const u8, filename: []const u8, allocator: std.mem.Allocator) ImageData {
     // I RAW su base TIFF (DNG, NEF, CR2, ARW…) li rende ImageMagick già in sRGB:
@@ -225,10 +226,9 @@ fn decodeWithRsvg(path: []const u8, filename: []const u8, max_dim: usize, alloca
     const abs_path = try absPath(allocator, path);
     defer allocator.free(abs_path);
 
-    // Sfondo esplicito: stb scarta l'alpha e il trasparente diverrebbe nero.
-    // Bianco, come i viewer di documenti: gli SVG sono quasi sempre disegnati
-    // per sfondi chiari (tratti scuri) e su nero sparirebbero.
-    var result = try decoder.runCapture(allocator, &.{ "rsvg-convert", "--width", dim_str, "--height", dim_str, "--keep-aspect-ratio", "--format", "png", "--background-color", "#ffffff", abs_path });
+    // Nessuno sfondo forzato: rsvg-convert emette un PNG con l'alpha reale
+    // dell'SVG, che `decodeNative` conserva fino al compositing della vista.
+    var result = try decoder.runCapture(allocator, &.{ "rsvg-convert", "--width", dim_str, "--height", dim_str, "--keep-aspect-ratio", "--format", "png", abs_path });
     defer result.deinit(allocator);
 
     if (result.exit_code != 0 or result.stdout.len == 0) return error.RsvgFailed;
@@ -259,7 +259,7 @@ const wic = if (is_windows) struct {
 } else struct {};
 const imageio = if (is_macos) @import("image_imageio.zig") else struct {};
 
-/// Pixel RGBA da un codec C (malloc): composti su bianco e ridimensionati.
+/// Pixel RGBA da un codec C (malloc): ridimensionati conservando la trasparenza.
 fn finishC(rc: c_int, px: ?[*]u8, w: c_int, h: c_int, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
     return finishCh(rc, px, 4, w, h, filename, max_dim, allocator);
 }
@@ -342,7 +342,7 @@ fn decodeSystem(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
                 .height = r.height,
                 .pixels = r.rgba,
                 .name = try allocator.dupe(u8, filename),
-                .has_alpha = false,
+                .has_alpha = r.has_alpha,
             }, .color_managed = true };
         }
         defer allocator.free(r.rgba);
@@ -375,13 +375,12 @@ fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
     if (try fast.decodePng(allocator, file_bytes, max_source_pixels)) |raw| {
         if (raw.width <= max_dim and raw.height <= max_dim) {
             errdefer allocator.free(raw.pixels);
-            if (raw.has_alpha) fit.flattenOnWhiteInPlace(raw.pixels);
             return .{
                 .width = raw.width,
                 .height = raw.height,
                 .pixels = raw.pixels,
                 .name = try allocator.dupe(u8, filename),
-                .has_alpha = false,
+                .has_alpha = if (raw.has_alpha) fit.hasTransparency(raw.pixels) else false,
             };
         }
         defer allocator.free(raw.pixels);
@@ -509,10 +508,9 @@ fn decodeIcoDib(dib: []const u8, filename: []const u8, max_dim: usize, allocator
 }
 
 /// Ridimensiona i pixel (`ch` = 3 RGB o 4 RGBA) per stare entro max_dim×max_dim
-/// (media per area, solo riduzione), componendo l'alpha su bianco e applicando
-/// l'orientamento EXIF `orient` (1 = nessuno), in un buffer RGB di proprietà
-/// dell'allocator del chiamante. Tutto in un passaggio: nessuna copia intermedia
-/// a piena risoluzione.
+/// (media per area pesata per alpha, solo riduzione), conservando la trasparenza
+/// e applicando l'orientamento EXIF `orient` (1 = nessuno), in un buffer RGBA32
+/// allineato a 4 di proprietà dell'allocator del chiamante.
 fn resizeToFit(src: [*]const u8, ch: usize, src_w: usize, src_h: usize, orient: u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
     const fw: f32 = @floatFromInt(src_w);
     const fh: f32 = @floatFromInt(src_h);
@@ -530,14 +528,14 @@ fn resizeToFit(src: [*]const u8, ch: usize, src_w: usize, src_h: usize, orient: 
     errdefer allocator.free(name);
     const pixels = try allocator.alignedAlloc(u8, .@"4", dst_w * dst_h * 4);
     errdefer allocator.free(pixels);
-    try fit.boxResize(allocator, src, ch, src_w, src_h, orient, dst_w, dst_h, pixels);
+    const has_alpha = try fit.boxResize(allocator, src, ch, src_w, src_h, orient, dst_w, dst_h, pixels);
 
     return .{
         .width = out_w,
         .height = out_h,
         .pixels = pixels,
         .name = name,
-        .has_alpha = false,
+        .has_alpha = has_alpha,
     };
 }
 
@@ -629,11 +627,10 @@ fn ppmToken(bytes: []const u8, pos: *usize) ![]const u8 {
 
 fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const u8, max_dim: usize, hdr_cicp: ?icc.Cicp, allocator: std.mem.Allocator) !ImageData {
     // Coder imposto (vedi `magickCoder`) + path assoluto + selettore `[0]`
-    // esplicito. Un solo processo (`convert … -resize WxH> ppm:-`) sostituisce
-    // la vecchia coppia `identify` + `convert … rgb:-`: il `>` riduce solo se
-    // l'immagine supera `max_dim` mantenendo le proporzioni e l'header P6 porta
-    // direttamente larghezza e altezza reali. Per PQ/HLG chiediamo 16 bit così
-    // la curva PQ non schiaccia le ombre prima della mappatura dei toni.
+    // esplicito. `pam:-` (Netpbm P7) conserva il canale alpha quando presente,
+    // supporta 8 e 16 bit e porta larghezza/altezza/profondità nell'intestazione.
+    // Per PQ/HLG chiediamo 16 bit così la curva PQ non schiaccia le ombre prima
+    // della mappatura dei toni.
     const abs_path = try absPath(allocator, path);
     defer allocator.free(abs_path);
     const first_frame = try std.fmt.allocPrint(allocator, "{s}:{s}[0]", .{ coder, abs_path });
@@ -643,44 +640,112 @@ fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const 
     const resize_str = try std.fmt.bufPrint(&resize_buf, "{d}x{d}>", .{ max_dim, max_dim });
     const depth_arg = if (hdr_cicp != null) "16" else "8";
 
-    // `ppm:-` scarta l'alpha: senza flatten esplicito il trasparente diventa
-    // nero. Stesso sfondo bianco del percorso rsvg.
-    var convert_result = try decoder.runCapture(allocator, &.{ "convert", first_frame, "-background", "white", "-alpha", "remove", "-depth", depth_arg, "-resize", resize_str, "ppm:-" });
+    var convert_result = try decoder.runCapture(allocator, &.{ "convert", first_frame, "-depth", depth_arg, "-resize", resize_str, "pam:-" });
     defer convert_result.deinit(allocator);
     if (convert_result.exit_code != 0) return error.ConvertProcessFailed;
 
+    const raw = convert_result.stdout;
     var pos: usize = 0;
-    const magic = try ppmToken(convert_result.stdout, &pos);
-    if (!std.mem.eql(u8, magic, "P6")) return error.InvalidImageMetadata;
-    const width = std.fmt.parseInt(usize, try ppmToken(convert_result.stdout, &pos), 10) catch return error.InvalidImageMetadata;
-    const height = std.fmt.parseInt(usize, try ppmToken(convert_result.stdout, &pos), 10) catch return error.InvalidImageMetadata;
-    const maxval = std.fmt.parseInt(usize, try ppmToken(convert_result.stdout, &pos), 10) catch return error.InvalidImageMetadata;
-    const want_maxval: usize = if (hdr_cicp != null) 65535 else 255;
-    if (maxval != want_maxval or width == 0 or height == 0) return error.EmptyResizedImage;
+    const magic = try ppmToken(raw, &pos);
+    if (!std.mem.eql(u8, magic, "P7")) return error.InvalidImageMetadata;
+    var width: usize = 0;
+    var height: usize = 0;
+    var depth: usize = 0;
+    var maxval: usize = 0;
+    var end_hdr = false;
+    while (pos < raw.len) {
+        const line_start = pos;
+        const nl = std.mem.indexOfScalarPos(u8, raw, pos, '\n') orelse return error.InvalidImageMetadata;
+        pos = nl + 1;
+        const line = std.mem.trim(u8, raw[line_start..nl], " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.eql(u8, line, "ENDHDR")) {
+            end_hdr = true;
+            break;
+        }
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        const key = it.next() orelse continue;
+        const val = it.next() orelse continue;
+        if (std.mem.eql(u8, key, "WIDTH")) {
+            width = std.fmt.parseInt(usize, val, 10) catch return error.InvalidImageMetadata;
+        } else if (std.mem.eql(u8, key, "HEIGHT")) {
+            height = std.fmt.parseInt(usize, val, 10) catch return error.InvalidImageMetadata;
+        } else if (std.mem.eql(u8, key, "DEPTH")) {
+            depth = std.fmt.parseInt(usize, val, 10) catch return error.InvalidImageMetadata;
+        } else if (std.mem.eql(u8, key, "MAXVAL")) {
+            maxval = std.fmt.parseInt(usize, val, 10) catch return error.InvalidImageMetadata;
+        }
+    }
+    if (!end_hdr or width == 0 or height == 0 or depth < 1 or depth > 4) return error.InvalidImageMetadata;
     if (width * height > max_source_pixels) return error.ImageTooLarge;
-    pos += 1; // un solo byte di whitespace dopo maxval separa header e pixel
-    const bytes_per_px: usize = if (hdr_cicp != null) 6 else 3;
-    const expected_bytes = width * height * bytes_per_px;
-    if (pos > convert_result.stdout.len or convert_result.stdout.len - pos < expected_bytes) return error.IncompleteImagePixels;
+    const sample_bytes: usize = if (maxval > 255) 2 else 1;
+    if (hdr_cicp != null and maxval != 65535) return error.InvalidImageMetadata;
+    if (hdr_cicp == null and maxval != 255 and maxval != 1) return error.InvalidImageMetadata;
+    const expected_bytes = width * height * depth * sample_bytes;
+    if (pos > raw.len or raw.len - pos < expected_bytes) return error.IncompleteImagePixels;
 
     const name = try allocator.dupe(u8, filename);
     errdefer allocator.free(name);
 
     const out = try allocator.alignedAlloc(u8, .@"4", width * height * 4);
     errdefer allocator.free(out);
+    const src = raw[pos .. pos + expected_bytes];
+    const n = width * height;
+    var has_alpha = false;
+
     if (hdr_cicp) |c| {
         const hdr = try allocator.create(icc.HdrTransform);
         defer allocator.destroy(hdr);
         if (!hdr.init(c)) return error.InvalidImageMetadata;
-        hdr.apply16BeTo8(convert_result.stdout[pos .. pos + expected_bytes], out);
+        if (depth == 3) {
+            hdr.apply16BeTo8(src, out);
+        } else if (depth == 4) {
+            // Estrae RGB16 (6 byte/px) per la mappatura HDR e copia l'alpha
+            // dal byte alto del 4° canale.
+            const rgb16 = try allocator.alloc(u8, n * 6);
+            defer allocator.free(rgb16);
+            for (0..n) |i| {
+                @memcpy(rgb16[i * 6 ..][0..6], src[i * 8 ..][0..6]);
+            }
+            hdr.apply16BeTo8(rgb16, out);
+            for (0..n) |i| {
+                const a = src[i * 8 + 6];
+                out[i * 4 + 3] = a;
+                if (a < 255) has_alpha = true;
+            }
+        } else {
+            return error.InvalidImageMetadata;
+        }
     } else {
-        const src = convert_result.stdout[pos .. pos + expected_bytes];
-        const n = width * height;
-        for (0..n) |i| {
-            out[i * 4 + 0] = src[i * 3 + 0];
-            out[i * 4 + 1] = src[i * 3 + 1];
-            out[i * 4 + 2] = src[i * 3 + 2];
-            out[i * 4 + 3] = 255;
+        const scale1: u8 = if (maxval == 1) 255 else 1;
+        switch (depth) {
+            1 => for (0..n) |i| {
+                const v = src[i] * scale1;
+                out[i * 4 + 0] = v;
+                out[i * 4 + 1] = v;
+                out[i * 4 + 2] = v;
+                out[i * 4 + 3] = 255;
+            },
+            2 => for (0..n) |i| {
+                const v = src[i * 2] * scale1;
+                const a = src[i * 2 + 1] * scale1;
+                out[i * 4 + 0] = v;
+                out[i * 4 + 1] = v;
+                out[i * 4 + 2] = v;
+                out[i * 4 + 3] = a;
+                if (a < 255) has_alpha = true;
+            },
+            3 => for (0..n) |i| {
+                out[i * 4 + 0] = src[i * 3 + 0];
+                out[i * 4 + 1] = src[i * 3 + 1];
+                out[i * 4 + 2] = src[i * 3 + 2];
+                out[i * 4 + 3] = 255;
+            },
+            4 => {
+                @memcpy(out, src);
+                has_alpha = fit.hasTransparency(out);
+            },
+            else => unreachable,
         }
     }
 
@@ -689,7 +754,7 @@ fn decodeWithImageMagick(path: []const u8, coder: []const u8, filename: []const 
         .height = height,
         .pixels = out,
         .name = name,
-        .has_alpha = false,
+        .has_alpha = has_alpha,
     };
 }
 

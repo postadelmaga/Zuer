@@ -782,7 +782,35 @@ pub const TuiSink = struct {
                     const out_h = @as(f32, @floatFromInt(img.height)) * scale;
                     const cell_cols = @max(1, @as(usize, @intFromFloat(out_w / @as(f32, @floatFromInt(size.cell_w)))));
                     const cell_rows = @max(1, @as(usize, @intFromFloat(out_h / @as(f32, @floatFromInt(size.cell_h)))));
-                    try kittyTransmit(writer, img.pixels, img.width, img.height, 32, cell_cols, cell_rows);
+                    if (img.has_alpha) {
+                        // Compone su scacchiera neutra (12 px) così sia i disegni chiari
+                        // sia quelli scuri restano leggibili su qualsiasi tema terminale.
+                        if (self.gpa.alloc(u8, img.width * img.height * 4)) |flat| {
+                            defer self.gpa.free(flat);
+                            for (0..img.height) |py| {
+                                for (0..img.width) |px| {
+                                    const o = (py * img.width + px) * 4;
+                                    const a: u32 = img.pixels[o + 3];
+                                    if (a == 255) {
+                                        flat[o..][0..4].* = img.pixels[o..][0..4].*;
+                                    } else {
+                                        const tile = ((px / 12) ^ (py / 12)) & 1;
+                                        const bg: u32 = if (tile == 0) 204 else 153;
+                                        const inv = 255 - a;
+                                        flat[o + 0] = @intCast((@as(u32, img.pixels[o + 0]) * a + bg * inv + 127) / 255);
+                                        flat[o + 1] = @intCast((@as(u32, img.pixels[o + 1]) * a + bg * inv + 127) / 255);
+                                        flat[o + 2] = @intCast((@as(u32, img.pixels[o + 2]) * a + bg * inv + 127) / 255);
+                                        flat[o + 3] = 255;
+                                    }
+                                }
+                            }
+                            try kittyTransmit(writer, flat, img.width, img.height, 32, cell_cols, cell_rows);
+                        } else |_| {
+                            try kittyTransmit(writer, img.pixels, img.width, img.height, 32, cell_cols, cell_rows);
+                        }
+                    } else {
+                        try kittyTransmit(writer, img.pixels, img.width, img.height, 32, cell_cols, cell_rows);
+                    }
                     self.kitty_image_shown = true;
                     return;
                 }
@@ -814,26 +842,36 @@ pub const TuiSink = struct {
             while (x < render_w) : (x += 1) {
                 const src_x = @min(img.width - 1, @as(usize, @intFromFloat(@round(@as(f32, @floatFromInt(x)) / scale))));
                 const src_y1 = @min(img.height - 1, @as(usize, @intFromFloat(@round(@as(f32, @floatFromInt(y)) / scale))));
-
-                const r1 = img.pixels[(src_y1 * img.width + src_x) * 4 + 0];
-                const g1 = img.pixels[(src_y1 * img.width + src_x) * 4 + 1];
-                const b1 = img.pixels[(src_y1 * img.width + src_x) * 4 + 2];
+                const c1 = tuiAlphaOnChecker(img.pixels[(src_y1 * img.width + src_x) * 4 ..][0..4], x, y);
 
                 if (y + 1 < render_h) {
                     const src_y2 = @min(img.height - 1, @as(usize, @intFromFloat(@round(@as(f32, @floatFromInt(y + 1)) / scale))));
-                    const r2 = img.pixels[(src_y2 * img.width + src_x) * 4 + 0];
-                    const g2 = img.pixels[(src_y2 * img.width + src_x) * 4 + 1];
-                    const b2 = img.pixels[(src_y2 * img.width + src_x) * 4 + 2];
+                    const c2 = tuiAlphaOnChecker(img.pixels[(src_y2 * img.width + src_x) * 4 ..][0..4], x, y + 1);
 
-                    try writer.print("\x1B[48;2;{d};{d};{d}m\x1B[38;2;{d};{d};{d}m▄", .{ r1, g1, b1, r2, g2, b2 });
+                    try writer.print("\x1B[48;2;{d};{d};{d}m\x1B[38;2;{d};{d};{d}m▄", .{ c1[0], c1[1], c1[2], c2[0], c2[1], c2[2] });
                 } else {
-                    try writer.print("\x1B[48;2;{d};{d};{d}m ", .{ r1, g1, b1 });
+                    try writer.print("\x1B[48;2;{d};{d};{d}m ", .{ c1[0], c1[1], c1[2] });
                 }
             }
             try writer.writeAll("\x1B[0m\r\n");
         }
     }
 };
+
+/// Compone un pixel RGBA sulla scacchiera neutra dei mezzi-blocchi TUI
+/// (quadretti 2×2 pixel di terminale, grigi 204/153).
+fn tuiAlphaOnChecker(px: *const [4]u8, x: usize, y: usize) [3]u8 {
+    const a: u32 = px[3];
+    if (a == 255) return .{ px[0], px[1], px[2] };
+    const tile = ((x / 2) ^ (y / 2)) & 1;
+    const bg: u32 = if (tile == 0) 204 else 153;
+    const inv = 255 - a;
+    return .{
+        @intCast((@as(u32, px[0]) * a + bg * inv + 127) / 255),
+        @intCast((@as(u32, px[1]) * a + bg * inv + 127) / 255),
+        @intCast((@as(u32, px[2]) * a + bg * inv + 127) / 255),
+    };
+}
 
 /// Coordinata di schermo da un float che può essere qualunque cosa (NaN, infinito,
 /// 1e38): fuori schermo, ma dentro l'i32 e senza linee da miliardi di passi.
