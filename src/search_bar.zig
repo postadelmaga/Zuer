@@ -48,6 +48,22 @@ pub const CancelToken = struct {
     }
 };
 
+/// Cache del fotogramma rasterizzato della barra: evita di rivalutare i 3
+/// rettangoli arrotondati SDF + icone + glifi su ogni frame di scorrimento
+/// quando testo, contatore e larghezza della barra non sono cambiati.
+pub const BarCache = struct {
+    rgba: []align(4) u8 = &.{},
+    w: u32 = 0,
+    h: u32 = 0,
+    key: u64 = 0,
+    valid: bool = false,
+
+    pub fn deinit(self: *BarCache, gpa: std.mem.Allocator) void {
+        gpa.free(self.rgba);
+        self.* = .{};
+    }
+};
+
 /// Stato della barra di ricerca dentro `GuiAppState.Shared` (protetto da
 /// `shared.mutex`).
 pub const State = struct {
@@ -75,6 +91,8 @@ pub const State = struct {
     scanned_len: usize = 0,
     /// Token del job di ricerca attualmente in corso, se presente.
     active_cancel: ?*CancelToken = null,
+    /// Cache della pillola rasterizzata (liberata in `deinit`).
+    cache: BarCache = .{},
 };
 
 pub const QueryOp = union(enum) {
@@ -126,6 +144,7 @@ pub fn deinit(state: *GuiAppState) void {
     s.gen +%= 1;
     cancelActiveLocked(state);
     s.results.deinit(state.gpa);
+    s.cache.deinit(state.gpa);
     s.open = false;
     s.active_valid = false;
     s.scroll_pending = false;
@@ -139,6 +158,7 @@ pub fn closeLocked(state: *GuiAppState) void {
     s.gen +%= 1;
     cancelActiveLocked(state);
     s.results.deinit(state.gpa);
+    s.cache.deinit(state.gpa);
     s.open = false;
     s.swallow_text = false;
     s.capped = false;
@@ -751,11 +771,72 @@ const bar_bg = paint.Color.rgba(16, 18, 26, 0.94);
 const bar_border = paint.Color.rgba(255, 255, 255, 0.15);
 const field_bg = paint.Color.rgba(255, 255, 255, 0.07);
 
+fn barCacheKey(s: *const State, bw: i32, fonts: ui.Fonts) u64 {
+    var h = std.hash.Wyhash.init(0x5a7e_7001);
+    h.update(std.mem.asBytes(&bw));
+    h.update(s.query.text());
+    h.update(std.mem.asBytes(&s.query.cursor));
+    h.update(std.mem.asBytes(&s.query.anchor));
+    const total = s.results.len();
+    h.update(std.mem.asBytes(&total));
+    h.update(std.mem.asBytes(&s.active));
+    h.update(&.{ @intFromBool(s.active_valid), @intFromBool(s.capped), @intFromBool(s.searching) });
+    h.update(std.mem.asBytes(&fonts.body.ascent));
+    h.update(std.mem.asBytes(&fonts.small.ascent));
+    return h.final();
+}
+
+/// Blitta il buffer cached `src` (`sw×sh`, RGBA straight) dentro `buf` (`W×H`)
+/// a `(dst_x, dst_y)`: i pixel opachi sono copiati a word, quelli trasparenti
+/// saltati e i bordi anti-aliasati fusi con `>> 8` (~15 µs a frame).
+fn blitBarCached(buf: []u8, W: u32, H: u32, src: []const u8, sw: u32, sh: u32, dst_x: i32, dst_y: i32) void {
+    const wi: i32 = @intCast(W);
+    const hi: i32 = @intCast(H);
+    const x0 = @max(dst_x, 0);
+    const y0 = @max(dst_y, 0);
+    const x1 = @min(dst_x + @as(i32, @intCast(sw)), wi);
+    const y1 = @min(dst_y + @as(i32, @intCast(sh)), hi);
+    if (x0 >= x1 or y0 >= y1) return;
+    const w_usize: usize = W;
+    const sw_usize: usize = sw;
+    const dst_words: [*]u32 = @ptrCast(@alignCast(buf.ptr));
+    const src_words: [*]const u32 = @ptrCast(@alignCast(src.ptr));
+    var py = y0;
+    while (py < y1) : (py += 1) {
+        const sy: usize = @intCast(py - dst_y);
+        const srow = sy * sw_usize;
+        const drow = @as(usize, @intCast(py)) * w_usize;
+        var px = x0;
+        while (px < x1) : (px += 1) {
+            const sx: usize = @intCast(px - dst_x);
+            const spx = src_words[srow + sx];
+            const a: u32 = spx >> 24;
+            if (a == 0) continue;
+            if (a == 255) {
+                dst_words[drow + @as(usize, @intCast(px))] = spx;
+                continue;
+            }
+            const inv: u32 = 256 - a;
+            const didx = (drow + @as(usize, @intCast(px))) * 4;
+            const d = buf[didx .. didx + 4];
+            const sr: u32 = spx & 0xFF;
+            const sg: u32 = (spx >> 8) & 0xFF;
+            const sb: u32 = (spx >> 16) & 0xFF;
+            d[0] = @intCast((sr * a + @as(u32, d[0]) * inv) >> 8);
+            d[1] = @intCast((sg * a + @as(u32, d[1]) * inv) >> 8);
+            d[2] = @intCast((sb * a + @as(u32, d[2]) * inv) >> 8);
+            d[3] = @max(d[3], @as(u8, @intCast(a)));
+        }
+    }
+}
+
 /// Disegna la barra di ricerca compatta in alto a destra sopra il documento.
+/// Quando `searching == false`, memorizza in `state.shared.search.cache` la
+/// pillola rasterizzata così lo scorrimento paga solo un blit (~15 µs).
 /// Se il match attivo si trova in cima a destra (non scrollabile oltre 0) e
 /// verrebbe coperto dalla barra, la sposta temporaneamente sotto la riga del
 /// match così il risultato resta sempre leggibile. Con `shared.mutex` acquisito.
-pub fn draw(buf: []u8, W: u32, H: u32, state: *const GuiAppState, fonts: ui.Fonts, spin_phase: f32) void {
+pub fn draw(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fonts, spin_phase: f32) void {
     const s = &state.shared.search;
     if (!s.open or W < 120 or H < 60) return;
 
@@ -784,6 +865,35 @@ pub fn draw(buf: []u8, W: u32, H: u32, state: *const GuiAppState, fonts: ui.Font
         }
     }
 
+    // Percorso veloce con cache della pillola (tutti i frame di scroll a ricerca finita).
+    const cw: u32 = @intCast(bw + 2);
+    const ch: u32 = @intCast(bar_h + 2);
+    if (!s.searching) {
+        const key = barCacheKey(s, bw, fonts);
+        if (!s.cache.valid or s.cache.key != key or s.cache.w != cw or s.cache.h != ch) {
+            const need = @as(usize, cw) * ch * 4;
+            if (s.cache.rgba.len < need) {
+                state.gpa.free(s.cache.rgba);
+                s.cache.rgba = state.gpa.alignedAlloc(u8, .@"4", need) catch &.{};
+            }
+            if (s.cache.rgba.len >= need) {
+                @memset(s.cache.rgba[0..need], 0);
+                drawPillInto(s.cache.rgba[0..need], cw, ch, 1, 1, bw, s, fonts, spin_phase);
+                s.cache.w = cw;
+                s.cache.h = ch;
+                s.cache.key = key;
+                s.cache.valid = true;
+            }
+        }
+        if (s.cache.valid and s.cache.w == cw and s.cache.h == ch) {
+            blitBarCached(buf, W, H, s.cache.rgba, cw, ch, bx - 1, by - 1);
+            return;
+        }
+    }
+    drawPillInto(buf, W, H, bx, by, bw, s, fonts, spin_phase);
+}
+
+fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *const State, fonts: ui.Fonts, spin_phase: f32) void {
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
     const body = fonts.body;

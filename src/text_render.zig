@@ -2108,25 +2108,48 @@ fn blendMatchRect(buf: []u8, W: u32, H: u32, x0_in: i32, y0_in: i32, x1_in: i32,
     const ya = @max(y0_in, clip_y0);
     const yb = @min(y1_in, clip_y1);
     if (xa >= xb or ya >= yb) return;
-    const rgb = if (active) match_active_rgb else match_other_rgb;
-    const alpha: u32 = if (active) match_active_alpha else match_other_alpha;
-    const inv: u32 = 255 - alpha;
     const w_usize: usize = W;
+    if (!active) {
+        // Percorso veloce per i match non attivi (quasi tutti nel viewport):
+        // aritmetica a shift `>> 8` (nessuna divisione per pixel, come `drawMdSelection`).
+        const a: u32 = match_other_alpha;
+        const inv: u32 = 256 - a;
+        const r_pre: u32 = @as(u32, match_other_rgb[0]) * a;
+        const g_pre: u32 = @as(u32, match_other_rgb[1]) * a;
+        const b_pre: u32 = @as(u32, match_other_rgb[2]) * a;
+        var py = ya;
+        while (py < yb) : (py += 1) {
+            const row_base = @as(usize, @intCast(py)) * w_usize;
+            var px = xa;
+            while (px < xb) : (px += 1) {
+                const idx = (row_base + @as(usize, @intCast(px))) * 4;
+                const d = buf[idx .. idx + 4];
+                d[0] = @intCast((r_pre + @as(u32, d[0]) * inv) >> 8);
+                d[1] = @intCast((g_pre + @as(u32, d[1]) * inv) >> 8);
+                d[2] = @intCast((b_pre + @as(u32, d[2]) * inv) >> 8);
+                d[3] = @max(d[3], match_other_alpha);
+            }
+        }
+        return;
+    }
+    const a: u32 = match_active_alpha;
+    const inv: u32 = 256 - a;
+    const ba: u32 = match_active_border_alpha;
+    const binv: u32 = 256 - ba;
     var py = ya;
     while (py < yb) : (py += 1) {
-        const is_y_edge = active and (py == y0_in or py == y1_in - 1);
+        const is_y_edge = (py == y0_in or py == y1_in - 1);
+        const row_base = @as(usize, @intCast(py)) * w_usize;
         var px = xa;
         while (px < xb) : (px += 1) {
-            const idx = (@as(usize, @intCast(py)) * w_usize + @as(usize, @intCast(px))) * 4;
+            const idx = (row_base + @as(usize, @intCast(px))) * 4;
             const d = buf[idx .. idx + 4];
-            if (is_y_edge or (active and (px == x0_in or px == x1_in - 1))) {
-                const ba: u32 = match_active_border_alpha;
-                const binv: u32 = 255 - ba;
-                inline for (0..3) |k| d[k] = @intCast((@as(u32, match_active_border[k]) * ba + @as(u32, d[k]) * binv) / 255);
+            if (is_y_edge or px == x0_in or px == x1_in - 1) {
+                inline for (0..3) |k| d[k] = @intCast((@as(u32, match_active_border[k]) * ba + @as(u32, d[k]) * binv) >> 8);
                 d[3] = @max(d[3], match_active_border_alpha);
             } else {
-                inline for (0..3) |k| d[k] = @intCast((@as(u32, rgb[k]) * alpha + @as(u32, d[k]) * inv) / 255);
-                d[3] = @max(d[3], @as(u8, @intCast(alpha)));
+                inline for (0..3) |k| d[k] = @intCast((@as(u32, match_active_rgb[k]) * a + @as(u32, d[k]) * inv) >> 8);
+                d[3] = @max(d[3], match_active_alpha);
             }
         }
     }
