@@ -53,11 +53,25 @@ azione).
   non premoltiplicato, bianco e scuro; testo 1:1 con intestazione ancorata, selezione,
   barra delle linguette).
 - **testo** — `text_render.zig` impagina testo, codice e tabelle su griglia
-  monospazio e li dipinge per viewport. Il markdown lo analizza `md_parse.zig` e lo
-  impagina `md_layout.zig`, che serve sia lo schermo sia la stampa (`print_pdf.zig`);
-  la GUI tiene i blocchi analizzati del file aperto, così lo zoom rifà solo il layout.
-  `highlight.zig` dà i ruoli del codice (parola chiave, stringa, commento): il colore
-  lo sceglie chi disegna.
+  monospazio e li dipinge per viewport (con `RowSpan` per riga e `col_x` per le
+  tabelle, usati per tradurre i match di ricerca in coordinate visive). Il markdown
+  lo analizza `md_parse.zig` e lo impagina `md_layout.zig` (con `PlainSpan` e
+  `unit_lines` allineati 1:1 al motore di ricerca), che serve sia lo schermo sia la
+  stampa (`print_pdf.zig`); la GUI tiene i blocchi analizzati del file aperto, così
+  lo zoom rifà solo il layout. `highlight.zig` dà i ruoli del codice (parola chiave,
+  stringa, commento): il colore lo sceglie chi disegna.
+- **ricerca nel documento** — `doc_search.zig` (motore puro senza dipendenze GUI:
+  smart-case Unicode per ASCII/latino accentato/greco/cirillico, testo/codice,
+  Markdown sul testo leggibile senza sintassi, tabelle CSV/workbook per cella,
+  tetto a 100.000 match, annullamento atomico, coda incrementale per `-f`) e
+  `search_bar.zig` (stato con `zicro.line_edit.LineEdit`, `CancelToken` con
+  refcount, worker asincrono `.interactive` sullo scheduler globale, scorrimento
+  verticale/orizzontale verso il match attivo e pillola compatta in alto a destra).
+  La condivisione sicura di `shared.decoded` fra `rasterizeText`, `search_bar`,
+  `nav.clearOutgoingContentLocked` e `followPoll` (`-f`) usa il contatore
+  `decoded_pin_count` + lista `decoded_retired` svuotata e liberata fuori da
+  `shared.mutex` all'ultimo de-pin (in `-f` con pin attivo `followPoll` alloca un
+  nuovo buffer e ritira il vecchio invece di chiamare `realloc`).
 - **overlay** — `file_explorer.zig` (tasto `e`, con le miniature di `thumbs.zig`),
   `yt_search.zig` (tasto `y`, attraverso `ytdlp.zig`), `print.zig` (Ctrl+P).
 - **media** — `video.zig`, `video_decoder.zig` e i due motori: vedi [Media](#media).
