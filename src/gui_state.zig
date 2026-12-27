@@ -20,6 +20,7 @@ const videomod = @import("video.zig");
 const yt_search = @import("yt_search.zig");
 // Esploratore file (overlay tasto `f`): stesso schema dell'overlay YouTube.
 const file_explorer = @import("file_explorer.zig");
+const search_bar = @import("search_bar.zig");
 const info_popup = @import("info_popup.zig");
 const compose = @import("compose.zig");
 const TabBarState = compose.TabBarState;
@@ -133,13 +134,15 @@ pub const GuiAppState = struct {
         /// `decoded` è l'anteprima a bassa risoluzione (tier coarse) di un file il
         /// cui decode pieno deve ancora arrivare: non va messa nella cache di prefetch.
         decoded_is_coarse: bool = false,
-        // Pin del decode per il raster fuori-lock (vedi rasterizeText in gui.zig):
-        // il render worker pinna `decoded` e rilascia il lock per layout/raster;
-        // `applyDecoded`, se swappa nel frattempo, NON libera il vecchio valore ma
-        // lo parcheggia in `decoded_retired` — lo libera il worker al de-pin.
-        // Un solo worker → al più un pin (e un retired) alla volta.
-        decoded_pinned: bool = false,
-        decoded_retired: ?decoder_mod.Decoded = null,
+        // Pin del decode con contatore di riferimenti per gli accessi fuori-lock
+        // concorrenti (`rasterizeText` sul render worker e ricerca asincrona in
+        // `search_bar` sullo scheduler): chiunque sostituisca o riallochi
+        // `decoded` (`clearOutgoingContentLocked`, `followPoll`) con
+        // `decoded_pin_count > 0` parcheggia il vecchio valore in
+        // `decoded_retired` invece di liberarlo. L'ultimo de-pin (contatore a 0)
+        // svuota la lista e libera i `Decoded` ritirati FUORI da `shared.mutex`.
+        decoded_pin_count: u32 = 0,
+        decoded_retired: std.ArrayList(decoder_mod.Decoded) = .empty,
         stage_opt: ?loader_mod.GpuStage = null,
 
         // Variabili di stato rendering
@@ -276,6 +279,10 @@ pub const GuiAppState = struct {
         // Esploratore file (tasto `f`): cartella corrente, voci e miniature.
         // Come tutto in `Shared`, ogni accesso sotto `mutex`.
         fx: file_explorer.FxState = .{},
+
+        // Ricerca nel documento (`Ctrl+F` / `⌘F`, #70): query, risultati e stato
+        // del worker asincrono. Ogni accesso sotto `mutex`.
+        search: search_bar.State = .{},
 
         // Sorgenti A/V del player corrente (percorso locale o URL yt), possedute:
         // servono al toggle 'v' (video ↔ solo audio) per riaprire il container
@@ -651,4 +658,39 @@ pub fn labelName(state: *const GuiAppState) []const u8 {
     const st = state.shared.source.streamTitle();
     if (st.len > 0) return st;
     return std.fs.path.basename(state.shared.current_file_path);
+}
+
+/// Incrementa il contatore di pin su `shared.decoded` (da chiamare prima di
+/// rilasciare `shared.mutex` per usare un payload decodificato fuori dal lock).
+pub fn pinDecodedLocked(state: *GuiAppState) void {
+    state.shared.decoded_pin_count += 1;
+}
+
+/// Parcheggia un `Decoded` sostituito mentre `decoded_pin_count > 0` così che
+/// i lettori fuori-lock non accedano a memoria liberata. Con `shared.mutex`.
+pub fn retireDecodedLocked(state: *GuiAppState, old: decoder_mod.Decoded) void {
+    state.shared.decoded_retired.append(state.gpa, old) catch {
+        // Su OOM della minuscola lista, preferiamo rinunciare al free rispetto
+        // a un use-after-free sui worker attivi.
+    };
+}
+
+/// Decrementa `decoded_pin_count`; se raggiunge 0, trasferisce al chiamante
+/// l'eventuale lista di `decoded_retired` da liberare FUORI da `shared.mutex`
+/// con `freeRetiredDecoded`.
+pub fn unpinDecodedTakeRetiredLocked(state: *GuiAppState) std.ArrayList(decoder_mod.Decoded) {
+    std.debug.assert(state.shared.decoded_pin_count > 0);
+    state.shared.decoded_pin_count -= 1;
+    if (state.shared.decoded_pin_count == 0 and state.shared.decoded_retired.items.len > 0) {
+        const taken = state.shared.decoded_retired;
+        state.shared.decoded_retired = .empty;
+        return taken;
+    }
+    return .empty;
+}
+
+/// Libera una lista di `Decoded` ritirati (da chiamare FUORI da `shared.mutex`).
+pub fn freeRetiredDecoded(gpa: std.mem.Allocator, list: *std.ArrayList(decoder_mod.Decoded)) void {
+    for (list.items) |*d| d.deinit(gpa);
+    list.deinit(gpa);
 }

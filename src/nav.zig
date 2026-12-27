@@ -16,6 +16,7 @@ const text_render = @import("text_render.zig");
 // Player video nativo (libav): la navigazione verso/da un video lo avvia/ferma.
 const videomod = @import("video.zig");
 const yt_search = @import("yt_search.zig");
+const search_bar = @import("search_bar.zig");
 // Content-kind classification (path/decode → WinKind) + geometria iniziale finestra.
 const layout = @import("layout.zig");
 const gui_state_mod = @import("gui_state.zig");
@@ -695,17 +696,19 @@ fn coarseAcceptable(coarse: *const decoder_mod.Decoded, path: []const u8) bool {
 }
 
 /// Rilascia (o parcheggia in cache se `allow_park`) le risorse del contenuto
-/// uscente: player video, `decoded` (rispettando `decoded_pinned`), `stage_opt`
-/// + mesh GPU, mip, layout testo e tab bar. Con `shared.mutex` acquisito.
-/// Usato esclusivamente dal punto unico di commit (`commitInstallLocked`).
+/// uscente: player video, barra ricerca, `decoded` (rispettando
+/// `decoded_pin_count`), `stage_opt` + mesh GPU, mip, layout testo e tab bar.
+/// Con `shared.mutex` acquisito. Usato esclusivamente dal punto unico di commit
+/// (`commitInstallLocked`).
 fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_park: bool) void {
     if (has_video and state.video.isActive()) state.video.deinit();
+    search_bar.onContentReplacedLocked(state);
 
-    // Libera le vecchie risorse decodificate. Se il render worker sta
-    // rasterizzando fuori lock su questo valore (pin), parcheggialo in
-    // `decoded_retired` — lo libererà il worker al de-pin.
-    if (state.shared.decoded_pinned and state.shared.decoded_retired == null) {
-        state.shared.decoded_retired = state.shared.decoded;
+    // Libera le vecchie risorse decodificate. Se il render worker o una ricerca
+    // asincrona hanno pinnato `decoded` fuori lock, parcheggialo in
+    // `decoded_retired` — lo libererà l'ultimo de-pin fuori dal lock.
+    if (state.shared.decoded_pin_count > 0) {
+        gui_state_mod.retireDecodedLocked(state, state.shared.decoded);
     } else if (!allow_park or !parkOutgoingLocked(state, new_path)) {
         state.shared.decoded.deinit(state.gpa);
     }

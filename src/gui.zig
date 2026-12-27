@@ -39,6 +39,7 @@ const help_popup = @import("help_popup.zig");
 const info_popup = @import("info_popup.zig");
 const print_mod = @import("print.zig");
 const file_explorer = @import("file_explorer.zig");
+const search_bar = @import("search_bar.zig");
 const unicode_path = @import("unicode_path.zig");
 const crash_log = @import("crash_log.zig");
 const crash_report = @import("crash_report.zig");
@@ -74,14 +75,14 @@ const text_zoom_max: f32 = 6.0;
 /// `shared.mutex` ACQUISITO, ma internamente lo RILASCIA per la fase pesante
 /// (protocollo pin di `decoded`, vedi commento nel corpo): al rientro il
 /// chiamante deve trattare lo stato condiviso come potenzialmente cambiato.
-fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) void {
+fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) std.ArrayList(decoder_mod.Decoded) {
     const pointsize: usize = @intFromFloat(@round(14.0 * text_zoom));
     const opts = text_render.RenderOpts{ .width = @max(width, 64), .pointsize = @max(pointsize, 6) };
 
     // GPU solo se riesce: renderer assente, fallito o perso → percorso CPU qui sotto.
     // Il markdown ha solo il percorso CPU (impaginazione proporzionale).
     if (native and state.text_gpu and state.shared.decoded != .markdown) {
-        if (rasterizeTextGpu(state, gui_state_mod.labelName(state), opts)) return;
+        if (rasterizeTextGpu(state, gui_state_mod.labelName(state), opts)) return .empty;
     }
 
     // La geometria (wrapping) cambia con larghezza/zoom: la vecchia selezione
@@ -92,13 +93,12 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) void {
     state.shared.sel_selecting = false;
 
     // Layout/raster (centinaia di ms sui documenti grandi) FUORI dal lock:
-    // si PINNA `decoded` — `applyDecoded`, se swappa nel frattempo, parcheggia
-    // il vecchio valore in `decoded_retired` invece di liberarlo — e si lavora
-    // su uno snapshot shallow (layoutDoc prende `*const`; i payload
-    // puntati restano vivi per contratto del pin). I risultati si installano al
-    // rientro nel lock SOLO se `load_seq` non è cambiato: altrimenti descrivono
-    // il contenuto vecchio e si buttano (il worker rifà il raster al giro dopo).
-    // Il nome file va copiato: il path può essere liberato durante la finestra.
+    // si PINNA `decoded` — `applyDecoded` o `followPoll`, se sostituiscono nel
+    // frattempo, parcheggiano il vecchio valore in `decoded_retired` invece di
+    // liberarlo — e si lavora su uno snapshot shallow (layoutDoc prende `*const`;
+    // i payload puntati restano vivi per contratto del pin). I risultati si
+    // installano al rientro nel lock SOLO se `load_seq` non è cambiato:
+    // altrimenti descrivono il contenuto vecchio e si buttano.
     var name_buf: [512]u8 = undefined;
     const base = gui_state_mod.labelName(state);
     const nlen = @min(base.len, name_buf.len);
@@ -107,7 +107,7 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) void {
 
     const seq0 = state.shared.load_seq;
     const dec = state.shared.decoded; // snapshot shallow: i payload sono pinnati
-    state.shared.decoded_pinned = true;
+    gui_state_mod.pinDecodedLocked(state);
     state.shared.mutex.unlock(state.io);
 
     var lines: std.ArrayList([]const u8) = .empty;
@@ -147,18 +147,14 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) void {
     }
 
     state.shared.mutex.lockUncancelable(state.io);
-    state.shared.decoded_pinned = false;
-    if (state.shared.decoded_retired) |*old| {
-        old.deinit(state.gpa);
-        state.shared.decoded_retired = null;
-    }
+    const retired = gui_state_mod.unpinDecodedTakeRetiredLocked(state);
     if (state.shared.load_seq != seq0 or !ok) {
         // Contenuto cambiato durante il raster (o errore): risultati da buttare.
         for (lines.items) |l| state.gpa.free(l);
         lines.deinit(state.gpa);
         if (new_doc) |*d| d.deinit();
         if (tb_local.rgba.len > 0) state.gpa.free(tb_local.rgba);
-        return;
+        return retired;
     }
 
     state.shared.text_lines.deinit(state.gpa);
@@ -174,6 +170,11 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) void {
     state.shared.text_doc = new_doc;
     state.gpa.free(state.shared.tab_bar.rgba);
     state.shared.tab_bar = tb_local;
+    // Dopo zoom o ridimensionamento, mantieni in vista il match attivo.
+    if (state.shared.search.open and state.shared.search.active_valid and state.shared.search.results.len() > 0) {
+        state.shared.search.scroll_pending = true;
+    }
+    return retired;
 }
 
 /// Percorso GPU (Soluzione B): costruisce i quad glifo + atlante e li renderizza
@@ -269,18 +270,56 @@ fn followPoll(state: *GuiAppState, viewport_h: u32) bool {
             state.shared.load_seq +%= 1;
             state.shared.file_changed = true;
         }
-        state.gpa.free(@constCast(state.shared.decoded.text));
+        if (state.shared.decoded_pin_count > 0) {
+            gui_state_mod.retireDecodedLocked(state, .{ .text = state.shared.decoded.text });
+        } else {
+            state.gpa.free(@constCast(state.shared.decoded.text));
+        }
         state.shared.decoded.text = kept;
         state.shared.follow_off = kept.len;
+        search_bar.onFollowResetLocked(state);
         return pinned;
     }
 
     const add: usize = @intCast(st.size - off);
     const old_len = state.shared.decoded.text.len;
-    // Libera `text_doc` PRIMA del realloc: un realloc che sposta il buffer
-    // renderebbe pendenti i Run del layout ritenuto se il re-layout fallisse.
-    // Da qui in poi ogni uscita (realloc fallito, lettura fallita o 0 byte)
-    // deve rifare l'impaginazione, altrimenti la finestra resterebbe vuota.
+    if (state.shared.decoded_pin_count > 0) {
+        // Una ricerca asincrona sta leggendo `decoded.text` fuori dal lock:
+        // MAI usare `realloc` sul buffer pinnato. Alloca un buffer nuovo, copia,
+        // leggi la coda e ritira il vecchio slice in `decoded_retired`.
+        const fresh = state.gpa.alloc(u8, old_len + add) catch return false;
+        @memcpy(fresh[0..old_len], state.shared.decoded.text);
+        const n = f.readPositionalAll(state.io, fresh[old_len..], off) catch 0;
+        if (n == 0) {
+            state.gpa.free(fresh);
+            return false;
+        }
+        var kept: []u8 = fresh;
+        if (n < add) {
+            kept = state.gpa.realloc(fresh, old_len + n) catch blk: {
+                @memset(fresh[old_len + n ..], ' ');
+                break :blk fresh;
+            };
+        }
+        gui_state_mod.freeTextDoc(state);
+        freeTextLines(state);
+        state.shared.sel_active = false;
+        state.shared.sel_selecting = false;
+        defer {
+            state.shared.load_seq +%= 1;
+            state.shared.file_changed = true;
+        }
+        gui_state_mod.retireDecodedLocked(state, .{ .text = state.shared.decoded.text });
+        state.shared.decoded.text = kept;
+        state.shared.follow_off = off + n;
+        search_bar.onFollowAppendLocked(state, old_len);
+        return pinned;
+    }
+
+    // Nessun pin attivo: `realloc` in-place consentito. Libera `text_doc` PRIMA
+    // del realloc: un realloc che sposta il buffer renderebbe pendenti i Run del
+    // layout ritenuto se il re-layout fallisse. Da qui in poi ogni uscita deve
+    // rifare l'impaginazione, altrimenti la finestra resterebbe vuota.
     gui_state_mod.freeTextDoc(state);
     freeTextLines(state);
     state.shared.sel_active = false;
@@ -302,6 +341,7 @@ fn followPoll(state: *GuiAppState, viewport_h: u32) bool {
     }
     if (n == 0) return false;
     state.shared.follow_off = off + n;
+    search_bar.onFollowAppendLocked(state, old_len);
     return pinned;
 }
 
@@ -531,6 +571,10 @@ fn drawOverlaysLocked(
     spin_frame: *u32,
     draw_popups: bool,
 ) void {
+    if (state.shared.search.open and !state.shared.fx.isActive() and !state.shared.yt.isActive()) {
+        if (uiFonts(ui_body, ui_small)) |f| search_bar.draw(buf, W, H, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
+        if (state.shared.search.searching) spin_frame.* +%= 1;
+    }
     if (state.shared.fx.isActive()) {
         if (uiFonts(ui_body, ui_small)) |f| file_explorer.drawOverlay(buf, W, H, state, f);
     }
@@ -963,9 +1007,15 @@ fn renderWorker(
         // Un cambio contenuto arma qualche present di rinforzo (vedi present_pulse).
         if (state.shared.file_changed) present_pulse = 4;
         if (present_pulse > 0) need_render = true;
-        // Spinner dell'overlay YouTube: anima finché ricerca/apertura sono in corso.
+        // Spinner dell'overlay YouTube o della barra di ricerca nel documento.
         if (state.shared.yt.isActive() and (state.shared.yt.searching or state.shared.yt.opening)) need_render = true;
         var text_animating = false;
+        if (state.shared.search.open and state.shared.search.searching) {
+            need_render = true;
+            text_animating = true;
+        }
+        // Eventuali `Decoded` ritirati da liberare DOPO l'unlock di `shared.mutex`.
+        var retired_to_free: std.ArrayList(decoder_mod.Decoded) = .empty;
         // Se il solo motivo del ridisegno è la dissolvenza dell'etichetta nome-file,
         // possiamo passare il suo riquadro come dirty-rect a `presentRgbaRegion`:
         // `stageFrameRegion` copia comunque il frame nel mailbox, ma il backend
@@ -1031,7 +1081,7 @@ fn renderWorker(
             }
             if (do_relayout) {
                 last_seq = state.shared.load_seq;
-                rasterizeText(state, cur_w, tz);
+                retired_to_free = rasterizeText(state, cur_w, tz);
                 last_text_w = cur_w;
                 last_text_zoom = tz;
                 pending_text_w = cur_w;
@@ -1052,6 +1102,10 @@ fn renderWorker(
                 const max_off = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
                 state.shared.sc.offset[1] = max_off;
                 state.shared.sc.vel[1] = 0;
+                need_render = true;
+                non_label_render = true;
+            }
+            if (state.shared.search.scroll_pending and search_bar.scrollToActiveLocked(state, cur_w, cur_h)) {
                 need_render = true;
                 non_label_render = true;
             }
@@ -1076,13 +1130,14 @@ fn renderWorker(
                 full_frame_w = 0;
                 state.shared.file_changed = true;
                 state.shared.mutex.unlock(state.io);
+                if (retired_to_free.items.len > 0) gui_state_mod.freeRetiredDecoded(state.gpa, &retired_to_free);
                 frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
                 continue;
             }
 
             if (!non_label_render and label_ch and full_frame_w == cur_w and full_frame_h == cur_h and
                 !last_mesh_dmabuf and !state.shared.fx.isActive() and !state.shared.yt.isActive() and
-                !state.shared.help and !state.shared.info and state.shared.print.phase == .none)
+                !state.shared.search.open and !state.shared.help and !state.shared.info and state.shared.print.phase == .none)
             {
                 if (name_raster) |*r| {
                     frame_dirty = filenameLabelRect(cur_w, cur_h, r, gui_state_mod.labelName(state), !state.shared.is_mesh and print_mod.printable(state));
@@ -1155,6 +1210,25 @@ fn renderWorker(
                 if (state.shared.is_table and state.shared.table_sel_row >= 0) {
                     compose.drawTableRowHighlight(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_metrics, state.shared.table_sel_row, header_band);
                 }
+                // Evidenziazione match di ricerca nel viewport (solo i visibili, O(log M + vis)).
+                if (state.shared.search.open and state.shared.search.results.len() > 0) {
+                    if (state.shared.text_doc) |*doc| {
+                        const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
+                        const act_idx: ?usize = if (state.shared.search.active_valid) state.shared.search.active else null;
+                        switch (state.shared.search.results) {
+                            .none => {},
+                            .text => |ms| if (state.shared.decoded == .text) {
+                                text_render.drawTextMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.text_metrics, state.shared.decoded.text, doc.row_spans, ms, act_idx);
+                            },
+                            .markdown => |ms| if (doc.md != null) {
+                                text_render.drawMdMatches(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, ms, act_idx);
+                            },
+                            .table => |ms| if (doc.table) |*tl| {
+                                text_render.drawTableMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, tl, ms, act_idx);
+                            },
+                        }
+                    }
+                }
                 const md_doc: ?*text_render.DocLayout = if (state.shared.text_doc) |*d| (if (d.md != null) d else null) else null;
                 const tbl_doc: ?*const text_render.TableLayout = if (state.shared.text_doc) |*d| (if (d.table) |*tl| tl else null) else null;
                 if (state.shared.sel_active and md_doc != null) {
@@ -1205,13 +1279,16 @@ fn renderWorker(
             // ramo mesh (render o riuso del readback) il frame viene composto DOPO
             // l'unlock: label e flag lì.
             if (mesh_push == null and mesh_voxel_push == null and !mesh_reuse) {
-                if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, gui_state_mod.labelName(state), label_alpha, if (print_mod.printable(state)) state.shared.print.hover else null);
+                if (!state.shared.search.open) {
+                    if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, gui_state_mod.labelName(state), label_alpha, if (print_mod.printable(state)) state.shared.print.hover else null);
+                }
                 drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true);
                 did_compose = true;
             }
         }
 
         state.shared.mutex.unlock(state.io);
+        if (retired_to_free.items.len > 0) gui_state_mod.freeRetiredDecoded(state.gpa, &retired_to_free);
 
         // Render mesh FUORI da `shared.mutex` (input reattivo durante il drag),
         // sotto `renderer_mutex` che lo serializza con setMesh/setMeshMaterials
@@ -1649,7 +1726,8 @@ pub fn main(init: std.process.Init) !void {
     // Contenuto decodificato: parte come testo vuoto (placeholder, deinit no-op)
     // e viene sostituito da `applyDecoded` — sul thread di decodifica o qui sotto.
     defer gui_state.shared.decoded.deinit(gpa);
-    defer if (gui_state.shared.decoded_retired) |*o| o.deinit(gpa);
+    defer gui_state_mod.freeRetiredDecoded(gpa, &gui_state.shared.decoded_retired);
+    defer search_bar.deinit(&gui_state);
     defer gpa.free(gui_state.shared.tab_bar.rgba);
     defer if (gui_state.shared.stage_opt) |*s| s.buffer.deinit(gpa);
 

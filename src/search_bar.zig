@@ -1,0 +1,873 @@
+//! Barra di ricerca nel documento (`Ctrl+F` / `⌘F`, #70): stato, worker
+//! asincrono sullo scheduler globale, scorrimento verso il match attivo e
+//! disegno della pillola compatta in alto a destra nello stile di `overlay_ui`.
+//!
+//! Memoria e thread:
+//! - Nessuna scansione sul thread finestra né sotto `shared.mutex`: ogni
+//!   ricerca (completa o incrementale `-f`) pinna `decoded` tramite
+//!   `decoded_pin_count`, sottomette un task `.interactive` allo scheduler
+//!   globale e rilascia il pin al termine, liberando eventuali `decoded_retired`
+//!   fuori dal lock.
+//! - Un `CancelToken` atomico con refcount (`State` + `SearchJob`) consente di
+//!   annullare subito una ricerca superata o alla chiusura senza mai bloccare e
+//!   senza rischi di use-after-free.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const zicro = @import("zicro");
+const paint = zicro.paint;
+const LineEdit = zicro.line_edit.LineEdit;
+const ui = @import("overlay_ui.zig");
+const doc_search = @import("doc_search.zig");
+const text_render = @import("text_render.zig");
+const md_layout = @import("md_layout.zig");
+const compose = @import("compose.zig");
+const scheduler = @import("scheduler.zig");
+const clipboard = @import("clipboard.zig");
+const decoder_mod = @import("decoder.zig");
+const gui_state_mod = @import("gui_state.zig");
+const GuiAppState = gui_state_mod.GuiAppState;
+
+pub const max_matches: usize = doc_search.default_max_matches;
+
+/// Token di annullamento condiviso tra `State` (thread UI / nav / worker) e il
+/// `SearchJob` in esecuzione sullo scheduler. Refcount iniziale = 2 (uno per
+/// `State`, uno per il job): chi azzera il contatore lo libera.
+pub const CancelToken = struct {
+    cancelled: std.atomic.Value(bool) = .init(false),
+    refs: std.atomic.Value(u32) = .init(2),
+
+    pub fn cancel(self: *CancelToken) void {
+        self.cancelled.store(true, .release);
+    }
+
+    pub fn release(self: *CancelToken, gpa: std.mem.Allocator) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            gpa.destroy(self);
+        }
+    }
+};
+
+/// Stato della barra di ricerca dentro `GuiAppState.Shared` (protetto da
+/// `shared.mutex`).
+pub const State = struct {
+    open: bool = false,
+    /// Evita che l'eventuale evento testo associato a `Ctrl+F` entri nel campo.
+    swallow_text: bool = false,
+    /// Query modificabile: riusa `zicro.line_edit.LineEdit` (come `yt_search`).
+    /// Sopravvive alla chiusura della barra e al cambio file, così riaprendola
+    /// si ritrova l'ultima ricerca già selezionata.
+    query: LineEdit(256) = .{},
+    /// Contatore di generazione (latest-wins): ogni nuova query, cambio file,
+    /// chiusura o troncamento `-f` lo incrementa, scartando i risultati vecchi.
+    gen: u64 = 0,
+    searching: bool = false,
+    /// Risultati della ricerca corrente (offset nel contenuto, invarianti a
+    /// zoom/ridimensionamento). Posseduti e liberati con `state.gpa`.
+    results: doc_search.Results = .none,
+    capped: bool = false,
+    active: usize = 0,
+    active_valid: bool = false,
+    /// Richiede al render worker di portare in vista il match attivo appena
+    /// `text_doc` è pronto (es. dopo nuova ricerca, Invio, zoom o resize).
+    scroll_pending: bool = false,
+    /// Lunghezza del testo `.text` già scansionata (per la coda incrementale `-f`).
+    scanned_len: usize = 0,
+    /// Token del job di ricerca attualmente in corso, se presente.
+    active_cancel: ?*CancelToken = null,
+};
+
+pub const QueryOp = union(enum) {
+    insert: []const u8,
+    backspace: bool,
+    delete: bool,
+    left: struct { word: bool = false, extend: bool = false },
+    right: struct { word: bool = false, extend: bool = false },
+    home: bool,
+    end: bool,
+    select_all,
+    cut,
+};
+
+pub const ActivePolicy = enum {
+    /// Sceglie il primo match a partire dal viewport corrente e scorre se serve.
+    from_viewport,
+    /// Mantiene `active` (se ancora valido) senza saltare lo scroll (`-f`).
+    preserve,
+};
+
+/// Contenuto corrente ricercabile nella Parte A (testo, codice, Markdown,
+/// CSV, workbook; esclusi immagini, video, 3D e PDF fino alla Parte B).
+/// Con `shared.mutex` acquisito.
+pub fn isSearchableLocked(state: *const GuiAppState) bool {
+    if (!state.shared.is_text or state.shared.loading) return false;
+    return switch (state.shared.decoded) {
+        .text, .markdown, .csv, .workbook => true,
+        else => false,
+    };
+}
+
+/// Annulla l'eventuale ricerca in corso senza bloccare. Con `shared.mutex` acquisito.
+pub fn cancelActiveLocked(state: *GuiAppState) void {
+    const s = &state.shared.search;
+    if (s.active_cancel) |tok| {
+        tok.cancel();
+        tok.release(state.gpa);
+        s.active_cancel = null;
+    }
+    s.searching = false;
+}
+
+/// Rilascia le risorse della barra allo shutdown. Da chiamare dopo aver
+/// fermato o prima di fermare lo scheduler (annulla subito eventuali job attivi).
+pub fn deinit(state: *GuiAppState) void {
+    state.shared.mutex.lockUncancelable(state.io);
+    const s = &state.shared.search;
+    s.gen +%= 1;
+    cancelActiveLocked(state);
+    s.results.deinit(state.gpa);
+    s.open = false;
+    s.active_valid = false;
+    s.scroll_pending = false;
+    state.shared.mutex.unlock(state.io);
+}
+
+/// Chiude la barra e svuota i risultati, conservando `query` per la prossima
+/// apertura. Con `shared.mutex` acquisito.
+pub fn closeLocked(state: *GuiAppState) void {
+    const s = &state.shared.search;
+    s.gen +%= 1;
+    cancelActiveLocked(state);
+    s.results.deinit(state.gpa);
+    s.open = false;
+    s.swallow_text = false;
+    s.capped = false;
+    s.active = 0;
+    s.active_valid = false;
+    s.scroll_pending = false;
+    s.scanned_len = 0;
+    state.shared.file_changed = true;
+}
+
+/// Chiamata da `nav.clearOutgoingContentLocked` al cambio file: chiude la
+/// barra e scarta i risultati del file precedente, conservando `query`.
+/// Con `shared.mutex` acquisito.
+pub fn onContentReplacedLocked(state: *GuiAppState) void {
+    const s = &state.shared.search;
+    if (!s.open and s.results.len() == 0 and s.active_cancel == null) return;
+    closeLocked(state);
+}
+
+/// Apre la barra (`Ctrl+F` / `⌘F`). Se è già aperta seleziona tutto il campo;
+/// se viene riaperta con una query precedente la seleziona e riavvia subito la
+/// ricerca sul documento corrente. Con `shared.mutex` acquisito.
+pub fn openLocked(state: *GuiAppState) void {
+    if (!isSearchableLocked(state)) return;
+    const s = &state.shared.search;
+    const was_open = s.open;
+    s.open = true;
+    s.swallow_text = true;
+    s.query.selectAll();
+    state.shared.file_changed = true;
+    if (!was_open and s.query.len > 0) {
+        startSearchLocked(state, .from_viewport);
+    }
+}
+
+/// Applica un'operazione di modifica/movimento al campo di ricerca. Se il testo
+/// cambia riavvia subito la ricerca (cancellando la precedente). Con `shared.mutex`.
+pub fn editQueryLocked(state: *GuiAppState, op: QueryOp) void {
+    const s = &state.shared.search;
+    if (!s.open) return;
+    var before: [256]u8 = undefined;
+    const before_len = s.query.len;
+    @memcpy(before[0..before_len], s.query.text());
+    switch (op) {
+        .insert => |t| s.query.insert(t),
+        .backspace => |w| s.query.backspace(w),
+        .delete => |w| s.query.delete(w),
+        .left => |m| s.query.left(m.word, m.extend),
+        .right => |m| s.query.right(m.word, m.extend),
+        .home => |e| s.query.home(e),
+        .end => |e| s.query.end(e),
+        .select_all => s.query.selectAll(),
+        .cut => {
+            const sel = s.query.selectedText();
+            if (sel.len == 0) return;
+            copyTextAsync(state, sel);
+            _ = s.query.deleteSelection();
+        },
+    }
+    state.shared.file_changed = true;
+    if (!std.mem.eql(u8, before[0..before_len], s.query.text())) {
+        startSearchLocked(state, .from_viewport);
+    }
+}
+
+/// Ctrl+C a barra aperta: copia la selezione del campo o l'intera query.
+/// Con `shared.mutex` acquisito.
+pub fn copyQueryLocked(state: *GuiAppState) void {
+    const q = &state.shared.search.query;
+    const sel = q.selectedText();
+    if (sel.len > 0) return copyTextAsync(state, sel);
+    if (q.len > 0) copyTextAsync(state, q.text());
+}
+
+fn copyTextAsync(state: *GuiAppState, txt: []const u8) void {
+    const dup = state.gpa.dupe(u8, txt) catch return;
+    const t = std.Thread.spawn(.{}, copyWorker, .{ state, dup }) catch {
+        state.gpa.free(dup);
+        return;
+    };
+    t.detach();
+}
+
+fn copyWorker(state: *GuiAppState, txt: []u8) void {
+    clipboard.copy(txt);
+    state.gpa.free(txt);
+}
+
+/// Ctrl+V a barra aperta: incolla dagli appunti su un thread separato.
+/// Con `shared.mutex` acquisito.
+pub fn startPasteLocked(state: *GuiAppState) void {
+    const t = std.Thread.spawn(.{}, pasteWorker, .{state}) catch return;
+    t.detach();
+}
+
+fn pasteWorker(state: *GuiAppState) void {
+    const raw: []u8 = if (comptime builtin.os.tag == .windows)
+        clipboard.pasteAlloc(state.gpa) orelse return
+    else raw: {
+        var res = decoder_mod.runCaptureTimeout(state.gpa, clipboard.paste_argv, 2_000) catch return;
+        defer res.deinit(state.gpa);
+        if (res.exit_code != 0 or res.stdout.len == 0) return;
+        break :raw state.gpa.dupe(u8, res.stdout) catch return;
+    };
+    defer state.gpa.free(raw);
+
+    var clean: std.ArrayList(u8) = .empty;
+    defer clean.deinit(state.gpa);
+    for (raw) |ch| {
+        if (ch == '\n' or ch == '\r' or ch == '\t') {
+            clean.append(state.gpa, ' ') catch return;
+        } else if (ch >= 0x20) {
+            clean.append(state.gpa, ch) catch return;
+        }
+    }
+    if (clean.items.len == 0) return;
+
+    state.shared.mutex.lockUncancelable(state.io);
+    defer state.shared.mutex.unlock(state.io);
+    if (!state.shared.search.open) return;
+    editQueryLocked(state, .{ .insert = clean.items });
+}
+
+/// Invio (`delta = 1`) o Maiusc+Invio (`delta = -1`): avanza o arretra con
+/// wrap-around e chiede di portare il match attivo nel viewport.
+/// Con `shared.mutex` acquisito.
+pub fn stepLocked(state: *GuiAppState, delta: i32) void {
+    const s = &state.shared.search;
+    if (!s.open) return;
+    const total = s.results.len();
+    if (total == 0) {
+        // Se la ricerca era vuota ma c'è una query non ancora cercata, avviala.
+        if (s.query.len > 0 and !s.searching) startSearchLocked(state, .from_viewport);
+        return;
+    }
+    if (!s.active_valid or s.active >= total) {
+        s.active = if (delta < 0) total - 1 else 0;
+        s.active_valid = true;
+    } else if (delta > 0) {
+        s.active = (s.active + 1) % total;
+    } else if (delta < 0) {
+        s.active = if (s.active == 0) total - 1 else s.active - 1;
+    }
+    s.scroll_pending = true;
+    state.shared.file_changed = true;
+}
+
+/// Chiamata da `followPoll` quando il file `-f` è stato troncato/ruotato:
+/// ricomincia la ricerca da capo se la barra è aperta. Con `shared.mutex`.
+pub fn onFollowResetLocked(state: *GuiAppState) void {
+    if (!state.shared.search.open) return;
+    startSearchLocked(state, .from_viewport);
+}
+
+/// Chiamata da `followPoll` quando il file `-f` è cresciuto di nuovi byte:
+/// se la ricerca precedente è già completata, cerca SOLO nella coda nuova (con
+/// margine di sovrapposizione) senza far saltare il match attivo. Con `shared.mutex`.
+pub fn onFollowAppendLocked(state: *GuiAppState, old_len: usize) void {
+    const s = &state.shared.search;
+    if (!s.open or s.query.len == 0) return;
+    if (state.shared.decoded != .text) return;
+    if (s.capped) return;
+    // Se una ricerca completa era ancora in corso o non abbiamo uno stato `.text`
+    // coerente, rilancia da capo preservando l'indice attivo se possibile.
+    if (s.results != .text or s.scanned_len == 0 or s.scanned_len > old_len) {
+        startSearchLocked(state, .preserve);
+        return;
+    }
+    startTailSearchLocked(state);
+}
+
+// ── Worker asincrono sullo scheduler globale ─────────────────────────────────
+
+const JobSource = union(enum) {
+    text_full: []const u8,
+    text_tail: struct {
+        text: []const u8,
+        old_len: usize,
+        prev_last_end: u32,
+        existing_count: usize,
+    },
+    markdown: []const u8,
+    table: decoder_mod.CsvData,
+};
+
+const SearchJob = struct {
+    task: scheduler.Task = .{
+        .run_fn = run,
+        .on_done = onDone,
+        .priority = .interactive,
+    },
+    state: *GuiAppState,
+    gen: u64,
+    policy: ActivePolicy,
+    source: JobSource,
+    query_buf: [256]u8 = undefined,
+    query_len: usize = 0,
+    cancel: *CancelToken,
+    pinned: bool = true,
+
+    fn query(self: *const SearchJob) []const u8 {
+        return self.query_buf[0..self.query_len];
+    }
+
+    fn run(t: *scheduler.Task) void {
+        const job: *SearchJob = @fieldParentPtr("task", t);
+        const state = job.state;
+        const gpa = state.gpa;
+        const q = job.query();
+
+        if (job.cancel.cancelled.load(.acquire)) {
+            releasePin(job);
+            return;
+        }
+
+        switch (job.source) {
+            .text_full => |txt| {
+                const outcome = doc_search.searchText(gpa, txt, q, max_matches, &job.cancel.cancelled) catch {
+                    finishErr(job);
+                    return;
+                };
+                commitFullResult(job, outcome, txt.len);
+            },
+            .text_tail => |tail| {
+                var extra: std.ArrayList(doc_search.TextMatch) = .empty;
+                errdefer extra.deinit(gpa);
+                const tail_res = doc_search.searchTextTail(
+                    gpa,
+                    tail.text,
+                    tail.old_len,
+                    tail.prev_last_end,
+                    q,
+                    max_matches -| tail.existing_count,
+                    &extra,
+                    &job.cancel.cancelled,
+                ) catch {
+                    extra.deinit(gpa);
+                    finishErr(job);
+                    return;
+                };
+                commitTailResult(job, &extra, tail.text.len, tail_res.capped, tail_res.cancelled);
+            },
+            .markdown => |src| {
+                var arena = std.heap.ArenaAllocator.init(gpa);
+                defer arena.deinit();
+                const blocks = md_layout.parse(arena.allocator(), src) catch {
+                    finishErr(job);
+                    return;
+                };
+                if (job.cancel.cancelled.load(.acquire)) {
+                    releasePin(job);
+                    return;
+                }
+                const outcome = doc_search.searchMarkdown(gpa, blocks, q, max_matches, &job.cancel.cancelled) catch {
+                    finishErr(job);
+                    return;
+                };
+                commitFullResult(job, outcome, 0);
+            },
+            .table => |csv| {
+                const outcome = doc_search.searchTable(gpa, csv, q, max_matches, &job.cancel.cancelled) catch {
+                    finishErr(job);
+                    return;
+                };
+                commitFullResult(job, outcome, 0);
+            },
+        }
+    }
+
+    fn onDone(t: *scheduler.Task) void {
+        const job: *SearchJob = @fieldParentPtr("task", t);
+        const gpa = job.state.gpa;
+        // Se il task è stato svuotato dallo shutdown senza eseguire `run`,
+        // rilascia comunque il pin così `decoded_pin_count` resta coerente.
+        if (job.pinned) releasePin(job);
+        job.cancel.release(gpa);
+        gpa.destroy(job);
+    }
+};
+
+fn releasePin(job: *SearchJob) void {
+    if (!job.pinned) return;
+    const state = job.state;
+    var retired: std.ArrayList(decoder_mod.Decoded) = .empty;
+    {
+        state.shared.mutex.lockUncancelable(state.io);
+        defer state.shared.mutex.unlock(state.io);
+        retired = gui_state_mod.unpinDecodedTakeRetiredLocked(state);
+        job.pinned = false;
+    }
+    gui_state_mod.freeRetiredDecoded(state.gpa, &retired);
+}
+
+fn finishErr(job: *SearchJob) void {
+    const state = job.state;
+    var retired: std.ArrayList(decoder_mod.Decoded) = .empty;
+    {
+        state.shared.mutex.lockUncancelable(state.io);
+        defer state.shared.mutex.unlock(state.io);
+        const s = &state.shared.search;
+        if (job.gen == s.gen) {
+            s.searching = false;
+            if (s.active_cancel == job.cancel) {
+                job.cancel.release(state.gpa);
+                s.active_cancel = null;
+            }
+            state.shared.file_changed = true;
+        }
+        if (job.pinned) {
+            retired = gui_state_mod.unpinDecodedTakeRetiredLocked(state);
+            job.pinned = false;
+        }
+    }
+    gui_state_mod.freeRetiredDecoded(state.gpa, &retired);
+}
+
+fn commitFullResult(job: *SearchJob, outcome_in: doc_search.SearchOutcome, scanned_len: usize) void {
+    var outcome = outcome_in;
+    const state = job.state;
+    var old_results: doc_search.Results = .none;
+    var retired: std.ArrayList(decoder_mod.Decoded) = .empty;
+    {
+        state.shared.mutex.lockUncancelable(state.io);
+        defer state.shared.mutex.unlock(state.io);
+        const s = &state.shared.search;
+        if (job.pinned) {
+            retired = gui_state_mod.unpinDecodedTakeRetiredLocked(state);
+            job.pinned = false;
+        }
+        if (job.gen == s.gen and !outcome.cancelled) {
+            old_results = s.results;
+            s.results = outcome.results;
+            outcome.results = .none;
+            s.capped = outcome.capped;
+            s.searching = false;
+            s.scanned_len = scanned_len;
+            if (s.active_cancel == job.cancel) {
+                job.cancel.release(state.gpa);
+                s.active_cancel = null;
+            }
+            const total = s.results.len();
+            if (total == 0) {
+                s.active = 0;
+                s.active_valid = false;
+                s.scroll_pending = false;
+            } else if (job.policy == .preserve and s.active_valid and s.active < total) {
+                // Conserva il match attivo corrente senza saltare.
+            } else {
+                const off_y: u32 = @intFromFloat(@max(state.shared.scroll_y, 0));
+                const header_band: u32 = if (state.shared.is_table) blk: {
+                    const m = state.shared.text_metrics;
+                    const hb = m.pad_y + m.line_h;
+                    break :blk if (hb > 0) @intCast(hb) else 0;
+                } else 0;
+                s.active = if (state.shared.text_doc) |*dl|
+                    text_render.firstVisibleMatchIndex(dl, s.results, off_y, header_band)
+                else
+                    0;
+                s.active_valid = true;
+                s.scroll_pending = true;
+            }
+            state.shared.file_changed = true;
+        }
+    }
+    // Libera vecchi risultati / risultati scartati / decoded ritirati FUORI dal lock.
+    outcome.deinit(state.gpa);
+    old_results.deinit(state.gpa);
+    gui_state_mod.freeRetiredDecoded(state.gpa, &retired);
+}
+
+fn commitTailResult(job: *SearchJob, extra: *std.ArrayList(doc_search.TextMatch), new_len: usize, tail_capped: bool, cancelled: bool) void {
+    const state = job.state;
+    const gpa = state.gpa;
+    var retired: std.ArrayList(decoder_mod.Decoded) = .empty;
+    var old_slice: ?[]doc_search.TextMatch = null;
+    {
+        state.shared.mutex.lockUncancelable(state.io);
+        defer state.shared.mutex.unlock(state.io);
+        const s = &state.shared.search;
+        if (job.pinned) {
+            retired = gui_state_mod.unpinDecodedTakeRetiredLocked(state);
+            job.pinned = false;
+        }
+        if (job.gen == s.gen and !cancelled and s.results == .text) {
+            s.searching = false;
+            if (s.active_cancel == job.cancel) {
+                job.cancel.release(gpa);
+                s.active_cancel = null;
+            }
+            if (extra.items.len > 0) {
+                const cur = s.results.text;
+                const total = @min(cur.len + extra.items.len, max_matches);
+                const take = total - cur.len;
+                if (gpa.alloc(doc_search.TextMatch, total)) |buf| {
+                    @memcpy(buf[0..cur.len], cur);
+                    @memcpy(buf[cur.len..][0..take], extra.items[0..take]);
+                    old_slice = cur;
+                    s.results = .{ .text = buf };
+                    if (!s.active_valid and buf.len > 0) {
+                        s.active = 0;
+                        s.active_valid = true;
+                    }
+                } else |_| {}
+            }
+            s.scanned_len = new_len;
+            if (tail_capped or s.results.len() >= max_matches) s.capped = true;
+            state.shared.file_changed = true;
+        }
+    }
+    if (old_slice) |sl| gpa.free(sl);
+    extra.deinit(gpa);
+    gui_state_mod.freeRetiredDecoded(gpa, &retired);
+}
+
+/// Avvia una ricerca completa sul contenuto corrente. Con `shared.mutex` acquisito.
+pub fn startSearchLocked(state: *GuiAppState, policy: ActivePolicy) void {
+    const s = &state.shared.search;
+    s.gen +%= 1;
+    cancelActiveLocked(state);
+    s.scanned_len = 0;
+
+    if (!isSearchableLocked(state) or s.query.len == 0) {
+        s.results.deinit(state.gpa);
+        s.capped = false;
+        s.active = 0;
+        s.active_valid = false;
+        s.scroll_pending = false;
+        state.shared.file_changed = true;
+        return;
+    }
+
+    const src: JobSource = switch (state.shared.decoded) {
+        .text => |t| .{ .text_full = t },
+        .markdown => |m| .{ .markdown = m.content },
+        .csv => |c| .{ .table = c },
+        .workbook => |w| .{ .table = w.activeCsv() },
+        else => return,
+    };
+
+    submitJobLocked(state, src, policy);
+}
+
+/// Avvia una ricerca incrementale sulla coda di un file `-f`. Con `shared.mutex`.
+fn startTailSearchLocked(state: *GuiAppState) void {
+    const s = &state.shared.search;
+    if (state.shared.decoded != .text or s.results != .text) return;
+    s.gen +%= 1;
+    cancelActiveLocked(state);
+
+    const existing = s.results.text;
+    const prev_last_end: u32 = if (existing.len > 0) existing[existing.len - 1].end else 0;
+    const src: JobSource = .{
+        .text_tail = .{
+            .text = state.shared.decoded.text,
+            .old_len = s.scanned_len,
+            .prev_last_end = prev_last_end,
+            .existing_count = existing.len,
+        },
+    };
+    submitJobLocked(state, src, .preserve);
+}
+
+fn submitJobLocked(state: *GuiAppState, src: JobSource, policy: ActivePolicy) void {
+    const gpa = state.gpa;
+    const s = &state.shared.search;
+    const sch = scheduler.get() orelse return;
+
+    const tok = gpa.create(CancelToken) catch return;
+    tok.* = .{};
+    const job = gpa.create(SearchJob) catch {
+        gpa.destroy(tok);
+        return;
+    };
+    job.* = .{
+        .state = state,
+        .gen = s.gen,
+        .policy = policy,
+        .source = src,
+        .query_len = s.query.len,
+        .cancel = tok,
+        .pinned = true,
+    };
+    @memcpy(job.query_buf[0..s.query.len], s.query.text());
+
+    gui_state_mod.pinDecodedLocked(state);
+    s.active_cancel = tok;
+    s.searching = true;
+    state.shared.file_changed = true;
+
+    sch.submit(&job.task) catch {
+        // Scheduler in chiusura o saturo: ripristina stato e pin senza leak.
+        _ = gui_state_mod.unpinDecodedTakeRetiredLocked(state);
+        s.active_cancel = null;
+        s.searching = false;
+        gpa.destroy(tok);
+        gpa.destroy(job);
+    };
+}
+
+// ── Geometria barra e scorrimento verso il match attivo ──────────────────────
+
+pub const bar_h: i32 = 38;
+pub const bar_margin: i32 = 12;
+
+fn barWidth(W: u32) i32 {
+    const wi: i32 = @intCast(W);
+    if (wi <= 24) return wi;
+    return std.math.clamp(wi - bar_margin * 2, @min(220, wi - bar_margin * 2), 380);
+}
+
+/// Rettangolo logico del match attivo sul layout corrente, se risolvibile.
+/// Con `shared.mutex` acquisito.
+pub fn activeMatchRectLocked(state: *const GuiAppState) ?text_render.MatchRect {
+    const s = &state.shared.search;
+    if (!s.open or !s.active_valid) return null;
+    const dl = &(state.shared.text_doc orelse return null);
+    switch (s.results) {
+        .none => return null,
+        .text => |ms| {
+            if (s.active >= ms.len or state.shared.decoded != .text) return null;
+            return text_render.textMatchRect(dl, state.shared.decoded.text, ms[s.active]);
+        },
+        .markdown => |ms| {
+            if (s.active >= ms.len) return null;
+            return text_render.mdMatchRect(dl, ms[s.active]);
+        },
+        .table => |ms| {
+            if (s.active >= ms.len) return null;
+            return text_render.tableMatchRect(dl, ms[s.active]);
+        },
+    }
+}
+
+/// Porta in vista il match attivo (verticale + orizzontale per CSV/tabelle)
+/// SOLO se non è già visibile con margine sufficiente e libero dalla barra.
+/// Chiamata dal render worker prima della pittura. Con `shared.mutex` acquisito.
+pub fn scrollToActiveLocked(state: *GuiAppState, cur_w: u32, cur_h: u32) bool {
+    const s = &state.shared.search;
+    if (!s.scroll_pending) return false;
+    if (state.shared.text_doc == null) return false;
+    s.scroll_pending = false;
+
+    const r = activeMatchRectLocked(state) orelse return false;
+    const wf: f32 = @floatFromInt(cur_w);
+    const hf: f32 = @floatFromInt(cur_h);
+    const static_wf: f32 = @floatFromInt(state.shared.static_w);
+    const static_hf: f32 = @floatFromInt(state.shared.static_h);
+    const tab_h: f32 = @floatFromInt(state.shared.tab_bar.h);
+    const header_band: f32 = if (state.shared.is_table) blk: {
+        const m = state.shared.text_metrics;
+        const hb = m.pad_y + m.line_h;
+        break :blk if (hb > 0) @floatFromInt(hb) else 0;
+    } else 0;
+
+    // Margine superiore: almeno sotto la barra di ricerca (e sotto l'header tabella).
+    const bar_clear: f32 = @floatFromInt(bar_margin + bar_h + 14);
+    const top_pad: f32 = @min(@max(bar_clear, header_band + 14.0), hf * 0.45);
+    const bot_pad: f32 = @min(36.0 + tab_h, hf * 0.35);
+
+    var moved = false;
+
+    // 1) Scroll verticale: muovi solo se il match è fuori dalla fascia visibile.
+    const is_pinned_header = state.shared.is_table and s.results == .table and s.active < s.results.table.len and s.results.table[s.active].row == 0;
+    if (!is_pinned_header and static_hf > hf) {
+        const sy = state.shared.sc.offset[1];
+        const vis_top = sy + top_pad;
+        const vis_bot = sy + hf - bot_pad;
+        if (r.y0 < vis_top or r.y1 > vis_bot) {
+            const ctx_top = @max(top_pad, hf * 0.25);
+            const target_y = std.math.clamp(r.y0 - ctx_top, 0.0, @max(0.0, static_hf - hf));
+            if (@abs(target_y - sy) > 0.5) {
+                state.shared.sc.offset[1] = target_y;
+                state.shared.sc.vel[1] = 0;
+                moved = true;
+            }
+        }
+    }
+
+    // 2) Scroll orizzontale (CSV, workbook e tabelle larghe): porta la cella in vista.
+    if (static_wf > wf) {
+        const sx = state.shared.sc.offset[0];
+        const h_pad: f32 = @min(40.0, wf * 0.15);
+        const vis_left = sx + h_pad;
+        const vis_right = sx + wf - h_pad;
+        if (r.x0 < vis_left or r.x1 > vis_right) {
+            const match_w = r.x1 - r.x0;
+            const desired = if (match_w + 2 * h_pad <= wf)
+                r.x0 - (wf - match_w) * 0.5
+            else
+                r.x0 - h_pad;
+            const target_x = std.math.clamp(desired, 0.0, @max(0.0, static_wf - wf));
+            if (@abs(target_x - sx) > 0.5) {
+                state.shared.sc.offset[0] = target_x;
+                state.shared.sc.vel[0] = 0;
+                moved = true;
+            }
+        }
+    }
+
+    if (moved) {
+        state.shared.scroll_y = state.shared.sc.scrollY();
+        state.shared.scroll_x = state.shared.sc.scrollX();
+    }
+    return moved;
+}
+
+// ── Disegno della barra compatta in alto a destra ────────────────────────────
+
+const bar_bg = paint.Color.rgba(16, 18, 26, 0.94);
+const bar_border = paint.Color.rgba(255, 255, 255, 0.15);
+const field_bg = paint.Color.rgba(255, 255, 255, 0.07);
+
+/// Disegna la barra di ricerca compatta in alto a destra sopra il documento.
+/// Se il match attivo si trova in cima a destra (non scrollabile oltre 0) e
+/// verrebbe coperto dalla barra, la sposta temporaneamente sotto la riga del
+/// match così il risultato resta sempre leggibile. Con `shared.mutex` acquisito.
+pub fn draw(buf: []u8, W: u32, H: u32, state: *const GuiAppState, fonts: ui.Fonts, spin_phase: f32) void {
+    const s = &state.shared.search;
+    if (!s.open or W < 120 or H < 60) return;
+
+    const wi: i32 = @intCast(W);
+    const hi: i32 = @intCast(H);
+    const bw = barWidth(W);
+    const bx = @max(bar_margin, wi - bar_margin - bw);
+    var by: i32 = bar_margin;
+
+    // Se il match attivo è in alto a destra sotto la barra (es. prima riga a
+    // scroll_y = 0), sposta la barra appena sotto il match per non coprirlo.
+    if (activeMatchRectLocked(state)) |mr| {
+        const geom = compose.textBlitGeom(W, H, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
+        const dx: f32 = @as(f32, @floatFromInt(geom.x_dst)) - @as(f32, @floatFromInt(geom.x_src));
+        const is_pinned_hdr = state.shared.is_table and s.results == .table and s.active < s.results.table.len and s.results.table[s.active].row == 0;
+        const oy: f32 = if (is_pinned_hdr) 0 else @floatFromInt(geom.off_y);
+        const sx0 = mr.x0 + dx;
+        const sx1 = mr.x1 + dx;
+        const sy0 = mr.y0 - oy;
+        const sy1 = mr.y1 - oy;
+        const bxf: f32 = @floatFromInt(bx);
+        const by1f: f32 = @floatFromInt(by + bar_h + 6);
+        if (sy0 < by1f and sy1 > 0 and sx1 > bxf - 8 and sx0 < @as(f32, @floatFromInt(bx + bw))) {
+            const shifted: i32 = @intFromFloat(@ceil(sy1) + 10.0);
+            if (shifted + bar_h + bar_margin <= hi) by = shifted;
+        }
+    }
+
+    const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
+    var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
+    const body = fonts.body;
+    const small = fonts.small;
+    const body_lh = ui.Fonts.lineH(body);
+    const small_lh = ui.Fonts.lineH(small);
+
+    // Cornice esterna + corpo opaco/semiopaco (leggibile anche su vetro).
+    canvas.fillRoundedRect(@floatFromInt(bx - 1), @floatFromInt(by - 1), @floatFromInt(bw + 2), @floatFromInt(bar_h + 2), 11.0, bar_border);
+    canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(by), @floatFromInt(bw), @floatFromInt(bar_h), 10.0, bar_bg);
+
+    // Testo di stato a destra: contatore «k / N», «nessun risultato», o spinner.
+    var status_buf: [48]u8 = undefined;
+    var status_str: []const u8 = "";
+    var status_rgb = ui.dim;
+    const total = s.results.len();
+    if (s.searching) {
+        status_str = if (total > 0)
+            (std.fmt.bufPrint(&status_buf, "{d} / {d}{s}", .{ @min(s.active + 1, total), total, if (s.capped) "+" else "" }) catch "")
+        else
+            "";
+    } else if (s.query.len > 0) {
+        if (total == 0) {
+            status_str = if (bw >= 280) "nessun risultato" else "0 / 0";
+            status_rgb = ui.warn;
+        } else {
+            const k = if (s.active_valid and s.active < total) s.active + 1 else 1;
+            status_str = std.fmt.bufPrint(&status_buf, "{d} / {d}{s}", .{ k, total, if (s.capped) "+" else "" }) catch "";
+            status_rgb = ui.dim;
+        }
+    }
+
+    const spin_space: i32 = if (s.searching) 24 else 0;
+    const status_w: i32 = if (status_str.len > 0) ui.measure(small, .regular, status_str) + 12 else 0;
+    const right_reserved = status_w + spin_space + 10;
+
+    // Riquadro campo input.
+    const fx = bx + 6;
+    const fy = by + 5;
+    const fh = bar_h - 10;
+    const fw = @max(64, bw - 12 - right_reserved);
+    canvas.fillRoundedRect(@floatFromInt(fx), @floatFromInt(fy), @floatFromInt(fw), @floatFromInt(fh), 7.0, field_bg);
+
+    // Lente a sinistra dentro il campo.
+    ui.searchIcon(&canvas, @floatFromInt(fx + 14), @floatFromInt(fy + @divTrunc(fh, 2)), 13.0, paint.Color.rgba(ui.dim[0], ui.dim[1], ui.dim[2], 1.0));
+
+    const in_x = fx + 27;
+    const in_max = @max(24, fw - 33);
+    const in_base = fy + @divTrunc(fh - body_lh, 2) + body.ascent;
+    const q = &s.query;
+
+    if (q.len == 0) {
+        _ = ui.text(buf, W, H, body, in_x, in_base, "Cerca…", ui.faint, .{ .max_w = in_max });
+        canvas.fillRoundedRect(@floatFromInt(in_x - 2), @floatFromInt(fy + 5), 2.0, @floatFromInt(fh - 10), 1.0, paint.Color.rgba(ui.fg[0], ui.fg[1], ui.fg[2], 0.9));
+    } else {
+        const caret_px = ui.measure(body, .regular, q.text()[0..q.cursor]);
+        const shift = @max(0, caret_px - (in_max - 6));
+        const tx = in_x - shift;
+        if (q.selection()) |sel| {
+            const sx0 = @max(in_x, tx + ui.measure(body, .regular, q.text()[0..sel.start]));
+            const sx1 = @min(in_x + in_max, tx + ui.measure(body, .regular, q.text()[0..sel.end]));
+            if (sx1 > sx0) {
+                canvas.fillRoundedRect(@floatFromInt(sx0 - 1), @floatFromInt(fy + 4), @floatFromInt(sx1 - sx0 + 2), @floatFromInt(fh - 8), 3.0, paint.Color.rgba(122, 162, 255, 0.42));
+            }
+        }
+        _ = ui.text(buf, W, H, body, tx, in_base, q.text(), ui.fg, .{ .x_lo = in_x, .x_hi = in_x + in_max });
+        if (q.selection() == null) {
+            const cx = std.math.clamp(tx + caret_px, in_x, in_x + in_max);
+            canvas.fillRoundedRect(@floatFromInt(cx), @floatFromInt(fy + 5), 2.0, @floatFromInt(fh - 10), 1.0, paint.Color.rgba(ui.fg[0], ui.fg[1], ui.fg[2], 0.9));
+        }
+    }
+
+    // Stato a destra (contatore / nessun risultato) e spinner se in corso.
+    var right_x = bx + bw - 10;
+    if (s.searching) {
+        const scx: f32 = @floatFromInt(right_x - 9);
+        const scy: f32 = @floatFromInt(by + @divTrunc(bar_h, 2));
+        canvas.drawSpinner(scx, scy, 7.0, 2.0, spin_phase, paint.Color.rgba(205, 210, 230, 1.0));
+        right_x -= spin_space;
+    }
+    if (status_str.len > 0) {
+        const sw = ui.measure(small, .regular, status_str);
+        const sbase = by + @divTrunc(bar_h - small_lh, 2) + small.ascent;
+        const sx = @max(fx + fw + 6, right_x - sw);
+        _ = ui.text(buf, W, H, small, sx, sbase, status_str, status_rgb, .{ .max_w = @max(16, right_x - sx + 4) });
+    }
+}
