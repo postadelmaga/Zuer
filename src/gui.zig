@@ -571,6 +571,13 @@ fn drawOverlaysLocked(
     spin_frame: *u32,
     draw_popups: bool,
 ) void {
+    if (state.shared.search.open or state.shared.fx.isActive() or state.shared.yt.isActive() or
+        (draw_popups and (state.shared.help or state.shared.info or state.shared.print.phase != .none)))
+    {
+        // Barra di ricerca, overlay o popup coprono l'etichetta in alto a destra:
+        // l'area cliccabile dell'icona di stampa non deve restare attiva sotto.
+        print_mod.button.store(0, .monotonic);
+    }
     if (state.shared.search.open and !state.shared.fx.isActive() and !state.shared.yt.isActive()) {
         if (uiFonts(ui_body, ui_small)) |f| search_bar.draw(buf, W, H, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
         if (state.shared.search.searching) spin_frame.* +%= 1;
@@ -752,6 +759,7 @@ fn renderWorker(
         // `applyDecoded` non azzera il flag. Sotto soglia si prosegue mostrando il
         // contenuto precedente (niente lampeggio del loader sui file veloci).
         if (now_loading and load_elapsed >= 0.12) {
+            print_mod.button.store(0, .monotonic);
             // Fuori dal lock: lo spinner tocca solo il framebuffer del worker (che
             // ne è l'unico proprietario) e `presentRgba` COPIA subito il frame nel
             // mailbox di zrame (`chrome.stageFrame`, thread-safe) — nessuno stato
@@ -793,6 +801,7 @@ fn renderWorker(
         // sopra i controlli overlay stile YouTube, poi presenta e ricomincia.
         // `has_video` only: the player is libav-backed, gated out when video is off.
         if (has_video and state.video.isActive()) {
+            print_mod.button.store(0, .monotonic);
             loader_clean_w = 0;
             full_frame_w = 0;
             const vs = &state.video;
@@ -1280,7 +1289,13 @@ fn renderWorker(
             // l'unlock: label e flag lì.
             if (mesh_push == null and mesh_voxel_push == null and !mesh_reuse) {
                 if (!state.shared.search.open) {
-                    if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, gui_state_mod.labelName(state), label_alpha, if (print_mod.printable(state)) state.shared.print.hover else null);
+                    if (name_raster) |*r| {
+                        drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, gui_state_mod.labelName(state), label_alpha, if (print_mod.printable(state)) state.shared.print.hover else null);
+                    } else {
+                        print_mod.button.store(0, .monotonic);
+                    }
+                } else {
+                    print_mod.button.store(0, .monotonic);
                 }
                 drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true);
                 did_compose = true;
@@ -1372,7 +1387,11 @@ fn renderWorker(
                     // fino al prossimo render, quindi comporre fuori dal lock è sicuro.
                     compose.composeFrame(composited_rgba.*, cur_w, cur_h, mr, cur_w, cur_h, 0, 1.0, 0.0, 0.0, null, false, .checker);
                 }
-                if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, mesh_name_buf[0..mesh_name_len], label_alpha, null);
+                if (name_raster) |*r| {
+                    drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, mesh_name_buf[0..mesh_name_len], label_alpha, null);
+                } else {
+                    print_mod.button.store(0, .monotonic);
+                }
                 // Overlay (esploratore file + YouTube) anche sulle mesh: qui il frame
                 // è composto fuori dal lock, quindi lo stato va riletto sotto mutex.
                 state.shared.mutex.lockUncancelable(state.io);
