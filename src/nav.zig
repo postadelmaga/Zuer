@@ -700,9 +700,13 @@ fn coarseAcceptable(coarse: *const decoder_mod.Decoded, path: []const u8) bool {
 /// `decoded_pin_count`), `stage_opt` + mesh GPU, mip, layout testo e tab bar.
 /// Con `shared.mutex` acquisito. Usato esclusivamente dal punto unico di commit
 /// (`commitInstallLocked`).
-fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_park: bool) void {
+fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_park: bool, keep_search: bool) void {
     if (has_video and state.video.isActive()) state.video.deinit();
-    search_bar.onContentReplacedLocked(state);
+    if (keep_search) {
+        search_bar.resetResultsKeepOpenLocked(state);
+    } else {
+        search_bar.onContentReplacedLocked(state);
+    }
 
     // Libera le vecchie risorse decodificate. Se il render worker o una ricerca
     // asincrona hanno pinnato `decoded` fuori lock, parcheggialo in
@@ -799,10 +803,15 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
     };
     const same_file = is_file and std.mem.eql(u8, new_path, state.shared.current_file_path);
     const same_doc = is_file and std.mem.eql(u8, stripFragment(new_path), stripFragment(state.shared.current_file_path));
+    const new_is_workbook = switch (install.*) {
+        .content => |c| c.decoded == .workbook,
+        else => false,
+    };
+    const keep_search = same_doc and state.shared.decoded == .workbook and new_is_workbook and state.shared.search.open;
     if (!same_doc) state.shared.rotation = 0;
     if (isPdfPath(state.shared.current_file_path) and !isPdfPath(new_path)) release_pdf_out.* = true;
 
-    clearOutgoingContentLocked(state, new_path, is_file);
+    clearOutgoingContentLocked(state, new_path, is_file, keep_search);
 
     switch (install.*) {
         .content => |*c| {
@@ -972,6 +981,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
     state.shared.ui_idle_s = 0;
     state.shared.loading = false;
     state.shared.file_changed = true;
+    if (keep_search) search_bar.startSearchLocked(state, .from_viewport);
     return .committed;
 }
 

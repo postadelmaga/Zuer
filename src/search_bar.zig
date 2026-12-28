@@ -189,6 +189,22 @@ pub fn closeLocked(state: *GuiAppState) void {
     state.shared.file_changed = true;
 }
 
+/// Svuota i risultati e annulla l'eventuale ricerca in corso lasciando la barra
+/// aperta e la query intatta (usata sul cambio foglio nello stesso workbook).
+/// Con `shared.mutex` acquisito.
+pub fn resetResultsKeepOpenLocked(state: *GuiAppState) void {
+    const s = &state.shared.search;
+    s.gen +%= 1;
+    cancelActiveLocked(state);
+    s.results.deinit(state.gpa);
+    s.capped = false;
+    s.active = 0;
+    s.active_valid = false;
+    s.scroll_pending = false;
+    s.scanned_len = 0;
+    state.shared.file_changed = true;
+}
+
 /// Chiamata da `nav.clearOutgoingContentLocked` al cambio file: chiude la
 /// barra e scarta i risultati del file precedente, conservando `query`.
 /// Con `shared.mutex` acquisito.
