@@ -244,15 +244,6 @@ pub fn editQueryLocked(state: *GuiAppState, op: QueryOp) void {
     }
 }
 
-/// Ctrl+C a barra aperta: copia la selezione del campo o l'intera query.
-/// Con `shared.mutex` acquisito.
-pub fn copyQueryLocked(state: *GuiAppState) void {
-    const q = &state.shared.search.query;
-    const sel = q.selectedText();
-    if (sel.len > 0) return copyTextAsync(state, sel);
-    if (q.len > 0) copyTextAsync(state, q.text());
-}
-
 fn copyTextAsync(state: *GuiAppState, txt: []const u8) void {
     const dup = state.gpa.dupe(u8, txt) catch return;
     const t = std.Thread.spawn(.{}, copyWorker, .{ state, dup }) catch {

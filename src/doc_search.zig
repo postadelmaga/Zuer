@@ -1092,3 +1092,28 @@ test "geometria barra ricerca: posizione, spostamento anti-collisione, hit e cur
     // Con text_shift = 10, mx=118 corrisponde a rel=28 → byte 4.
     try testing.expectEqual(@as(usize, 4), cursorByteAtX(100, 10, &xs, &bs, 118));
 }
+
+// ── Priorità di copia (`Ctrl+C`) a barra aperta (#70) ────────────────────────
+
+pub const CopyTarget = enum { field_sel, doc_sel, query, none };
+
+/// Regola di `Ctrl+C` con barra di ricerca aperta:
+/// 1) se nel campo c'è una selezione, copia quella;
+/// 2) altrimenti, se c'è una selezione nel documento, copia quella;
+/// 3) altrimenti, se la query non è vuota, copia la query;
+/// 4) altrimenti non copia nulla.
+pub fn copyTarget(field_has_sel: bool, doc_has_sel: bool, query_non_empty: bool) CopyTarget {
+    if (field_has_sel) return .field_sel;
+    if (doc_has_sel) return .doc_sel;
+    if (query_non_empty) return .query;
+    return .none;
+}
+
+test "copyTarget: priorità selezione campo → selezione documento → query → niente" {
+    try testing.expectEqual(CopyTarget.field_sel, copyTarget(true, true, true));
+    try testing.expectEqual(CopyTarget.field_sel, copyTarget(true, false, true));
+    try testing.expectEqual(CopyTarget.doc_sel, copyTarget(false, true, true));
+    try testing.expectEqual(CopyTarget.doc_sel, copyTarget(false, true, false));
+    try testing.expectEqual(CopyTarget.query, copyTarget(false, false, true));
+    try testing.expectEqual(CopyTarget.none, copyTarget(false, false, false));
+}

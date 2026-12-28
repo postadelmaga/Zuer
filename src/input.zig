@@ -16,6 +16,7 @@ const nav = @import("nav.zig");
 const yt_search = @import("yt_search.zig");
 const file_explorer = @import("file_explorer.zig");
 const search_bar = @import("search_bar.zig");
+const doc_search = @import("doc_search.zig");
 const print_mod = @import("print.zig");
 const pitch_shift = @import("pitch_shift.zig");
 const gui_state_mod = @import("gui_state.zig");
@@ -748,6 +749,7 @@ pub fn textCallback(win: *zrame.Window, bytes: [4]u8, len: u8, user: ?*anyopaque
 fn handleSearchKey(app_state: *GuiAppState, key: u32, ctrl: bool, shift: bool) bool {
     var nav_delta: i2 = 0;
     var scroll_delta: f32 = 0;
+    var copy_buf: ?[]u8 = null;
     {
         app_state.shared.mutex.lockUncancelable(app_state.io);
         defer app_state.shared.mutex.unlock(app_state.io);
@@ -756,7 +758,20 @@ fn handleSearchKey(app_state: *GuiAppState, key: u32, ctrl: bool, shift: bool) b
         if (ctrl) {
             switch (key) {
                 KEY_A => search_bar.editQueryLocked(app_state, .select_all),
-                KEY_C => search_bar.copyQueryLocked(app_state),
+                KEY_C => {
+                    const q = &app_state.shared.search.query;
+                    const field_sel = q.selectedText();
+                    const doc_has_sel = app_state.shared.sel_active and
+                        !(app_state.shared.sel_a[0] == app_state.shared.sel_b[0] and
+                            app_state.shared.sel_a[1] == app_state.shared.sel_b[1]) and
+                        selectableRowCount(app_state) > 0;
+                    copy_buf = switch (doc_search.copyTarget(field_sel.len > 0, doc_has_sel, q.len > 0)) {
+                        .field_sel => app_state.gpa.dupe(u8, field_sel) catch null,
+                        .doc_sel => buildSelectedText(app_state, app_state.gpa),
+                        .query => app_state.gpa.dupe(u8, q.text()) catch null,
+                        .none => null,
+                    };
+                },
                 KEY_X => search_bar.editQueryLocked(app_state, .cut),
                 KEY_V => search_bar.startPasteLocked(app_state),
                 KEY_BACKSPACE => search_bar.editQueryLocked(app_state, .{ .backspace = true }),
@@ -767,9 +782,7 @@ fn handleSearchKey(app_state: *GuiAppState, key: u32, ctrl: bool, shift: bool) b
                 KEY_END => search_bar.editQueryLocked(app_state, .{ .end = shift }),
                 else => {},
             }
-            return true;
-        }
-        switch (key) {
+        } else switch (key) {
             KEY_ESC => search_bar.closeLocked(app_state),
             KEY_ENTER, KEY_KPENTER => search_bar.stepLocked(app_state, if (shift) -1 else 1),
             KEY_LEFT => search_bar.editQueryLocked(app_state, .{ .left = .{ .word = false, .extend = shift } }),
@@ -786,6 +799,10 @@ fn handleSearchKey(app_state: *GuiAppState, key: u32, ctrl: bool, shift: bool) b
             // consumato qui: il carattere corrispondente entra via `textCallback`.
             else => {},
         }
+    }
+    if (copy_buf) |txt| {
+        clipboard.copyAsync(txt);
+        app_state.gpa.free(txt);
     }
     if (nav_delta != 0) nav.navigate(app_state, nav_delta);
     if (scroll_delta != 0) scrollText(app_state, scroll_delta);
@@ -1354,6 +1371,9 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                     app_state.shared.sel_b = hit;
                     app_state.shared.sel_active = true;
                     app_state.shared.sel_selecting = true;
+                    // Selezionare nel documento col mouse toglie la selezione
+                    // nel campo ricerca così l'ultima fatta vince su Ctrl+C.
+                    if (app_state.shared.search.open) app_state.shared.search.query.anchor = null;
                     app_state.shared.file_changed = true;
                     app_state.shared.mutex.unlock(app_state.io);
                     return true;
