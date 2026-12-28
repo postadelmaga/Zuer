@@ -189,6 +189,10 @@ pub const CompiledQuery = struct {
     /// Codepoint piegati in minuscolo (fino a 256 step: la barra è `LineEdit(256)`).
     steps_buf: [256]QStep = undefined,
     steps_len: usize = 0,
+    /// Tutti e soli i possibili primi byte UTF-8 con cui può iniziare un match
+    /// (1 per ricerca esatta, 1..3 per ricerca case-insensitive Unicode).
+    lead_buf: [3]u8 = .{ 0, 0, 0 },
+    lead_len: u8 = 0,
 
     const QStep = struct { cp: ?u21, raw: u8 };
 
@@ -225,6 +229,16 @@ pub const CompiledQuery = struct {
                 cq.steps_len += 1;
             }
         }
+        if (query.len > 0) {
+            if (cq.case_sensitive) {
+                cq.lead_buf[0] = query[0];
+                cq.lead_len = 1;
+            } else if (cq.steps_len > 0) {
+                const lb = collectLeadBytes(cq.steps_buf[0]);
+                cq.lead_buf = lb.bytes;
+                cq.lead_len = lb.len;
+            }
+        }
         return cq;
     }
 
@@ -251,6 +265,71 @@ pub const CompiledQuery = struct {
     }
 };
 
+inline fn utf8LeadByte(cp: u21) u8 {
+    if (cp < 0x80) return @intCast(cp);
+    if (cp < 0x800) return @intCast(0xC0 | (cp >> 6));
+    if (cp < 0x10000) return @intCast(0xE0 | (cp >> 12));
+    return @intCast(0xF0 | (cp >> 18));
+}
+
+fn addLeadByte(buf: *[3]u8, len: *u8, b: u8) void {
+    for (buf[0..len.*]) |x| {
+        if (x == b) return;
+    }
+    buf[len.*] = b;
+    len.* += 1;
+}
+
+/// Raccoglie tutti e soli i possibili primi byte UTF-8 di un codepoint `hcp`
+/// tale che `toLower(hcp) == first.cp` (al più 3 in tutto Unicode).
+fn collectLeadBytes(first: CompiledQuery.QStep) struct { bytes: [3]u8, len: u8 } {
+    var buf: [3]u8 = .{ 0, 0, 0 };
+    var len: u8 = 0;
+    const qcp = first.cp orelse {
+        addLeadByte(&buf, &len, first.raw);
+        return .{ .bytes = buf, .len = len };
+    };
+    addLeadByte(&buf, &len, utf8LeadByte(qcp));
+    if (qcp >= 'a' and qcp <= 'z') {
+        addLeadByte(&buf, &len, @intCast(qcp - 32));
+        if (qcp == 'i') addLeadByte(&buf, &len, utf8LeadByte(0x0130)); // İ (0xC4)
+        if (qcp == 's') addLeadByte(&buf, &len, utf8LeadByte(0x017F)); // ſ (0xC5)
+        if (qcp == 'k') addLeadByte(&buf, &len, utf8LeadByte(0x212A)); // K (0xE2)
+    } else if (qcp == 0x00DF) {
+        addLeadByte(&buf, &len, utf8LeadByte(0x1E9E)); // ẞ (0xE1)
+    } else if (qcp == 0x00FF) {
+        addLeadByte(&buf, &len, utf8LeadByte(0x0178)); // Ÿ (0xC5)
+    } else if ((qcp >= 0x00E0 and qcp <= 0x00F6) or (qcp >= 0x00F8 and qcp <= 0x00FE)) {
+        addLeadByte(&buf, &len, utf8LeadByte(qcp - 32));
+    } else if (qcp >= 0x0100 and qcp <= 0x017F) {
+        if (qcp > 0x0100) addLeadByte(&buf, &len, utf8LeadByte(qcp - 1));
+    } else if (qcp >= 0x0386 and qcp <= 0x03CE) {
+        if (qcp == 0x03AC) {
+            addLeadByte(&buf, &len, utf8LeadByte(0x0386));
+        } else if (qcp >= 0x03AD and qcp <= 0x03AF) {
+            addLeadByte(&buf, &len, utf8LeadByte(qcp - 0x25));
+        } else if (qcp == 0x03CC) {
+            addLeadByte(&buf, &len, utf8LeadByte(0x038C));
+        } else if (qcp == 0x03CD) {
+            addLeadByte(&buf, &len, utf8LeadByte(0x038E));
+        } else if (qcp == 0x03CE) {
+            addLeadByte(&buf, &len, utf8LeadByte(0x038F));
+        } else if (qcp >= 0x03B1 and qcp <= 0x03CB) {
+            addLeadByte(&buf, &len, utf8LeadByte(qcp - 0x20));
+            if (qcp == 0x03C3) addLeadByte(&buf, &len, utf8LeadByte(0x03C2)); // ς
+        }
+    } else if (qcp >= 0x0400 and qcp <= 0x052F) {
+        if (qcp >= 0x0450 and qcp <= 0x045F) {
+            addLeadByte(&buf, &len, utf8LeadByte(qcp - 0x50));
+        } else if (qcp >= 0x0430 and qcp <= 0x044F) {
+            addLeadByte(&buf, &len, utf8LeadByte(qcp - 0x20));
+        } else if (qcp >= 0x0461) {
+            addLeadByte(&buf, &len, utf8LeadByte(qcp - 1));
+        }
+    }
+    return .{ .bytes = buf, .len = len };
+}
+
 inline fn asciiLower(b: u8) u8 {
     return if (b >= 'A' and b <= 'Z') b + 32 else b;
 }
@@ -259,82 +338,80 @@ inline fn isCancelled(cancel: ?*const std.atomic.Value(bool)) bool {
     return if (cancel) |c| c.load(.monotonic) else false;
 }
 
-/// Trova il prossimo match di `cq` in `hay` a partire da `from`, ritornando
-/// `[start, end)` in byte offset di `hay`, oppure `null`.
-pub fn findNext(hay: []const u8, from: usize, cq: *const CompiledQuery) ?TextMatch {
-    if (cq.raw.len == 0 or from >= hay.len) return null;
+/// Verifica se `hay[pos..]` soddisfa `cq` sapendo già che `hay[pos]` appartiene
+/// ai byte iniziali ammessi `cq.lead_buf[0..cq.lead_len]`.
+inline fn verifyCandidate(hay: []const u8, pos: usize, cq: *const CompiledQuery) ?usize {
     if (cq.case_sensitive) {
-        const idx = std.mem.indexOfPos(u8, hay, from, cq.raw) orelse return null;
-        return .{ .start = @intCast(idx), .end = @intCast(idx + cq.raw.len) };
-    }
-    // Fast-path per query puramente ASCII in modalità case-insensitive: scandisce
-    // byte-a-byte sul testo ASCII, cadendo su `matchAtUnicode` se trova un byte
-    // multibyte (>= 0x80, es. `İ`, `ſ`, `K` che possono piegarsi in ASCII).
-    if (cq.ascii_only and cq.ascii_lower_len == cq.raw.len) {
-        const q = cq.ascii_lower_buf[0..cq.ascii_lower_len];
-        const q0 = q[0];
-        const q0_up: u8 = if (q0 >= 'a' and q0 <= 'z') q0 - 32 else q0;
-        var i = from;
-        while (i < hay.len) {
-            const b = hay[i];
-            if (b < 0x80) {
-                if (b == q0 or b == q0_up) {
-                    if (i + q.len <= hay.len) {
-                        var k: usize = 1;
-                        var all_ascii = true;
-                        while (k < q.len) : (k += 1) {
-                            const hb = hay[i + k];
-                            if (hb >= 0x80) {
-                                all_ascii = false;
-                                break;
-                            }
-                            if (asciiLower(hb) != q[k]) break;
-                        }
-                        if (k == q.len) {
-                            return .{ .start = @intCast(i), .end = @intCast(i + q.len) };
-                        }
-                        if (!all_ascii) {
-                            if (cq.matchAtUnicode(hay, i)) |end| {
-                                return .{ .start = @intCast(i), .end = @intCast(end) };
-                            }
-                        }
-                    } else if (cq.matchAtUnicode(hay, i)) |end| {
-                        return .{ .start = @intCast(i), .end = @intCast(end) };
-                    }
-                }
-                i += 1;
-            } else {
-                // Byte >= 0x80: può essere `İ`/`ſ`/`K` che si piega su ASCII.
-                if (cq.matchAtUnicode(hay, i)) |end| {
-                    return .{ .start = @intCast(i), .end = @intCast(end) };
-                }
-                i += nextStep(hay, i).len;
-            }
-        }
+        const q = cq.raw;
+        if (pos + q.len > hay.len) return null;
+        if (q.len == 1) return pos + 1;
+        if (hay[pos + 1] != q[1]) return null;
+        if (q.len == 2 or std.mem.eql(u8, hay[pos + 2 .. pos + q.len], q[2..])) return pos + q.len;
         return null;
     }
-
-    // Percorso generale Unicode: confronta per codepoint piegato, avanzando
-    // sugli offset byte reali del sorgente.
-    const first_q = cq.steps_buf[0];
-    var i = from;
-    while (i < hay.len) {
-        const st = nextStep(hay, i);
-        const first_ok = if (first_q.cp) |qcp|
-            (if (st.cp) |hcp| toLower(hcp) == qcp else false)
-        else
-            (st.cp == null and st.raw == first_q.raw);
-        if (first_ok) {
-            if (cq.steps_len == 1) {
-                return .{ .start = @intCast(i), .end = @intCast(i + st.len) };
+    if (cq.ascii_only and cq.ascii_lower_len == cq.raw.len and hay[pos] < 0x80) {
+        const q = cq.ascii_lower_buf[0..cq.ascii_lower_len];
+        if (pos + q.len <= hay.len) {
+            var k: usize = 1;
+            while (k < q.len) : (k += 1) {
+                const hb = hay[pos + k];
+                if (hb >= 0x80) return cq.matchAtUnicode(hay, pos);
+                if (asciiLower(hb) != q[k]) return null;
             }
-            if (cq.matchAtUnicode(hay, i)) |end| {
+            return pos + q.len;
+        }
+        return cq.matchAtUnicode(hay, pos);
+    }
+    return cq.matchAtUnicode(hay, pos);
+}
+
+/// Scansione vettoriale a 32 byte/ciclo sui possibili byte iniziali (`n_leads`
+/// in 1..3), seguita da `verifyCandidate` sui soli candidati trovati.
+fn findNextVec(comptime n_leads: u8, hay: []const u8, from: usize, cq: *const CompiledQuery) ?TextMatch {
+    const V = @Vector(32, u8);
+    const b0 = cq.lead_buf[0];
+    const b1 = if (n_leads >= 2) cq.lead_buf[1] else b0;
+    const b2 = if (n_leads >= 3) cq.lead_buf[2] else b0;
+    const v0: V = @splat(b0);
+    const v1: V = @splat(b1);
+    const v2: V = @splat(b2);
+
+    var i = from;
+    while (i + 32 <= hay.len) : (i += 32) {
+        const chunk: V = hay[i..][0..32].*;
+        var mask: u32 = @bitCast(chunk == v0);
+        if (n_leads >= 2) mask |= @as(u32, @bitCast(chunk == v1));
+        if (n_leads >= 3) mask |= @as(u32, @bitCast(chunk == v2));
+        while (mask != 0) {
+            const bit = @ctz(mask);
+            mask &= mask - 1;
+            const pos = i + bit;
+            if (verifyCandidate(hay, pos, cq)) |end| {
+                return .{ .start = @intCast(pos), .end = @intCast(end) };
+            }
+        }
+    }
+    while (i < hay.len) : (i += 1) {
+        const b = hay[i];
+        const hit = (b == b0) or (n_leads >= 2 and b == b1) or (n_leads >= 3 and b == b2);
+        if (hit) {
+            if (verifyCandidate(hay, i, cq)) |end| {
                 return .{ .start = @intCast(i), .end = @intCast(end) };
             }
         }
-        i += st.len;
     }
     return null;
+}
+
+/// Trova il prossimo match di `cq` in `hay` a partire da `from`, ritornando
+/// `[start, end)` in byte offset di `hay`, oppure `null`.
+pub fn findNext(hay: []const u8, from: usize, cq: *const CompiledQuery) ?TextMatch {
+    if (cq.raw.len == 0 or cq.lead_len == 0 or from >= hay.len) return null;
+    return switch (cq.lead_len) {
+        1 => findNextVec(1, hay, from, cq),
+        2 => findNextVec(2, hay, from, cq),
+        else => findNextVec(3, hay, from, cq),
+    };
 }
 
 // ── Ricerca in testo e codice ────────────────────────────────────────────────
@@ -1116,4 +1193,47 @@ test "copyTarget: priorità selezione campo → selezione documento → query �
     try testing.expectEqual(CopyTarget.doc_sel, copyTarget(false, true, false));
     try testing.expectEqual(CopyTarget.query, copyTarget(false, false, true));
     try testing.expectEqual(CopyTarget.none, copyTarget(false, false, false));
+}
+
+test "collectLeadBytes: completo su tutti i codepoint Unicode e sui confini dei blocchi" {
+    // Verifica esaustiva: per OGNI codepoint Unicode valido `cp`, il primo byte
+    // UTF-8 di `cp` deve sempre essere incluso nei lead byte di `toLower(cp)`.
+    var cp_u: u32 = 0;
+    while (cp_u <= 0x10FFFF) : (cp_u += 1) {
+        if (cp_u >= 0xD800 and cp_u <= 0xDFFF) continue;
+        const cp: u21 = @intCast(cp_u);
+        const low = toLower(cp);
+        const lb = collectLeadBytes(.{ .cp = low, .raw = 0 });
+        const want = utf8LeadByte(cp);
+        var found = false;
+        for (lb.bytes[0..lb.len]) |b| {
+            if (b == want) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
+
+    // Controlla anche la corrispondenza su tutti i confini multi-byte (İ, ſ, K, ẞ, Ÿ, ς)
+    // attraverso il percorso vettoriale (> 32 byte di prefisso e suffisso).
+    const gpa = testing.allocator;
+    const pad: [40]u8 = @splat('x');
+    const sample = pad ++ " İ ſ K ẞ Ÿ ς è È ж Ж Ciao " ++ pad;
+    inline for (.{
+        .{ "i", 2 }, // İ + i in "Ciao"
+        .{ "s", 1 },
+        .{ "k", 1 },
+        .{ "ß", 1 },
+        .{ "ÿ", 1 },
+        .{ "σ", 1 },
+        .{ "è", 2 },
+        .{ "ж", 2 },
+        .{ "Ciao", 1 },
+        .{ "ciao", 1 },
+    }) |pair| {
+        var r = try searchText(gpa, sample, pair[0], 100, null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(usize, pair[1]), r.results.len());
+    }
 }
