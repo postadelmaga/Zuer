@@ -15,9 +15,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const zicro = @import("zicro");
+const zrame = @import("zrame");
 const paint = zicro.paint;
 const LineEdit = zicro.line_edit.LineEdit;
 const ui = @import("overlay_ui.zig");
+const glyph = @import("glyph.zig");
 const doc_search = @import("doc_search.zig");
 const text_render = @import("text_render.zig");
 const md_layout = @import("md_layout.zig");
@@ -93,6 +95,21 @@ pub const State = struct {
     active_cancel: ?*CancelToken = null,
     /// Cache della pillola rasterizzata (liberata in `deinit`).
     cache: BarCache = .{},
+    /// Geometria effettiva dell'ultimo disegno (anche quando spostata sotto il
+    /// match attivo) per hit-test del mouse e posizionamento del cursore.
+    last_rect: doc_search.BarRect = .{},
+    field_fw: i32 = 0,
+    field_in_x0: i32 = 0,
+    text_shift: i32 = 0,
+    char_xs: [257]i32 = @splat(0),
+    char_bytes: [257]u16 = @splat(0),
+    char_count: u16 = 0,
+    /// Stato trascinamento / doppio clic del mouse iniziato dentro la barra.
+    dragging: bool = false,
+    drag_in_field: bool = false,
+    drag_anchor: usize = 0,
+    last_click_ms: i64 = -1000,
+    last_click_x: f32 = 0,
 };
 
 pub const QueryOp = union(enum) {
@@ -166,6 +183,9 @@ pub fn closeLocked(state: *GuiAppState) void {
     s.active_valid = false;
     s.scroll_pending = false;
     s.scanned_len = 0;
+    s.last_rect = .{};
+    s.dragging = false;
+    s.drag_in_field = false;
     state.shared.file_changed = true;
 }
 
@@ -660,13 +680,118 @@ fn submitJobLocked(state: *GuiAppState, src: JobSource, policy: ActivePolicy) vo
 
 // ── Geometria barra e scorrimento verso il match attivo ──────────────────────
 
-pub const bar_h: i32 = 38;
-pub const bar_margin: i32 = 12;
+pub const bar_h: i32 = doc_search.bar_h;
+pub const bar_margin: i32 = doc_search.bar_margin;
 
-fn barWidth(W: u32) i32 {
-    const wi: i32 = @intCast(W);
-    if (wi <= 24) return wi;
-    return std.math.clamp(wi - bar_margin * 2, @min(220, wi - bar_margin * 2), 380);
+/// Gestione mouse della barra di ricerca: consuma clic, doppio clic e
+/// trascinamento nel proprio rettangolo (anche quando è spostata sotto il match
+/// attivo) senza toccare la selezione del documento. Un clic nel campo posiziona
+/// il cursore; un trascinamento seleziona nel campo; il doppio clic seleziona
+/// tutta la query. La rotella continua a scorrere il documento e il tasto destro
+/// resta «sposta finestra».
+pub fn handleMouse(state: *GuiAppState, event: zrame.MouseEvent) bool {
+    if (event.kind == .scroll) return false;
+    if ((event.kind == .press or event.kind == .release) and event.button != 0x110) return false;
+
+    state.shared.mutex.lockUncancelable(state.io);
+    defer state.shared.mutex.unlock(state.io);
+    const s = &state.shared.search;
+    if (!s.open or state.shared.fx.isActive() or state.shared.yt.isActive()) {
+        s.dragging = false;
+        s.drag_in_field = false;
+        return false;
+    }
+
+    switch (event.kind) {
+        .press => {
+            const mx = state.last_x;
+            const my = state.last_y;
+            if (!s.last_rect.hit(mx, my)) return false;
+            state.shared.ui_idle_s = 0;
+            state.shared.file_changed = true;
+            const fx0: f32 = @floatFromInt(s.last_rect.x + 6);
+            const fx1: f32 = @floatFromInt(s.last_rect.x + 6 + s.field_fw);
+            const in_field = s.field_fw > 0 and mx >= fx0 and mx < fx1;
+            if (in_field) {
+                const now = zicro.widget.nowMs();
+                const near = @abs(mx - s.last_click_x) < 6.0;
+                const dbl = (now - s.last_click_ms) < 350 and near;
+                s.last_click_ms = now;
+                s.last_click_x = mx;
+                if (dbl) {
+                    s.query.selectAll();
+                    s.dragging = true;
+                    s.drag_in_field = false;
+                } else {
+                    const pos = @min(
+                        doc_search.cursorByteAtX(
+                            s.field_in_x0,
+                            s.text_shift,
+                            s.char_xs[0..s.char_count],
+                            s.char_bytes[0..s.char_count],
+                            mx,
+                        ),
+                        s.query.len,
+                    );
+                    if (state.shift_down) {
+                        if (s.query.anchor == null) s.query.anchor = s.query.cursor;
+                        s.query.cursor = pos;
+                        s.drag_anchor = s.query.anchor.?;
+                    } else {
+                        s.query.anchor = null;
+                        s.query.cursor = pos;
+                        s.drag_anchor = pos;
+                    }
+                    s.dragging = true;
+                    s.drag_in_field = true;
+                }
+            } else {
+                s.dragging = true;
+                s.drag_in_field = false;
+            }
+            return true;
+        },
+        .motion => {
+            if (!s.dragging) return false;
+            state.last_x = event.x;
+            state.last_y = event.y;
+            if (s.drag_in_field) {
+                const pos = @min(
+                    doc_search.cursorByteAtX(
+                        s.field_in_x0,
+                        s.text_shift,
+                        s.char_xs[0..s.char_count],
+                        s.char_bytes[0..s.char_count],
+                        event.x,
+                    ),
+                    s.query.len,
+                );
+                s.query.anchor = if (pos == s.drag_anchor) null else s.drag_anchor;
+                s.query.cursor = pos;
+                state.shared.file_changed = true;
+            }
+            return true;
+        },
+        .release => {
+            if (s.dragging) {
+                s.dragging = false;
+                s.drag_in_field = false;
+                return true;
+            }
+            // Rilascio sopra la barra senza selezione documento in corso: non
+            // lasciare che `input.zig` annulli la selezione esistente del documento.
+            if (s.last_rect.hit(state.last_x, state.last_y) and !state.shared.sel_selecting and !state.dragging) {
+                return true;
+            }
+            return false;
+        },
+        .leave => {
+            s.dragging = false;
+            s.drag_in_field = false;
+            return false;
+        },
+        .scroll => return false,
+    }
 }
 
 /// Rettangolo logico del match attivo sul layout corrente, se risolvibile.
@@ -838,32 +963,31 @@ fn blitBarCached(buf: []u8, W: u32, H: u32, src: []const u8, sw: u32, sh: u32, d
 /// match così il risultato resta sempre leggibile. Con `shared.mutex` acquisito.
 pub fn draw(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fonts, spin_phase: f32) void {
     const s = &state.shared.search;
-    if (!s.open or W < 120 or H < 60) return;
+    if (!s.open or W < 120 or H < 60) {
+        s.last_rect = .{};
+        return;
+    }
 
-    const wi: i32 = @intCast(W);
-    const hi: i32 = @intCast(H);
-    const bw = barWidth(W);
-    const bx = @max(bar_margin, wi - bar_margin - bw);
-    var by: i32 = bar_margin;
-
-    // Se il match attivo è in alto a destra sotto la barra (es. prima riga a
-    // scroll_y = 0), sposta la barra appena sotto il match per non coprirlo.
+    var active_screen: ?doc_search.ScreenRect = null;
     if (activeMatchRectLocked(state)) |mr| {
         const geom = compose.textBlitGeom(W, H, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
         const dx: f32 = @as(f32, @floatFromInt(geom.x_dst)) - @as(f32, @floatFromInt(geom.x_src));
         const is_pinned_hdr = state.shared.is_table and s.results == .table and s.active < s.results.table.len and s.results.table[s.active].row == 0;
         const oy: f32 = if (is_pinned_hdr) 0 else @floatFromInt(geom.off_y);
-        const sx0 = mr.x0 + dx;
-        const sx1 = mr.x1 + dx;
-        const sy0 = mr.y0 - oy;
-        const sy1 = mr.y1 - oy;
-        const bxf: f32 = @floatFromInt(bx);
-        const by1f: f32 = @floatFromInt(by + bar_h + 6);
-        if (sy0 < by1f and sy1 > 0 and sx1 > bxf - 8 and sx0 < @as(f32, @floatFromInt(bx + bw))) {
-            const shifted: i32 = @intFromFloat(@ceil(sy1) + 10.0);
-            if (shifted + bar_h + bar_margin <= hi) by = shifted;
-        }
+        active_screen = .{
+            .x0 = mr.x0 + dx,
+            .y0 = mr.y0 - oy,
+            .x1 = mr.x1 + dx,
+            .y1 = mr.y1 - oy,
+        };
     }
+
+    const rect = doc_search.computeBarRect(W, H, active_screen);
+    s.last_rect = rect;
+    if (!rect.valid) return;
+    const bx = rect.x;
+    const by = rect.y;
+    const bw = rect.w;
 
     // Percorso veloce con cache della pillola (tutti i frame di scroll a ricerca finita).
     const cw: u32 = @intCast(bw + 2);
@@ -885,15 +1009,36 @@ pub fn draw(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fonts, spi
                 s.cache.valid = true;
             }
         }
+        s.field_in_x0 = bx + 6 + 27;
         if (s.cache.valid and s.cache.w == cw and s.cache.h == ch) {
             blitBarCached(buf, W, H, s.cache.rgba, cw, ch, bx - 1, by - 1);
             return;
         }
     }
     drawPillInto(buf, W, H, bx, by, bw, s, fonts, spin_phase);
+    s.field_in_x0 = bx + 6 + 27;
 }
 
-fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *const State, fonts: ui.Fonts, spin_phase: f32) void {
+/// Riempie `s.char_xs` e `s.char_bytes` con i confini di codepoint di `query`
+/// misurati col font `body` (stessa misura usata da `overlay_ui.text`).
+fn updateCharOffsets(s: *State, body: *glyph.Raster) void {
+    const qt = s.query.text();
+    s.char_xs[0] = 0;
+    s.char_bytes[0] = 0;
+    var count: usize = 1;
+    var i: usize = 0;
+    while (i < qt.len and count < s.char_xs.len) {
+        const seq = std.unicode.utf8ByteSequenceLength(qt[i]) catch 1;
+        const next_i = @min(i + seq, qt.len);
+        s.char_xs[count] = ui.measure(body, .regular, qt[0..next_i]);
+        s.char_bytes[count] = @intCast(next_i);
+        count += 1;
+        i = next_i;
+    }
+    s.char_count = @intCast(count);
+}
+
+fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State, fonts: ui.Fonts, spin_phase: f32) void {
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
     const body = fonts.body;
@@ -935,6 +1080,7 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *const 
     const fy = by + 5;
     const fh = bar_h - 10;
     const fw = @max(64, bw - 12 - right_reserved);
+    s.field_fw = fw;
     canvas.fillRoundedRect(@floatFromInt(fx), @floatFromInt(fy), @floatFromInt(fw), @floatFromInt(fh), 7.0, field_bg);
 
     // Lente a sinistra dentro il campo.
@@ -944,13 +1090,16 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *const 
     const in_max = @max(24, fw - 33);
     const in_base = fy + @divTrunc(fh - body_lh, 2) + body.ascent;
     const q = &s.query;
+    updateCharOffsets(s, body);
 
     if (q.len == 0) {
+        s.text_shift = 0;
         _ = ui.text(buf, W, H, body, in_x, in_base, "Cerca…", ui.faint, .{ .max_w = in_max });
         canvas.fillRoundedRect(@floatFromInt(in_x - 2), @floatFromInt(fy + 5), 2.0, @floatFromInt(fh - 10), 1.0, paint.Color.rgba(ui.fg[0], ui.fg[1], ui.fg[2], 0.9));
     } else {
         const caret_px = ui.measure(body, .regular, q.text()[0..q.cursor]);
         const shift = @max(0, caret_px - (in_max - 6));
+        s.text_shift = shift;
         const tx = in_x - shift;
         if (q.selection()) |sel| {
             const sx0 = @max(in_x, tx + ui.measure(body, .regular, q.text()[0..sel.start]));

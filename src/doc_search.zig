@@ -978,3 +978,117 @@ test "searchTable: intestazioni e righe dati, mai a cavallo di due celle" {
         try testing.expectEqual(@as(usize, 0), r.results.table.len);
     }
 }
+
+// ── Geometria pura della barra di ricerca (#70) ──────────────────────────────
+// Condivisa da `search_bar.zig` (disegno + hit-test mouse) e testabile qui
+// senza dipendenze GUI.
+
+pub const bar_h: i32 = 38;
+pub const bar_margin: i32 = 12;
+
+pub const ScreenRect = struct {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+};
+
+pub const BarRect = struct {
+    x: i32 = 0,
+    y: i32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+    valid: bool = false,
+
+    /// Vero se il punto `(px, py)` cade nel rettangolo esterno (bordo 1 px incluso).
+    pub fn hit(self: BarRect, px: f32, py: f32) bool {
+        if (!self.valid or self.w <= 0 or self.h <= 0) return false;
+        return px >= @as(f32, @floatFromInt(self.x - 1)) and
+            px < @as(f32, @floatFromInt(self.x + self.w + 1)) and
+            py >= @as(f32, @floatFromInt(self.y - 1)) and
+            py < @as(f32, @floatFromInt(self.y + self.h + 1));
+    }
+};
+
+pub fn barWidth(W: u32) i32 {
+    const wi: i32 = @intCast(W);
+    if (wi <= 24) return wi;
+    return std.math.clamp(wi - bar_margin * 2, @min(220, wi - bar_margin * 2), 380);
+}
+
+/// Calcola posizione e dimensioni della barra in una finestra `W×H`. Se il
+/// rettangolo a schermo del match attivo `active_screen` si sovrappone alla
+/// posizione normale in alto a destra, sposta la barra appena sotto il match.
+pub fn computeBarRect(W: u32, H: u32, active_screen: ?ScreenRect) BarRect {
+    if (W < 120 or H < 60) return .{};
+    const wi: i32 = @intCast(W);
+    const hi: i32 = @intCast(H);
+    const bw = barWidth(W);
+    const bx = @max(bar_margin, wi - bar_margin - bw);
+    var by: i32 = bar_margin;
+
+    if (active_screen) |mr| {
+        const bxf: f32 = @floatFromInt(bx);
+        const by1f: f32 = @floatFromInt(by + bar_h + 6);
+        if (mr.y0 < by1f and mr.y1 > 0 and mr.x1 > bxf - 8 and mr.x0 < @as(f32, @floatFromInt(bx + bw))) {
+            const shifted: i32 = @intFromFloat(@ceil(mr.y1) + 10.0);
+            if (shifted + bar_h + bar_margin <= hi) by = shifted;
+        }
+    }
+    return .{ .x = bx, .y = by, .w = bw, .h = bar_h, .valid = true };
+}
+
+/// Trova l'offset in byte del confine di codepoint più vicino a `mx`, date le
+/// ascisse `char_xs` (relative all'inizio del testo) e i relativi offset byte
+/// `char_bytes`, tenendo conto dello scorrimento orizzontale `text_shift`.
+pub fn cursorByteAtX(in_x0: i32, text_shift: i32, char_xs: []const i32, char_bytes: []const u16, mx: f32) usize {
+    if (char_xs.len == 0 or char_bytes.len != char_xs.len) return 0;
+    const rel = mx - @as(f32, @floatFromInt(in_x0 - text_shift));
+    var best_idx: usize = 0;
+    var best_dist: f32 = @abs(rel - @as(f32, @floatFromInt(char_xs[0])));
+    for (char_xs[1..], 1..) |cx, i| {
+        const d = @abs(rel - @as(f32, @floatFromInt(cx)));
+        if (d <= best_dist) {
+            best_dist = d;
+            best_idx = i;
+        }
+    }
+    return char_bytes[best_idx];
+}
+
+test "geometria barra ricerca: posizione, spostamento anti-collisione, hit e cursore" {
+    // 1) Finestra normale 1000x700 senza collisione: in alto a destra.
+    const r0 = computeBarRect(1000, 700, null);
+    try testing.expect(r0.valid);
+    try testing.expectEqual(@as(i32, 380), r0.w);
+    try testing.expectEqual(@as(i32, 1000 - 12 - 380), r0.x);
+    try testing.expectEqual(@as(i32, 12), r0.y);
+    try testing.expect(r0.hit(700, 25));
+    try testing.expect(r0.hit(@floatFromInt(r0.x - 1), @floatFromInt(r0.y - 1)));
+    try testing.expect(!r0.hit(500, 25));
+    try testing.expect(!r0.hit(700, 60));
+
+    // 2) Match attivo in alto a destra (y=8..26, x=800..900): la barra scende sotto.
+    const r1 = computeBarRect(1000, 700, .{ .x0 = 800, .y0 = 8, .x1 = 900, .y1 = 26 });
+    try testing.expect(r1.valid);
+    try testing.expectEqual(r0.x, r1.x);
+    try testing.expectEqual(@as(i32, 36), r1.y);
+    // Il vecchio rettangolo in alto (y=20) non fa più hit, quello spostato (y=50) sì.
+    try testing.expect(!r1.hit(700, 20));
+    try testing.expect(r1.hit(700, 50));
+
+    // 3) Finestra stretta 360x560: la barra si restringe con margini 12 px.
+    const r2 = computeBarRect(360, 560, null);
+    try testing.expectEqual(@as(i32, 336), r2.w);
+    try testing.expectEqual(@as(i32, 12), r2.x);
+
+    // 4) Posizionamento cursore su testo UTF-8 ("caffè": c=0, a=1, f=2, f=3, è=4..6).
+    const xs = [_]i32{ 0, 8, 16, 22, 28, 36 };
+    const bs = [_]u16{ 0, 1, 2, 3, 4, 6 };
+    try testing.expectEqual(@as(usize, 0), cursorByteAtX(100, 0, &xs, &bs, 95));
+    try testing.expectEqual(@as(usize, 2), cursorByteAtX(100, 0, &xs, &bs, 117));
+    try testing.expectEqual(@as(usize, 4), cursorByteAtX(100, 0, &xs, &bs, 129));
+    try testing.expectEqual(@as(usize, 6), cursorByteAtX(100, 0, &xs, &bs, 200));
+    // Con text_shift = 10, mx=118 corrisponde a rel=28 → byte 4.
+    try testing.expectEqual(@as(usize, 4), cursorByteAtX(100, 10, &xs, &bs, 118));
+}

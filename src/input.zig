@@ -1152,6 +1152,10 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
     // Esploratore file aperto: hover seleziona; su una cartella click sinistro
     // entra e destro avvia l'anteprima; su un file qualsiasi tasto la apre.
     if (file_explorer.handleMouse(app_state, win, event)) return true;
+    // Barra di ricerca aperta: consuma clic, doppio clic e trascinamento nel
+    // proprio rettangolo (posiziona cursore / seleziona nel campo); rotella e
+    // tasto destro continuano ad agire su documento e finestra.
+    if (search_bar.handleMouse(app_state, event)) return true;
     // Gli eventi puntatore arrivano da zrame già in coordinate del frame presentato
     // (vedi `zrame.MouseEvent`): lo stesso spazio in cui zuer disegna, quindi tutti gli
     // hit-test qui sotto (scrollbar, selezione testo, tab bar, controlli video) usano
