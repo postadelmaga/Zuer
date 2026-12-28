@@ -7,14 +7,15 @@
 #   - nessun driver        VK_DRIVER_FILES / VK_ICD_FILENAMES su un file inesistente
 #   - guasti iniettati     ZUER_TEST_VK_FAIL=instance|enumerate|nogpu|device
 #   - device perso         ZUER_TEST_VK_LOST_AFTER=N (+ _REPEAT: ripiego definitivo)
-# Parte 1: gpu-selftest headless (errore distinto per ogni condizione). Parte 2, con
-# WAYLAND_DISPLAY: la GUI apre un cubo .obj e un .txt e resta viva in ogni scenario.
+# Parte 1: gpu-selftest headless (errore distinto per ogni condizione). Parte 2
+# (se `sway` è installato): la GUI gira in uno sway headless privato avviato
+# dallo script (mai sul desktop dell'utente), apre un cubo .obj e un .txt e resta viva.
 #
 #   scripts/vulkan-fallback-check.sh
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-W=$(mktemp -d); gp=
-trap '[ -n "$gp" ] && kill -9 $gp 2>/dev/null; rm -rf "$W"' EXIT
+W=$(mktemp -d); gp=; sp=
+trap '[ -n "$gp" ] && kill -9 $gp 2>/dev/null; [ -n "$sp" ] && kill $sp 2>/dev/null; rm -rf "$W"' EXIT
 fail=0
 check() { if eval "$2"; then echo "ok: $1"; else echo "FALLITO: $1"; fail=1; fi; }
 
@@ -38,7 +39,26 @@ st VulkanEnumerateFailed ZUER_TEST_VK_FAIL=enumerate
 st NoGpu ZUER_TEST_VK_FAIL=nogpu
 st VulkanDeviceFailed ZUER_TEST_VK_FAIL=device
 
-[ -n "${WAYLAND_DISPLAY:-}" ] || { echo "(senza WAYLAND_DISPLAY: parte GUI saltata)"; exit $fail; }
+if ! command -v sway >/dev/null; then
+    echo "(sway assente: parte GUI saltata)"
+    exit $fail
+fi
+mkdir -p "$W/sway-run" && chmod 700 "$W/sway-run"
+printf 'output HEADLESS-1 mode 1000x700\ndefault_border none\n' > "$W/sway.conf"
+env -u WAYLAND_DISPLAY -u DISPLAY -u SWAYSOCK XDG_RUNTIME_DIR="$W/sway-run" \
+    WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+    sway -c "$W/sway.conf" > "$W/sway.log" 2>&1 &
+sp=$!
+sway_disp=
+for _ in $(seq 80); do
+    sway_disp=$(ls "$W/sway-run" 2>/dev/null | grep -E '^wayland-[0-9]+$' | head -1 || true)
+    [ -n "$sway_disp" ] && break
+    sleep 0.05
+done
+if [ -z "$sway_disp" ]; then
+    echo "(impossibile avviare sway headless: parte GUI saltata)"
+    exit $fail
+fi
 G=$ROOT/zig-out/bin/zuer-gui
 python3 - "$W/cube.obj" <<'PY'
 import sys
@@ -51,7 +71,9 @@ PY
 printf 'testo di prova\n' > "$W/a.txt"
 gui() { # $1 etichetta, $2 file, $3 secondi, $4.. ambiente → log in $W/gui.log
     local label=$1 file=$2 secs=$3; shift 3
-    env ZUER_NO_CRASH_REPORT=1 "$@" "$G" "$file" > "$W/gui.log" 2>&1 & gp=$!
+    env -u DISPLAY -u SWAYSOCK XDG_RUNTIME_DIR="$W/sway-run" WAYLAND_DISPLAY="$sway_disp" \
+        PIPEWIRE_RUNTIME_DIR=/nonexistent PULSE_SERVER=/nonexistent ZUER_MPV_OPTS=ao=null \
+        ZUER_NO_CRASH_REPORT=1 "$@" "$G" "$file" > "$W/gui.log" 2>&1 & gp=$!
     sleep "$secs"
     check "GUI [$label] viva dopo ${secs}s" "kill -0 $gp 2>/dev/null"
     kill -9 $gp 2>/dev/null; wait $gp 2>/dev/null; gp=

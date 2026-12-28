@@ -15,8 +15,33 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${1:-$(mktemp -d)}
 BENCH="$ROOT/zig-out/bin/zuer-video-bench"
 mkdir -p "$WORK"
+WORK=$(cd "$WORK" && pwd)
 
-[ -n "${WAYLAND_DISPLAY:-}" ] || { echo "serve una sessione Wayland (WAYLAND_DISPLAY)"; exit 2; }
+SP=
+cleanup() { [ -n "$SP" ] && { kill "$SP" 2>/dev/null || true; wait "$SP" 2>/dev/null || true; }; }
+trap cleanup EXIT
+if [ -z "${WAYLAND_DISPLAY:-}" ] || { [[ "${XDG_RUNTIME_DIR:-}" == /run/user/* ]] && [ "${ZUER_ALLOW_DESKTOP_DISPLAY:-0}" != 1 ]; }; then
+    if command -v sway >/dev/null; then
+        mkdir -p "$WORK/sway-run" && chmod 700 "$WORK/sway-run" && rm -f "$WORK/sway-run"/wayland-*
+        printf 'output HEADLESS-1 mode 1000x700\ndefault_border none\n' > "$WORK/sway.conf"
+        env -u WAYLAND_DISPLAY -u DISPLAY -u SWAYSOCK XDG_RUNTIME_DIR="$WORK/sway-run" \
+            WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
+            sway -c "$WORK/sway.conf" > "$WORK/sway.log" 2>&1 &
+        SP=$!
+        D=
+        for _ in $(seq 80); do
+            D=$(ls "$WORK/sway-run" 2>/dev/null | grep -E '^wayland-[0-9]+$' | head -1 || true)
+            [ -n "$D" ] && break
+            sleep 0.05
+        done
+        [ -n "$D" ] || { echo "impossibile avviare sway headless (vedi $WORK/sway.log)"; exit 2; }
+        export XDG_RUNTIME_DIR="$WORK/sway-run" WAYLAND_DISPLAY="$D" PIPEWIRE_RUNTIME_DIR=/nonexistent PULSE_SERVER=/nonexistent
+    else
+        echo "AVVISO: video-check aprirebbe una finestra nella sessione desktop (sway assente per la modalità headless)." >&2
+        echo "Installa sway oppure rilancia con ZUER_ALLOW_DESKTOP_DISPLAY=1 se vuoi usare il display corrente." >&2
+        exit 2
+    fi
+fi
 command -v ffmpeg >/dev/null || { echo "serve ffmpeg per generare i clip"; exit 2; }
 (cd "$ROOT" && zig build video-bench -Doptimize=ReleaseFast -j2)
 

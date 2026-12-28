@@ -3,15 +3,16 @@
 # permessi, link rotti, cartelle, FIFO, molto grandi. Ogni caso deve dare un esito
 # (contenuto o errore esplicito) entro 30 s, senza crash. Lanciato da `/`: i plugin
 # si trovano accanto all'eseguibile, mai nella cartella corrente.
-# Con WAYLAND_DISPLAY anche la GUI: una FIFO col nome di un video non deve finire
-# aperta (prima mpv ci restava appeso e l'app non si chiudeva più). Muto.
+# Parte GUI (se `sway` è installato): gira solo in uno sway headless avviato
+# dallo script (mai nella sessione desktop dell'utente). Verifica che una FIFO
+# col nome di un video non finisca aperta (prima mpv ci restava appeso). Muto.
 #
 #   scripts/edge-check.sh
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 Z=$ROOT/zig-out/bin/zuer
-W=$(mktemp -d); gp=
-trap '[ -n "$gp" ] && kill $gp 2>/dev/null; chmod -R u+rwx "$W"; rm -rf "$W"' EXIT
+W=$(mktemp -d); gp=; sp=
+trap '[ -n "$gp" ] && kill -9 $gp 2>/dev/null; [ -n "$sp" ] && kill $sp 2>/dev/null; chmod -R u+rwx "$W"; rm -rf "$W"' EXIT
 cd "$W"
 : > empty.txt; : > empty.png
 printf '\x89PNG\r\n\x1a\n\0\0\0\rIHDR' > trunc.png
@@ -42,12 +43,33 @@ json() { (cd / && timeout 30 "$Z" --json "$W/$1"); }
 check "empty.txt è testo vuoto, non un errore" "json empty.txt | grep -q '\"type\":\"text\"'"
 check "fifo.txt rifiutata come file non regolare" "json fifo.txt | grep -q 'Non è un file regolare'"
 check "plugin trovati lanciando da /" "json bad.csv | grep -q '\"type\":\"csv\"'"
-if [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    ZUER_MPV_OPTS=ao=null "$ROOT/zig-out/bin/zuer-gui" "$W/fifo.mp4" > "$W/gui.log" 2>&1 &
-    gp=$!; sleep 3
-    held=$(ls -l /proc/$gp/fd 2>/dev/null | grep -c 'fifo.mp4')
-    # SIGKILL: con un player appeso la GUI non uscirebbe al TERM (è il difetto cercato).
-    kill -9 $gp 2>/dev/null; wait $gp 2>/dev/null; gp=
-    check "GUI: la FIFO .mp4 non viene aperta (fd tenuti: $held)" "[ $held = 0 ]"
+if command -v sway >/dev/null; then
+    mkdir -p "$W/sway-run" && chmod 700 "$W/sway-run"
+    printf 'output HEADLESS-1 mode 1000x700\ndefault_border none\n' > "$W/sway.conf"
+    env -u WAYLAND_DISPLAY -u DISPLAY -u SWAYSOCK XDG_RUNTIME_DIR="$W/sway-run" \
+        WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+        sway -c "$W/sway.conf" > "$W/sway.log" 2>&1 &
+    sp=$!
+    sway_disp=
+    for _ in $(seq 80); do
+        sway_disp=$(ls "$W/sway-run" 2>/dev/null | grep -E '^wayland-[0-9]+$' | head -1 || true)
+        [ -n "$sway_disp" ] && break
+        sleep 0.05
+    done
+    if [ -n "$sway_disp" ]; then
+        env -u DISPLAY -u SWAYSOCK XDG_RUNTIME_DIR="$W/sway-run" WAYLAND_DISPLAY="$sway_disp" \
+            PIPEWIRE_RUNTIME_DIR=/nonexistent PULSE_SERVER=/nonexistent ZUER_MPV_OPTS=ao=null \
+            "$ROOT/zig-out/bin/zuer-gui" "$W/fifo.mp4" > "$W/gui.log" 2>&1 &
+        gp=$!; sleep 3
+        held=$(ls -l /proc/$gp/fd 2>/dev/null | grep -c 'fifo.mp4')
+        # SIGKILL: con un player appeso la GUI non uscirebbe al TERM (è il difetto cercato).
+        kill -9 $gp 2>/dev/null; wait $gp 2>/dev/null; gp=
+        check "GUI (sway headless): la FIFO .mp4 non viene aperta (fd tenuti: $held)" "[ $held = 0 ]"
+    else
+        echo "(impossibile avviare sway headless: parte GUI saltata)"
+    fi
+    kill $sp 2>/dev/null; wait $sp 2>/dev/null; sp=
+else
+    echo "(sway assente: parte GUI saltata)"
 fi
 exit $fail

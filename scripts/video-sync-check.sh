@@ -21,7 +21,12 @@ WORK=$(mktemp -d); GP=
 # Anche se una cattura fallisce (set -e): la GUI non deve restare aperta, una
 # seconda finestra falserebbe le verifiche successive.
 trap '[ -n "$GP" ] && kill $GP 2>/dev/null; rm -rf "$WORK"' EXIT
-[ -n "${WAYLAND_DISPLAY:-}" ] || { echo "serve WAYLAND_DISPLAY (compositor wlroots)"; exit 2; }
+[ -n "${WAYLAND_DISPLAY:-}" ] || { echo "serve WAYLAND_DISPLAY (compositor wlroots, preferibilmente sway headless)"; exit 2; }
+if [[ "${XDG_RUNTIME_DIR:-}" == /run/user/* ]] && [ "${ZUER_ALLOW_DESKTOP_DISPLAY:-0}" != 1 ]; then
+    echo "AVVISO: video-sync-check aprirebbe una finestra nella sessione desktop corrente." >&2
+    echo "Avvialo in uno sway headless dedicato oppure imposta ZUER_ALLOW_DESKTOP_DISPLAY=1." >&2
+    exit 2
+fi
 command -v grim >/dev/null || { echo "serve grim"; exit 2; }
 export ZUER_MPV_OPTS="${ZUER_MPV_OPTS:-ao=null}"
 

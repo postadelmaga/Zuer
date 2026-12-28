@@ -8,7 +8,12 @@
 #   scripts/gpu-reset-check.sh [clip]
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-[ -n "${WAYLAND_DISPLAY:-}" ] || { echo "serve WAYLAND_DISPLAY"; exit 2; }
+[ -n "${WAYLAND_DISPLAY:-}" ] || { echo "serve WAYLAND_DISPLAY (preferibilmente sway headless)"; exit 2; }
+if [[ "${XDG_RUNTIME_DIR:-}" == /run/user/* ]] && [ "${ZUER_ALLOW_DESKTOP_DISPLAY:-0}" != 1 ]; then
+    echo "AVVISO: gpu-reset-check aprirebbe una finestra nella sessione desktop corrente." >&2
+    echo "Avvialo in uno sway headless dedicato oppure imposta ZUER_ALLOW_DESKTOP_DISPLAY=1." >&2
+    exit 2
+fi
 WORK=$(mktemp -d); LOG=$WORK/gui.log; gp=
 trap '[ -n "$gp" ] && kill $gp 2>/dev/null; rm -rf "$WORK"' EXIT
 CLIP=${1:-}

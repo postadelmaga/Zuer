@@ -20,7 +20,12 @@ set -euo pipefail
 
 REP=${1:-5}; DUR=${2:-6}; shift 2 || true
 [ $# -gt 0 ] || { echo "uso: COMPOSITOR_PID=<pid> $0 [REP] [DUR] clip..."; exit 2; }
-[ -n "${WAYLAND_DISPLAY:-}" ] || { echo "serve WAYLAND_DISPLAY"; exit 2; }
+[ -n "${WAYLAND_DISPLAY:-}" ] || { echo "serve WAYLAND_DISPLAY (preferibilmente sway headless)"; exit 2; }
+if [[ "${XDG_RUNTIME_DIR:-}" == /run/user/* ]] && [ "${ZUER_ALLOW_DESKTOP_DISPLAY:-0}" != 1 ]; then
+    echo "AVVISO: video-bench-gui aprirebbe finestre nella sessione desktop corrente." >&2
+    echo "Avvialo in uno sway headless dedicato oppure imposta ZUER_ALLOW_DESKTOP_DISPLAY=1." >&2
+    exit 2
+fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 GUI=${ZUER_GUI:-$ROOT/zig-out/bin/zuer-gui}
 MODES=${MODES:-dmabuf readback}
