@@ -64,11 +64,40 @@ pub const LinkHistoryEntry = struct {
     scroll_x: f32,
 };
 
-/// Ripristino differito dello scorrimento dopo `Backspace` verso un altro file.
-pub const PendingScroll = struct {
-    path: []u8,
-    y: f32,
-    x: f32,
+/// Azione differita legata a un caricamento specifico: ancora `#sezione` di
+/// `altro.md#sezione` oppure ripristino della posizione di scorrimento di
+/// `Backspace`. Possiede l'eventuale stringa `anchor` (liberata con `deinit`).
+pub const PendingAction = union(enum) {
+    none,
+    anchor: []u8,
+    restore_scroll: struct { y: f32, x: f32 },
+
+    pub fn deinit(self: *PendingAction, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .anchor => |a| gpa.free(a),
+            .none, .restore_scroll => {},
+        }
+        self.* = .none;
+    }
+};
+
+/// Stato dell'azione post-caricamento dentro `Shared` (protetto da `shared.mutex`):
+/// - `.requested`: pubblicata nella STESSA sezione critica di `nav.gen += 1` e
+///   `loading = true` (o subito `.committed` sul cache-hit). Una navigazione più
+///   recente o un errore di caricamento la annullano.
+/// - `.committed`: `commitInstallLocked` ha installato il contenuto con `load_seq`;
+///   `renderWorker` la consuma SOLO quando il layout di QUEL `load_seq`
+///   (`text_doc != null` e `text_doc_seq == load_seq`) è stato installato.
+pub const PendingPostLoad = struct {
+    stage: enum { none, requested, committed } = .none,
+    gen: u32 = 0,
+    load_seq: u32 = 0,
+    action: PendingAction = .none,
+
+    pub fn clear(self: *PendingPostLoad, gpa: std.mem.Allocator) void {
+        self.action.deinit(gpa);
+        self.* = .{};
+    }
 };
 
 /// Il decode iniziale gira mentre main aspetta di creare la finestra: pubblica
@@ -272,6 +301,10 @@ pub const GuiAppState = struct {
         // Anche le tabelle (csv/workbook) sono un layout ritenuto (`TableLayout`),
         // dipinte per viewport da `paintTableViewport`: niente bitmap intera.
         text_doc: ?text_render.DocLayout = null,
+        /// `load_seq` del contenuto a cui appartiene `text_doc` (0 se assente):
+        /// consente al render worker di applicare azioni post-caricamento solo
+        /// quando il layout del contenuto corrente è davvero installato.
+        text_doc_seq: u32 = 0,
 
         // Selezione testo (solo percorso CPU): testo semplice per riga visiva e
         // metriche della griglia monospazio per l'hit-testing; ancora/estremo della
@@ -315,13 +348,10 @@ pub const GuiAppState = struct {
         link_msg_s: f32 = 0,
         /// Cronologia dei salti da link Markdown (tasto `Backspace`, tetto 50).
         link_history: std.ArrayList(LinkHistoryEntry) = .empty,
-        /// Ancora `#sezione` da raggiungere appena il file `pending_md_anchor_path`
-        /// ha completato l'impaginazione (`altro.md#sezione`).
-        pending_md_anchor: ?[]u8 = null,
-        pending_md_anchor_path: ?[]u8 = null,
-        /// Posizione di scorrimento da ripristinare appena il file di `Backspace`
-        /// ha completato l'impaginazione.
-        pending_restore_scroll: ?PendingScroll = null,
+        /// Azione differita legata a `nav.gen` / `load_seq` (ancora `#sezione`
+        /// o ripristino scroll di `Backspace`), pubblicata atomicamente con la
+        /// richiesta di caricamento e consumata solo a layout di quel contenuto pronto.
+        pending_post_load: PendingPostLoad = .{},
 
         // Sorgenti A/V del player corrente (percorso locale o URL yt), possedute:
         // servono al toggle 'v' (video ↔ solo audio) per riaprire il container
@@ -608,6 +638,7 @@ pub fn freeTextLines(state: *GuiAppState) void {
 pub fn freeTextDoc(state: *GuiAppState) void {
     if (state.shared.text_doc) |*doc| doc.deinit();
     state.shared.text_doc = null;
+    state.shared.text_doc_seq = 0;
     state.shared.text_layout_w = 0;
     state.shared.text_center_min_w = 0;
 }
@@ -770,12 +801,7 @@ pub fn clearLinkHistoryLocked(state: *GuiAppState) void {
 
 /// Libera eventuali ancora o ripristino scroll pendenti. Con `shared.mutex`.
 pub fn clearPendingLinkNavLocked(state: *GuiAppState) void {
-    if (state.shared.pending_md_anchor) |a| state.gpa.free(a);
-    state.shared.pending_md_anchor = null;
-    if (state.shared.pending_md_anchor_path) |p| state.gpa.free(p);
-    state.shared.pending_md_anchor_path = null;
-    if (state.shared.pending_restore_scroll) |ps| state.gpa.free(ps.path);
-    state.shared.pending_restore_scroll = null;
+    state.shared.pending_post_load.clear(state.gpa);
 }
 
 /// Mostra un breve messaggio in basso a sinistra (schema non consentito, file

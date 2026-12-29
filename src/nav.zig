@@ -151,6 +151,7 @@ fn cacheDrop(state: *GuiAppState, path: []const u8) void {
 /// alla richiesta e la riverifica con `navSuperseded` prima di installare. Con
 /// `shared.mutex` acquisito (ordine dei lock `shared` → `nav`).
 pub fn claimGeneration(state: *GuiAppState) u32 {
+    state.shared.pending_post_load.clear(state.gpa);
     state.nav.mutex.lockUncancelable(state.io);
     defer state.nav.mutex.unlock(state.io);
     if (state.nav.req) |old| {
@@ -165,40 +166,56 @@ pub fn claimGeneration(state: *GuiAppState) u32 {
 /// spinner. Usata dalla navigazione a cache-miss: il decode avviene fuori dal
 /// thread finestra, che resta libero di committare i frame dello spinner.
 pub fn postLoad(state: *GuiAppState, new_path: []const u8) void {
+    postLoadWithPending(state, new_path, .none);
+}
+
+/// Come `postLoad`, ma lega atomicamente un'azione post-caricamento (`#sezione`
+/// o ripristino scroll di `Backspace`) alla stessa richiesta (cache-hit o
+/// cache-miss): ne prende possesso e la libera se superata o fallita.
+pub fn postLoadWithPending(state: *GuiAppState, new_path: []const u8, pending_in: gui_state_mod.PendingAction) void {
     // Cache-hit (pagina PDF ±1 prefetchata, file appena lasciato, vicino già
     // pronto): swap sincrono senza spinner. Tutti i chiamanti sono sul thread
     // finestra, quello designato per `applyDecoded`.
     if (needsPlayer(new_path)) {
         cacheDrop(state, new_path);
     } else if (cacheTake(state, new_path)) |pf| {
-        installFromCache(state, pf, new_path);
+        installFromCacheWithPending(state, pf, new_path, pending_in);
         return;
     }
-    enqueueLoad(state, new_path);
+    enqueueLoadWithPending(state, new_path, pending_in);
 }
 
 /// Accoda il decode di `new_path` al loader thread, SENZA passare dalla cache
 /// di prefetch: nessun `applyDecoded` sul thread chiamante, quindi va bene
 /// anche dal render worker (ricarica dopo un device Vulkan perso).
 pub fn enqueueLoad(state: *GuiAppState, new_path: []const u8) void {
+    enqueueLoadWithPending(state, new_path, .none);
+}
+
+fn enqueueLoadWithPending(state: *GuiAppState, new_path: []const u8, pending_in: gui_state_mod.PendingAction) void {
+    var pending = pending_in;
     // Duplica prima di toccare lo stato: se l'alloc fallisce nessuna
     // richiesta viene accodata, quindi `loading` non va acceso (spinner
     // infinito senza nessuno che lo spenga).
-    const req = state.gpa.dupe(u8, new_path) catch return;
-    // Richiesta e spinner si pubblicano INSIEME, sotto `shared.mutex` (ordine dei
-    // lock `shared` → `nav`, lo stesso di `applyDecoded`). Prima la richiesta
-    // usciva per prima e `loading` veniva acceso dopo: se nel mezzo il loader
-    // prendeva e installava un file veloce, il suo `loading = false` arrivava
-    // PRIMA di questo `true` e lo spinner restava acceso per sempre (con le
-    // frecce ignorate). Così un `applyDecoded` o è già finito, o trova la
-    // generazione nuova: se è di una richiesta superata esce senza toccare
-    // `loading`, se è di questa lo spegne dopo che è stato acceso.
+    const req = state.gpa.dupe(u8, new_path) catch {
+        pending.deinit(state.gpa);
+        return;
+    };
+    // Richiesta, spinner e azione post-caricamento si pubblicano INSIEME, sotto
+    // `shared.mutex` (ordine dei lock `shared` → `nav`, lo stesso di `applyDecoded`).
+    // Così `renderWorker` non può mai girare in mezzo vedendo `loading == false`
+    // col percorso vecchio e cancellando l'ancora o il ripristino di scroll.
     state.shared.mutex.lockUncancelable(state.io);
     state.nav.mutex.lockUncancelable(state.io);
     if (state.nav.req) |old| state.gpa.free(old);
     state.nav.req = req;
     state.nav.gen +%= 1;
+    const req_gen = state.nav.gen;
     state.nav.mutex.unlock(state.io);
+    state.shared.pending_post_load.clear(state.gpa);
+    if (pending != .none) {
+        state.shared.pending_post_load = .{ .stage = .requested, .gen = req_gen, .action = pending };
+    }
     state.shared.loading = true;
     state.shared.file_changed = true;
     state.shared.mutex.unlock(state.io);
@@ -228,6 +245,7 @@ pub fn showMessage(state: *GuiAppState, path: []const u8, msg: []const u8) void 
     state.shared.mutex.lockUncancelable(state.io);
     state.current_file_index = null;
     gui_state_mod.clearLinkHistoryLocked(state);
+    state.shared.pending_post_load.clear(state.gpa);
     state.shared.mutex.unlock(state.io);
     applyMessage(state, text, path, gen) catch return;
     resizeToContent(state);
@@ -458,6 +476,8 @@ pub const PreparedInstall = union(enum) {
         video: ?PreparedVideo = null,
         av_src: ?[]u8 = null,
         coarse: bool = false,
+        /// Azione differita allegata a un install sincrono (cache-hit).
+        pending: gui_state_mod.PendingAction = .none,
     },
     stream: struct {
         title: []u8 = &.{},
@@ -490,6 +510,7 @@ pub const PreparedInstall = union(enum) {
                     state.gpa.free(pv.first.rgba);
                 }
                 if (c.av_src) |s| state.gpa.free(s);
+                c.pending.deinit(state.gpa);
                 c.* = .{};
             },
             .stream => |*s| {
@@ -868,6 +889,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                         }
                     }
                     if (upload_err) |err| {
+                        state.shared.pending_post_load.clear(state.gpa);
                         state.shared.is_mesh = false;
                         state.shared.loading = false;
                         state.shared.file_changed = true;
@@ -877,6 +899,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                     state.shared.mesh_max_size = @max(m.bbox_max[0] - m.bbox_min[0], @max(m.bbox_max[1] - m.bbox_min[1], m.bbox_max[2] - m.bbox_min[2]));
                     state.shared.mesh_material = .{ .base_color = m.base_color, .metallic = m.metallic, .roughness = m.roughness };
                 } else {
+                    state.shared.pending_post_load.clear(state.gpa);
                     state.shared.is_mesh = false;
                     state.shared.loading = false;
                     state.shared.file_changed = true;
@@ -985,6 +1008,35 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
     state.shared.ui_idle_s = 0;
     state.shared.loading = false;
     state.shared.file_changed = true;
+    // Promuove o annulla l'azione post-caricamento nella STESSA sezione critica
+    // del bump di `load_seq`: il render worker la consumerà solo quando il layout
+    // di questo `load_seq` sarà pronto (`text_doc_seq == load_seq`).
+    switch (install.*) {
+        .content => |*c| {
+            if (state.shared.source == .message) {
+                state.shared.pending_post_load.clear(state.gpa);
+            } else if (!c.coarse) {
+                if (c.pending != .none) {
+                    state.shared.pending_post_load.clear(state.gpa);
+                    state.shared.pending_post_load = .{
+                        .stage = .committed,
+                        .load_seq = state.shared.load_seq,
+                        .action = c.pending,
+                    };
+                    c.pending = .none;
+                } else if (state.shared.pending_post_load.stage == .requested and
+                    gen != null and state.shared.pending_post_load.gen == gen.?)
+                {
+                    state.shared.pending_post_load.stage = .committed;
+                    state.shared.pending_post_load.load_seq = state.shared.load_seq;
+                } else {
+                    state.shared.pending_post_load.clear(state.gpa);
+                }
+            }
+        },
+        .stream => state.shared.pending_post_load.clear(state.gpa),
+        .video_reopen => unreachable,
+    }
     if (keep_search) search_bar.startSearchLocked(state, .from_viewport);
     return .committed;
 }
@@ -1009,15 +1061,23 @@ pub fn commitInstall(state: *GuiAppState, install_in: PreparedInstall, gen: ?u32
 /// commit sotto `shared.mutex` (`commitInstall`), propagando eventuali errori
 /// di upload GPU delle mesh affinché il chiamante possa gestire `showApplyFailure`.
 pub fn applyDecoded(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_in: Prepared, new_path: []const u8, gen: ?u32) !void {
-    const inst = prepareFileInstall(state, new_decoded, pre_in, new_path) catch |e| {
+    return applyDecodedWithPending(state, new_decoded, pre_in, new_path, gen, .none);
+}
+
+fn applyDecodedWithPending(state: *GuiAppState, new_decoded: decoder_mod.Decoded, pre_in: Prepared, new_path: []const u8, gen: ?u32, pending_in: gui_state_mod.PendingAction) !void {
+    var pending = pending_in;
+    var inst = prepareFileInstall(state, new_decoded, pre_in, new_path) catch |e| {
+        pending.deinit(state.gpa);
         state.shared.mutex.lockUncancelable(state.io);
         if (gen == null or !navSuperseded(state, gen.?)) {
+            state.shared.pending_post_load.clear(state.gpa);
             state.shared.loading = false;
             state.shared.file_changed = true;
         }
         state.shared.mutex.unlock(state.io);
         return e;
     };
+    inst.content.pending = pending;
     switch (commitInstall(state, inst, gen)) {
         .committed, .superseded, .skipped => {},
         .failed => |err| return err,
@@ -1271,7 +1331,7 @@ pub fn setFileListForDir(state: *GuiAppState, dir_path: []const u8, list_dir: []
 /// Backspace. Un percorso con frammento (`doc.pdf#3`, `arch.zip#voce`) viene
 /// cercato nell'elenco col nome del file privo di frammento; se `clear_history`
 /// è vero (esploratore, sistema/drop), svuota la cronologia di Backspace.
-pub fn openFileInDir(state: *GuiAppState, full_path: []const u8, clear_history: bool) void {
+pub fn openFileInDir(state: *GuiAppState, full_path: []const u8, pending: gui_state_mod.PendingAction, clear_history: bool) void {
     const hash_idx = decoder_mod.fragmentIndex(full_path);
     const clean = if (hash_idx) |h| full_path[0..h] else full_path;
     const frag: ?[]const u8 = if (hash_idx) |h| (if (h + 1 < full_path.len) full_path[h + 1 ..] else null) else null;
@@ -1302,7 +1362,7 @@ pub fn openFileInDir(state: *GuiAppState, full_path: []const u8, clear_history: 
             listed;
     };
     state.shared.mutex.unlock(state.io);
-    postLoad(state, path);
+    postLoadWithPending(state, path, pending);
 }
 
 pub const indexOfFile = @import("dir_match.zig").indexOfFile;
@@ -1474,6 +1534,10 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
 /// Installa un contenuto preso dalla cache di prefetch (cache-hit): swap
 /// sincrono sul thread finestra, niente spinner, poi resize + nuovi vicini.
 fn installFromCache(state: *GuiAppState, pf: Prefetched, path: []const u8) void {
+    installFromCacheWithPending(state, pf, path, .none);
+}
+
+fn installFromCacheWithPending(state: *GuiAppState, pf: Prefetched, path: []const u8, pending: gui_state_mod.PendingAction) void {
     // Latest-wins anche qui: invalida ogni load async in volo, altrimenti
     // un decode full del file PRECEDENTE potrebbe atterrare dopo e
     // sovrascrivere quello appena mostrato dalla cache.
@@ -1488,7 +1552,7 @@ fn installFromCache(state: *GuiAppState, pf: Prefetched, path: []const u8) void 
     // (la generazione è appena stata invalidata qui sopra, e la navigazione
     // gira solo sul thread finestra) → installa sempre. Player A/V e MIDI
     // non sono mai preparati dal prefetch: `applyDecoded` li apre qui.
-    applyDecoded(state, pf.decoded, .{ .stage = pf.stage, .rgba = pf.rgba, .mips = pf.mips }, path, null) catch |err| {
+    applyDecodedWithPending(state, pf.decoded, .{ .stage = pf.stage, .rgba = pf.rgba, .mips = pf.mips }, path, null, pending) catch |err| {
         std.debug.print("Impossibile applicare il file (cache): {s}\n", .{@errorName(err)});
         showApplyFailure(state, err, path, null);
     };

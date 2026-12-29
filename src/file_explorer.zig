@@ -283,7 +283,7 @@ fn openFile(state: *GuiAppState, full_path: []const u8) void {
     state.shared.mutex.lockUncancelable(state.io);
     closeOverlay(state);
     state.shared.mutex.unlock(state.io);
-    nav.openFileInDir(state, full_path, true);
+    nav.openFileInDir(state, full_path, .none, true);
 }
 
 /// Percorso chiesto dal sistema (macOS: doppio clic nel Finder, "Apri con", drop

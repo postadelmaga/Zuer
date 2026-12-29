@@ -169,6 +169,7 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) std.ArrayList(
     state.shared.text_layout_w = width;
     state.shared.text_center_min_w = new_doc.?.center_min_w;
     state.shared.text_doc = new_doc;
+    state.shared.text_doc_seq = seq0;
     state.shared.md_hover_link = null;
     state.gpa.free(state.shared.tab_bar.rgba);
     state.shared.tab_bar = tb_local;
@@ -1210,50 +1211,47 @@ fn renderWorker(
                 need_render = true;
                 non_label_render = true;
             }
-            // Ripristino posizione di scorrimento dopo Backspace su altro file.
-            if (!state.shared.loading) {
-                if (state.shared.pending_restore_scroll) |pr| {
-                    if (std.mem.eql(u8, pr.path, state.shared.current_file_path)) {
-                        const max_y = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
-                        const max_x = @max(0.0, @as(f32, @floatFromInt(sc_content_w)) - @as(f32, @floatFromInt(cur_w)));
-                        state.shared.sc.offset[1] = std.math.clamp(pr.y, 0.0, max_y);
-                        state.shared.sc.offset[0] = std.math.clamp(pr.x, 0.0, max_x);
-                        state.shared.sc.vel = .{ 0, 0 };
-                        state.shared.sc.unprocessed = .{ 0, 0 };
-                        need_render = true;
-                        non_label_render = true;
-                    }
-                    state.gpa.free(pr.path);
-                    state.shared.pending_restore_scroll = null;
-                }
-                // Ancora `#sezione` pendente dopo apertura di `altro.md#sezione`.
-                if (state.shared.pending_md_anchor) |raw_anc| {
-                    const path_ok = if (state.shared.pending_md_anchor_path) |ap|
-                        std.mem.eql(u8, ap, state.shared.current_file_path)
-                    else
-                        false;
-                    if (path_ok) {
-                        if (state.shared.text_doc) |*doc| {
-                            if (doc.md) |*mdv| {
-                                if (md_link.normalizeAnchorAlloc(state.gpa, raw_anc)) |norm| {
-                                    defer state.gpa.free(norm);
-                                    if (md_layout.findAnchorY(&mdv.doc, norm)) |ay| {
-                                        const max_y = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
-                                        state.shared.sc.offset[1] = std.math.clamp(@max(0.0, ay - 16.0), 0.0, max_y);
-                                        state.shared.sc.vel[1] = 0;
-                                        state.shared.sc.unprocessed[1] = 0;
-                                    } else {
-                                        gui_state_mod.setLinkMsgLocked(state, "Sezione non trovata");
-                                    }
-                                } else |_| {}
-                                gui_state_mod.clearPendingLinkNavLocked(state);
-                                need_render = true;
-                                non_label_render = true;
+            // Applica l'azione post-caricamento (ancora `#sezione` o ripristino
+            // altezza di `Backspace`) SOLO quando il layout di QUESTO `load_seq`
+            // è installato (`text_doc != null` e `text_doc_seq == load_seq`): se
+            // `rasterizeText` è stato scartato per un cambio contenuto concorrente,
+            // aspetta il giro successivo in cui il layout nuovo viene installato.
+            if (state.shared.pending_post_load.stage == .committed) {
+                const ppl = &state.shared.pending_post_load;
+                if (ppl.load_seq != state.shared.load_seq) {
+                    ppl.clear(state.gpa);
+                } else if (!state.shared.loading and state.shared.text_doc != null and state.shared.text_doc_seq == ppl.load_seq) {
+                    switch (ppl.action) {
+                        .none => {},
+                        .restore_scroll => |rs| {
+                            const max_y = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
+                            const max_x = @max(0.0, @as(f32, @floatFromInt(sc_content_w)) - @as(f32, @floatFromInt(cur_w)));
+                            state.shared.sc.offset[1] = std.math.clamp(rs.y, 0.0, max_y);
+                            state.shared.sc.offset[0] = std.math.clamp(rs.x, 0.0, max_x);
+                            state.shared.sc.vel = .{ 0, 0 };
+                            state.shared.sc.unprocessed = .{ 0, 0 };
+                        },
+                        .anchor => |raw_anc| {
+                            if (state.shared.text_doc) |*doc| {
+                                if (doc.md) |*mdv| {
+                                    if (md_link.normalizeAnchorAlloc(state.gpa, raw_anc)) |norm| {
+                                        defer state.gpa.free(norm);
+                                        if (md_layout.findAnchorY(&mdv.doc, norm)) |ay| {
+                                            const max_y = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
+                                            state.shared.sc.offset[1] = std.math.clamp(@max(0.0, ay - 16.0), 0.0, max_y);
+                                            state.shared.sc.vel[1] = 0;
+                                            state.shared.sc.unprocessed[1] = 0;
+                                        } else {
+                                            gui_state_mod.setLinkMsgLocked(state, "Sezione non trovata");
+                                        }
+                                    } else |_| {}
+                                }
                             }
-                        }
-                    } else {
-                        gui_state_mod.clearPendingLinkNavLocked(state);
+                        },
                     }
+                    ppl.clear(state.gpa);
+                    need_render = true;
+                    non_label_render = true;
                 }
             }
             if (state.shared.sc.tick(frame_dt)) {
@@ -1268,8 +1266,11 @@ fn renderWorker(
                 need_render = true;
                 non_label_render = true;
             }
-        } else if (state.shared.md_hover_link != null) {
-            state.shared.md_hover_link = null;
+        } else {
+            if (state.shared.md_hover_link != null) state.shared.md_hover_link = null;
+            if (state.shared.pending_post_load.stage == .committed and !state.shared.loading) {
+                state.shared.pending_post_load.clear(state.gpa);
+            }
         }
 
         var frame_dirty: ?zrame.Rect = null;

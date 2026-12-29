@@ -1699,22 +1699,14 @@ fn activateMdLink(state: *GuiAppState, raw_url: []const u8, cur_path: []const u8
                     }
                 },
                 .file => |f| {
+                    const pending: gui_state_mod.PendingAction = if (f.anchor) |anc|
+                        if (state.gpa.dupe(u8, anc)) |dup| .{ .anchor = dup } else |_| .none
+                    else
+                        .none;
                     state.shared.mutex.lockUncancelable(state.io);
                     gui_state_mod.pushLinkHistoryLocked(state, cur_path, scroll_y, scroll_x);
-                    gui_state_mod.clearPendingLinkNavLocked(state);
-                    if (f.anchor) |anc| {
-                        const a_dup = state.gpa.dupe(u8, anc) catch null;
-                        const p_dup = if (a_dup != null) (state.gpa.dupe(u8, f.path) catch null) else null;
-                        if (a_dup != null and p_dup != null) {
-                            state.shared.pending_md_anchor = a_dup;
-                            state.shared.pending_md_anchor_path = p_dup;
-                        } else {
-                            if (a_dup) |a| state.gpa.free(a);
-                            if (p_dup) |p| state.gpa.free(p);
-                        }
-                    }
                     state.shared.mutex.unlock(state.io);
-                    nav.openFileInDir(state, f.path, false);
+                    nav.openFileInDir(state, f.path, pending, false);
                 },
             }
         },
@@ -1725,7 +1717,7 @@ fn activateMdLink(state: *GuiAppState, raw_url: []const u8, cur_path: []const u8
 /// da cui si era seguito un link Markdown (anche `#sezione`). No-op a cronologia
 /// vuota o con un popup aperto.
 fn navigateLinkBack(state: *GuiAppState) void {
-    var load_path: ?[]u8 = null;
+    var load_entry: ?gui_state_mod.LinkHistoryEntry = null;
     {
         state.shared.mutex.lockUncancelable(state.io);
         defer state.shared.mutex.unlock(state.io);
@@ -1741,18 +1733,10 @@ fn navigateLinkBack(state: *GuiAppState) void {
             state.gpa.free(entry.path);
             return;
         }
-        gui_state_mod.clearPendingLinkNavLocked(state);
-        if (state.gpa.dupe(u8, entry.path)) |p_copy| {
-            state.shared.pending_restore_scroll = .{
-                .path = p_copy,
-                .y = entry.scroll_y,
-                .x = entry.scroll_x,
-            };
-        } else |_| {}
-        load_path = entry.path;
+        load_entry = entry;
     }
-    if (load_path) |p| {
-        defer state.gpa.free(p);
-        nav.openFileInDir(state, p, false);
+    if (load_entry) |e| {
+        defer state.gpa.free(e.path);
+        nav.openFileInDir(state, e.path, .{ .restore_scroll = .{ .y = e.scroll_y, .x = e.scroll_x } }, false);
     }
 }
