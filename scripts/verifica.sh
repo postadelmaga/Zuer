@@ -175,10 +175,13 @@ if (( RAPIDA == 0 )); then
         zig build -Dtarget=aarch64-macos.13.0 -Doptimize=ReleaseFast --cache-dir "$ZIG_CACHE" --prefix "$WORK/mac" || true
 
     # Script di controllo senza desktop (su Debug costruito in zig-out/)
+    PROBE="$WORK/Zuer/zig-out/bin/feature-probe"
+    mkdir -p "$WORK/test-docs"
+    python3 "$WORK/Zuer/scripts/make-test-docs.py" "$WORK/test-docs" >/dev/null
     run_step "${HEAD_SHORT} edge-check" env -u WAYLAND_DISPLAY -u DISPLAY scripts/edge-check.sh || true
-    run_step "${HEAD_SHORT} image-check" scripts/image-check.sh "$WORK/Zuer/zig-out/bin/feature-probe" || true
-    run_step "${HEAD_SHORT} office-check" scripts/office-check.sh || true
-    run_step "${HEAD_SHORT} pdf-check" scripts/pdf-check.sh || true
+    run_step "${HEAD_SHORT} image-check" scripts/image-check.sh "$PROBE" || true
+    run_step "${HEAD_SHORT} office-check" scripts/office-check.sh "$PROBE" || true
+    run_step "${HEAD_SHORT} pdf-check" scripts/pdf-check.sh "$PROBE" "$WORK/test-docs" || true
     run_step "${HEAD_SHORT} hostile-check" scripts/hostile-check.sh || true
     run_step "${HEAD_SHORT} video-check" run_clean_fds scripts/video-check.sh || true
 

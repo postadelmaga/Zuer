@@ -26,8 +26,12 @@ for tool in sway wayland-scanner cc pkg-config python3 dbus-daemon; do
 done
 
 mkdir -p "$REPO/zig-out/tmp"
-export TMPDIR="$REPO/zig-out/tmp"
-WORK="$(mktemp -d "$REPO/zig-out/tmp/gui-check.XXXXXX")"
+export TMPDIR="${TMPDIR:-$REPO/zig-out/tmp}"
+mkdir -p "$TMPDIR"
+# Cartella corta sotto TMPDIR: sway crea `sway-ipc.<uid>.<pid>.sock` in
+# XDG_RUNTIME_DIR, e sun_path di Unix ha un limite di 107 byte (critico quando
+# gui-check.sh gira dentro un worktree annidato di verifica.sh).
+WORK="$(mktemp -d "$TMPDIR/gc.XXXX")"
 FAIL_SHOTS="$REPO/zig-out/tmp/gui-check-fail"
 
 SWAY_PID=""
@@ -282,7 +286,9 @@ gaps inner 0
 gaps outer 0
 EOF
 
-export XDG_RUNTIME_DIR="$WORK/run"
+export XDG_RUNTIME_DIR="$WORK/r"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
 export WLR_BACKENDS=headless
 export WLR_RENDERER=pixman
 export WLR_LIBINPUT_NO_DEVICES=1
@@ -294,28 +300,34 @@ export PIPEWIRE_RUNTIME_DIR=/nonexistent
 export PULSE_SERVER=/nonexistent
 export ZUER_MPV_OPTS=ao=null
 export PATH="$WORK/fakebin:$PATH"
+unset WAYLAND_DISPLAY DISPLAY SWAYSOCK
 
 sway -c "$WORK/sway.conf" >"$WORK/logs/sway.log" 2>&1 &
 SWAY_PID=$!
 WAYLAND_SOCK=""
 for _ in $(seq 1 100); do
-    if [[ -S "$WORK/run/wayland-1" ]]; then
+    if ! kill -0 "$SWAY_PID" 2>/dev/null; then
+        echo "gui-check: sway headless è terminato subito" >&2
+        cat "$WORK/logs/sway.log" >&2
+        exit 1
+    fi
+    if [[ -S "$XDG_RUNTIME_DIR/wayland-1" ]]; then
         WAYLAND_SOCK="wayland-1"
         break
     fi
-    if [[ -S "$WORK/run/wayland-0" ]]; then
+    if [[ -S "$XDG_RUNTIME_DIR/wayland-0" ]]; then
         WAYLAND_SOCK="wayland-0"
         break
     fi
     sleep 0.05
 done
-if [[ -z "$WAYLAND_SOCK" ]]; then
+sleep 0.15
+if [[ -z "$WAYLAND_SOCK" ]] || ! kill -0 "$SWAY_PID" 2>/dev/null; then
     echo "gui-check: sway headless non partito" >&2
     cat "$WORK/logs/sway.log" >&2
     exit 1
 fi
 export WAYLAND_DISPLAY="$WAYLAND_SOCK"
-unset DISPLAY
 
 # Avvia tastiera e puntatore virtuali persistenti su FIFO
 mkfifo "$WORK/kbm.fifo" "$WORK/vp.fifo"
