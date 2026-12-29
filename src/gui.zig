@@ -26,6 +26,7 @@ const compose = @import("compose.zig");
 const glyph = @import("glyph.zig");
 const overlay_ui = @import("overlay_ui.zig");
 const ui_theme = @import("ui_theme.zig");
+const theme_pref = @import("theme_pref.zig");
 const max_tabs = compose.max_tabs;
 // Stato condiviso dell'app (GuiAppState raggruppato per lock + helper posseduti).
 const gui_state_mod = @import("gui_state.zig");
@@ -82,7 +83,7 @@ const text_zoom_max: f32 = 6.0;
 /// `shared.mutex` ACQUISITO, ma internamente lo RILASCIA per la fase pesante
 /// (protocollo pin di `decoded`, vedi commento nel corpo): al rientro il
 /// chiamante deve trattare lo stato condiviso come potenzialmente cambiato.
-fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) std.ArrayList(decoder_mod.Decoded) {
+fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32, preserve_selection: bool) std.ArrayList(decoder_mod.Decoded) {
     const pointsize: usize = @intFromFloat(@round(14.0 * text_zoom));
     const th = state.uiTheme();
     const opts = text_render.RenderOpts{ .width = @max(width, 64), .pointsize = @max(pointsize, 6), .theme = th };
@@ -94,11 +95,14 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) std.ArrayList(
     }
 
     // La geometria (wrapping) cambia con larghezza/zoom: la vecchia selezione
-    // non è più valida.
+    // non è più valida. Se cambia SOLO il tema a parità di larghezza, zoom e
+    // file, la geometria è identica e la selezione resta dov'è.
     freeTextLines(state);
     gui_state_mod.freeTextDoc(state);
-    state.shared.sel_active = false;
-    state.shared.sel_selecting = false;
+    if (!preserve_selection) {
+        state.shared.sel_active = false;
+        state.shared.sel_selecting = false;
+    }
 
     // Layout/raster (centinaia di ms sui documenti grandi) FUORI dal lock:
     // si PINNA `decoded` — `applyDecoded` o `followPoll`, se sostituiscono nel
@@ -1005,6 +1009,7 @@ fn renderWorker(
     var tr_acc: f32 = 0;
     var tr: [8]u32 = @splat(0); // ticks, renders, size, file_changed, mesh, pulse, sc_tick, mesh_gpu
     var last_seq: u32 = 0;
+    var last_theme_mode: ui_theme.Mode = state.themeMode();
     // Ultima camera renderizzata: le mesh si ri-renderizzano SOLO quando cambia
     // (NaN iniziale ⇒ primo frame sempre reso). Senza questo il worker presenta
     // a 60 Hz all'infinito anche a mesh ferma, contendendo il socket Wayland col
@@ -1389,6 +1394,9 @@ fn renderWorker(
         var mesh_truncated = false;
         var mesh_trunc_hover = false;
         var mesh_reuse = false;
+        const cur_theme = state.themeMode();
+        const theme_changed = cur_theme != last_theme_mode;
+        if (theme_changed) last_theme_mode = cur_theme;
         const size_changed = (cur_w != last_w or cur_h != last_h);
         // La mesh va ridisegnata solo se la camera è cambiata (drag/zoom).
         const mesh_moved = state.shared.is_mesh and
@@ -1396,7 +1404,7 @@ fn renderWorker(
         const mesh_dirty = state.shared.is_mesh and (mesh_moved or size_changed or state.shared.file_changed);
         // Lasciata la mesh (o in modalità voxel, sotto): niente render di assestamento.
         if (!state.shared.is_mesh) mesh_settle = false;
-        var need_render = size_changed or state.shared.file_changed or mesh_moved or mesh_settle;
+        var need_render = size_changed or state.shared.file_changed or mesh_moved or mesh_settle or theme_changed;
         // Un cambio contenuto arma qualche present di rinforzo (vedi present_pulse).
         if (state.shared.file_changed) present_pulse = 4;
         if (present_pulse > 0) need_render = true;
@@ -1475,7 +1483,7 @@ fn renderWorker(
             // moltiplicato per la scala della superficie o il testo rimpicciolirebbe
             // sugli output HiDPI (stessa dimensione visiva di prima, ma nitida).
             const tz = std.math.clamp(state.shared.zoom, text_zoom_min, text_zoom_max) * win.scaleFactor();
-            const must_relayout = last_text_w == 0 or last_text_zoom != tz or last_seq != state.shared.load_seq;
+            const must_relayout = last_text_w == 0 or last_text_zoom != tz or last_seq != state.shared.load_seq or theme_changed;
             var do_relayout = must_relayout;
             if (!must_relayout and last_text_w != cur_w) {
                 if (cur_w != pending_text_w) {
@@ -1494,8 +1502,9 @@ fn renderWorker(
                 resize_quiet_s = 0;
             }
             if (do_relayout) {
+                const preserve_sel = theme_changed and last_text_w == cur_w and last_text_zoom == tz and last_seq == state.shared.load_seq;
                 last_seq = state.shared.load_seq;
-                retired_to_free = rasterizeText(state, cur_w, tz);
+                retired_to_free = rasterizeText(state, cur_w, tz, preserve_sel);
                 last_text_w = cur_w;
                 last_text_zoom = tz;
                 pending_text_w = cur_w;
@@ -2118,6 +2127,30 @@ fn openFileFromSystem(_: *zrame.Window, path: []const u8, user: ?*anyopaque) voi
     file_explorer.openFromSystem(state, path);
 }
 
+/// Callback `on_draw` sul thread finestra: applica `win.setStyle` quando il
+/// rilevamento asincrono del tema di sistema ha aggiornato `theme_mode`.
+fn syncStyleOnDraw(_: *paint.Canvas, _: zrame.Rect, user: ?*anyopaque) void {
+    const state: *GuiAppState = @ptrCast(@alignCast(user orelse return));
+    if (!state.style_dirty.swap(false, .acq_rel)) return;
+    if (state.win) |w| gui_state_mod.applyWindowStyle(w, state.uiTheme());
+}
+
+/// Rileva il tema di sistema una volta all'avvio fuori dal thread finestra.
+/// Se l'utente segue il sistema e il valore differisce da quello iniziale in
+/// cache, aggiorna `theme_mode`, segna `style_dirty` e forza il ridisegno.
+fn detectThemeWorker(state: *GuiAppState) void {
+    const detected = theme_pref.detectSystemTheme(state.gpa) orelse return;
+    state.setSystemTheme(detected);
+    const eff = theme_pref.recordSystemDefault(state.io, state.gpa, detected);
+    if (eff != state.themeMode()) {
+        state.theme_mode.store(@backingInt(eff), .release);
+        state.style_dirty.store(true, .release);
+        state.shared.mutex.lockUncancelable(state.io);
+        state.shared.file_changed = true;
+        state.shared.mutex.unlock(state.io);
+    }
+}
+
 /// Presenter dei frame video GPU: il piano dmabuf della finestra. Gli slot 4..7 di
 /// zicro (lo 0 è della mesh). Chiamato dal thread del motore video.
 fn presentGpuFrame(ctx: *anyopaque, f: *const videomod.GpuFrame) bool {
@@ -2355,6 +2388,10 @@ pub fn main(init: std.process.Init) !void {
         if (ext_kind == .image) header_dims = layout.imageDimsFromFile(gpa, clean_path);
     }
 
+    // Tema iniziale sincrono da `<cache>/tema` (<0,1 ms): la finestra nasce già
+    // nel tema giusto senza lampeggiare da scuro a chiaro.
+    const initial_theme = theme_pref.initialMode(io, gpa);
+
     // Stato dell'app posseduto da un'unica struct (vedi gui_state.zig): i campi
     // partono dai default dichiarati lì; qui si impostano solo quelli calcolati
     // (percorso iniziale, spinner iniziale, motore di resa testo). I worker e i
@@ -2363,6 +2400,7 @@ pub fn main(init: std.process.Init) !void {
         .gpa = gpa,
         .io = io,
         .follow = follow,
+        .theme_mode = .init(@backingInt(initial_theme)),
         .text_gpu = text_gpu: {
             if (!native) break :text_gpu false; // GPU text needs the Vulkan renderer
             if (getenv("ZUER_TEXT_ENGINE")) |v| break :text_gpu std.mem.eql(u8, std.mem.span(v), "gpu");
@@ -2536,12 +2574,13 @@ pub fn main(init: std.process.Init) !void {
         .app_id = "it.zuer.gui",
         .width = win_size.w,
         .height = win_size.h,
+        .on_draw = syncStyleOnDraw,
         .on_key = input.keyCallback,
         .on_text = input.textCallback,
         .on_mouse = input.mouseCallback,
         .on_open_file = openFileFromSystem,
         .user = &gui_state,
-        .style = gui_state_mod.minimalFrame(zrame.Style.fluent()),
+        .style = gui_state_mod.minimalFrameForTheme(zrame.Style.fluent(), ui_theme.get(initial_theme)),
         // Esc lo gestisce Zuer (`input.keyCallback`): chiude prima popup, overlay,
         // schermo intero e voce d'archivio, e solo alla fine la finestra.
         .close_on_esc = false,
@@ -2561,6 +2600,8 @@ pub fn main(init: std.process.Init) !void {
     // contenuto. Impostata prima di `win.run()` (dove partono le callback).
     gui_state.win = win;
     nav.windowReady(&gui_state);
+    // Rilevamento del tema di sistema fuori dal thread finestra (scadenza breve).
+    if (std.Thread.spawn(.{}, detectThemeWorker, .{&gui_state})) |t| t.detach() else |_| {}
     if (home_start) {
         home_mod.open(&gui_state);
     } else if (launch_deferred) |p| {

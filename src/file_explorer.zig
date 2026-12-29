@@ -37,6 +37,7 @@ extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 const KEY_ESC: u32 = 1;
 const KEY_BACKSPACE: u32 = 14;
 const KEY_E: u32 = 18;
+const KEY_T: u32 = 20;
 const KEY_ENTER: u32 = 28;
 const KEY_A: u32 = 30;
 const KEY_F: u32 = 33;
@@ -780,6 +781,7 @@ pub fn handleKey(state: *GuiAppState, key: u32) bool {
             }
         } else switch (key) {
             KEY_ESC, KEY_E => home_refresh_gen = closeOverlay(state, true),
+            KEY_T => if (!ctrl) return false,
             KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT => {
                 const n: i32 = @intCast(fx.visible.items.len);
                 if (n > 0) {

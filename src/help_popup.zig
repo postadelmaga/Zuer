@@ -27,6 +27,7 @@ pub const sections = [_]Section{
         .{ .k = "+ -  rotella", .d = "zoom" },
         .{ .k = "0", .d = "adatta / pixel reali" },
         .{ .k = "r   f", .d = "ruota / schermo intero" },
+        .{ .k = "t", .d = "tema chiaro / scuro" },
         .{ .k = "i   h", .d = "informazioni / questa guida" },
         .{ .k = "e   y", .d = "esplora file / cerca su YouTube" },
         .{ .k = mod ++ "C  " ++ mod ++ "P", .d = "copia testo/PNG / stampa" },

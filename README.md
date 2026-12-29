@@ -53,6 +53,7 @@ zuer tabella.csv         # nel terminale (solo Linux)
 | `Spazio` | play e pausa di video, audio e immagini animate |
 | `+` `-` `0` durante video e audio | tonalità un semitono su, giù, originale (anche su YouTube) |
 | `i` | informazioni sul file |
+| `t` | alterna tema chiaro e scuro (di partenza segue il sistema) |
 | `Ctrl+C` (`⌘C` su macOS) | copia testo selezionato, immagine o pagina PDF come PNG (con rotazione e alpha), link YouTube o percorso |
 | `Ctrl+P` (`⌘P` su macOS) o l'icona in alto | stampa PDF, immagini, testi e markdown (come li mostra) |
 | clic sul nome del file in alto a destra | mostra il file nella cartella di sistema |

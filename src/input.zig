@@ -28,6 +28,8 @@ const hud_mod = @import("hud.zig");
 const doc_search = @import("doc_search.zig");
 const print_mod = @import("print.zig");
 const pitch_shift = @import("pitch_shift.zig");
+const ui_theme = @import("ui_theme.zig");
+const theme_pref = @import("theme_pref.zig");
 const gui_state_mod = @import("gui_state.zig");
 const decoder_mod = @import("decoder.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
@@ -64,6 +66,7 @@ const KEY_X: u32 = 45;
 const KEY_A: u32 = 30;
 const KEY_O: u32 = 24;
 const KEY_R: u32 = 19;
+const KEY_T: u32 = 20;
 const KEY_N: u32 = 49;
 const KEY_H: u32 = 35;
 const KEY_I: u32 = 23;
@@ -903,7 +906,11 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
         const fx_on = app_state.shared.fx.isActive();
         app_state.shared.mutex.unlock(app_state.io);
         if (yt_on and handleYtKey(app_state, key)) return;
-        if (fx_on and file_explorer.handleKey(app_state, key)) return;
+        if (fx_on) {
+            if (file_explorer.handleKey(app_state, key)) return;
+            if (!ctrl and key == KEY_T) toggleTheme(app_state, win);
+            return;
+        }
     }
     // Stampa: Ctrl+P (⌘P) apre la conferma; col pannello aperto Invio/Esc sono suoi.
     if (print_mod.handleKey(app_state, key)) return;
@@ -919,10 +926,11 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     // Esc chiude prima un eventuale popup guida/info aperto sopra il documento.
     if (key == KEY_ESC and closePopup(app_state)) return;
 
-    // Schermata iniziale (#88): frecce/Invio/Canc/e/y/Esc (lascia passare `h`).
+    // Schermata iniziale (#88): frecce/Invio/Canc/e/y/Esc (lascia passare `h` e `t`).
     if (home_mod.handleKey(app_state, win, key)) return;
     if (app_state.shared.home.isActive()) {
         if (!ctrl and key == KEY_H) togglePopup(app_state, .help);
+        if (!ctrl and key == KEY_T) toggleTheme(app_state, win);
         return;
     }
 
@@ -952,6 +960,13 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     // Apertura a tasto nudo degli overlay YouTube (`y`) ed Esploratore file (`e`).
     if (handleYtKey(app_state, key)) return;
     if (file_explorer.handleKey(app_state, key)) return;
+
+    // Tema chiaro / scuro (`t`): libero in ogni contesto senza campo di testo
+    // aperto; aggiorna subito il vetro sul thread finestra e il contenuto.
+    if (!ctrl and key == KEY_T) {
+        toggleTheme(app_state, win);
+        return;
+    }
 
     // Popup: `h` la guida, `i` le informazioni sul file (uno alla volta).
     if (!ctrl and (key == KEY_H or key == KEY_I)) {
@@ -1224,6 +1239,19 @@ fn handlePageJumpKey(app_state: *GuiAppState, key: u32, ctrl: bool) bool {
         nav.postLoad(app_state, req);
     }
     return true;
+}
+
+/// Alterna tema scuro ↔ chiaro (`t`, #86) sul thread finestra: aggiorna subito
+/// il vetro (`win.setStyle`), persiste la preferenza (cancellandola se coincide
+/// col sistema) e sveglia il render worker per aggiornare layout e overlay.
+fn toggleTheme(app_state: *GuiAppState, win: *zrame.Window) void {
+    const next = theme_pref.toggleDefault(app_state.io, app_state.gpa, app_state.themeMode(), app_state.knownSystemTheme());
+    app_state.theme_mode.store(@backingInt(next), .release);
+    app_state.style_dirty.store(false, .release);
+    gui_state_mod.applyWindowStyle(win, ui_theme.get(next));
+    app_state.shared.mutex.lockUncancelable(app_state.io);
+    app_state.shared.file_changed = true;
+    app_state.shared.mutex.unlock(app_state.io);
 }
 
 const Popup = enum { help, info };

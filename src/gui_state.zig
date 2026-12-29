@@ -520,6 +520,11 @@ pub const GuiAppState = struct {
     /// Tema grafico attivo, letto da un solo punto atomico (nessuna globale nuda):
     /// tutti i thread usano `themeMode()` / `uiTheme()`.
     theme_mode: std.atomic.Value(u8) = .init(@backingInt(ui_theme.Mode.dark)),
+    /// Ultimo tema di sistema rilevato in background (0 = ignoto, 1 = dark, 2 = light).
+    system_theme: std.atomic.Value(u8) = .init(0),
+    /// Segnale per il thread finestra (`on_draw`): applicare `win.setStyle` con
+    /// il tema aggiornato dal rilevamento asincrono di avvio.
+    style_dirty: std.atomic.Value(bool) = .init(false),
 
     // Stato file (lista della cartella): popolata da `initFileList` prima dello
     // spawn dei thread; `current_file_index` è poi mutato solo dal thread
@@ -580,6 +585,22 @@ pub const GuiAppState = struct {
 
     pub fn uiTheme(self: *const GuiAppState) *const ui_theme.Theme {
         return ui_theme.get(self.themeMode());
+    }
+
+    pub fn knownSystemTheme(self: *const GuiAppState) ?ui_theme.Mode {
+        return switch (self.system_theme.load(.acquire)) {
+            1 => .dark,
+            2 => .light,
+            else => null,
+        };
+    }
+
+    pub fn setSystemTheme(self: *GuiAppState, mode: ui_theme.Mode) void {
+        const v: u8 = switch (mode) {
+            .dark => 1,
+            .light => 2,
+        };
+        self.system_theme.store(v, .release);
     }
 
     /// Ricostruisce la geometria dal buffer staging (il vertex buffer GPU: vertici
@@ -779,6 +800,18 @@ pub fn minimalFrameForTheme(s: zrame.Style, th: *const ui_theme.Theme) zrame.Sty
     out.corner_fade_width = 0;
     out.edge_ring_alpha = th.edge_ring_alpha;
     return out;
+}
+
+/// Applica alla finestra il vetro del tema `th` preservando la geometria di
+/// schermo intero. Da chiamare SEMPRE sul thread della finestra.
+pub fn applyWindowStyle(win: *zrame.Window, th: *const ui_theme.Theme) void {
+    var st = minimalFrameForTheme(zrame.Style.fluent(), th);
+    if (win.fullscreen) {
+        st.margin = 0;
+        st.corner_radius = 0;
+        st.content_radius = 0;
+    }
+    win.setStyle(st) catch {};
 }
 
 /// Nome da mostrare per ciò che è aperto: il titolo dello stream, o il nome del
