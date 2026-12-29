@@ -13,6 +13,8 @@ const decoder_mod = @import("decoder.zig");
 const thumbs = @import("thumbs.zig");
 const glyph = @import("glyph.zig");
 const ui = @import("overlay_ui.zig");
+const ui_theme = @import("ui_theme.zig");
+const file_kind = @import("file_kind.zig");
 const layout = @import("layout.zig");
 const nav = @import("nav.zig");
 const videomod = @import("video.zig");
@@ -1047,18 +1049,6 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
 
 // ── Disegno dell'overlay ─────────────────────────────────────────────────────
 
-/// Tinta del segnaposto per tipo di contenuto (file senza miniatura).
-fn kindColor(name: []const u8) paint.Color {
-    if (extEqCi(decoder_mod.getExtension(name), "pdf")) return paint.Color.rgba(196, 82, 72, 0.30);
-    return switch (layout.winKindFromExt(name)) {
-        .image => paint.Color.rgba(60, 170, 156, 0.26),
-        .video => paint.Color.rgba(140, 100, 214, 0.30),
-        .table => paint.Color.rgba(214, 150, 64, 0.28),
-        .mesh => paint.Color.rgba(76, 176, 104, 0.26),
-        .document, .generic => paint.Color.rgba(255, 255, 255, 0.07),
-    };
-}
-
 /// Dimensione umana ("3.4 MB") in `buf`.
 fn fmtSize(buf: []u8, bytes: u64) []const u8 {
     if (bytes < 1024) return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "";
@@ -1116,25 +1106,26 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
 
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
+    const th = state.uiTheme();
     const body = fonts.body;
     const small = fonts.small;
     const body_lh = ui.Fonts.lineH(body);
     const small_lh = ui.Fonts.lineH(small);
 
-    ui.fillBackdrop(&canvas, W, H);
+    ui.fillBackdrop(&canvas, W, H, th);
 
     // ── Intestazione: "madre / cartella" a sinistra, conteggio + pulsante ordine a destra ──
     const hx = lay.xp + pad;
     const head_base = lay.yp + pad + @divTrunc(header_h - body_lh, 2) + body.ascent;
     const sb = lay.sort_btn;
-    const sb_bg = if (fx.sort_mode == .name and !fx.sorting) ui.surface else ui.surface_hi;
+    const sb_bg = if (fx.sort_mode == .name and !fx.sorting) th.surface else th.surface_hi;
     canvas.fillRoundedRect(@floatFromInt(sb[0]), @floatFromInt(sb[1]), @floatFromInt(sb[2]), @floatFromInt(sb[3]), 8.0, sb_bg);
     const sb_base = sb[1] + @divTrunc(sb[3] - small_lh, 2) + small.ascent;
     if (fx.sorting) {
-        ui.textCentered(buf, W, H, small, sb[0] + @divTrunc(sb[2] - 14, 2), sb_base, fx.sort_mode.label(), ui.fg, .{ .max_w = sb[2] - 20 });
-        canvas.drawSpinner(@floatFromInt(sb[0] + sb[2] - 12), @floatFromInt(sb[1] + @divTrunc(sb[3], 2)), 5.5, 1.8, spin_phase, paint.Color.rgba(205, 210, 230, 1.0));
+        ui.textCentered(buf, W, H, small, sb[0] + @divTrunc(sb[2] - 14, 2), sb_base, fx.sort_mode.label(), th.fg, .{ .max_w = sb[2] - 20 });
+        canvas.drawSpinner(@floatFromInt(sb[0] + sb[2] - 12), @floatFromInt(sb[1] + @divTrunc(sb[3], 2)), 5.5, 1.8, spin_phase, th.spinner);
     } else {
-        ui.textCentered(buf, W, H, small, sb[0] + @divTrunc(sb[2], 2), sb_base, fx.sort_mode.label(), if (fx.sort_mode == .name) ui.dim else ui.fg, .{ .max_w = sb[2] - 8 });
+        ui.textCentered(buf, W, H, small, sb[0] + @divTrunc(sb[2], 2), sb_base, fx.sort_mode.label(), if (fx.sort_mode == .name) th.dim else th.fg, .{ .max_w = sb[2] - 8 });
     }
 
     var cnt_buf: [48]u8 = undefined;
@@ -1147,7 +1138,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
     const cnt_w = ui.measure(small, .regular, cnt_txt);
     const cnt_x = sb[0] - 12 - cnt_w;
     if (cnt_x > hx + 40) {
-        _ = ui.text(buf, W, H, small, cnt_x, head_base, cnt_txt, ui.dim, .{});
+        _ = ui.text(buf, W, H, small, cnt_x, head_base, cnt_txt, th.dim, .{});
     }
     // Badge discreto «incompleto» in colore warn quando la cartella supera max_entries.
     var trunc_badge_x: i32 = if (cnt_x > hx + 40) cnt_x else sb[0];
@@ -1159,9 +1150,9 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const bx = trunc_badge_x - 10 - bw;
         const by = lay.yp + pad + @divTrunc(header_h - bh, 2);
         if (bx > hx + 48) {
-            canvas.fillRoundedRect(@floatFromInt(bx - 1), @floatFromInt(by - 1), @floatFromInt(bw + 2), @floatFromInt(bh + 2), 6.0, paint.Color.rgba(240, 179, 90, 0.55));
-            canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(by), @floatFromInt(bw), @floatFromInt(bh), 5.0, paint.Color.rgba(38, 28, 16, 0.85));
-            _ = ui.text(buf, W, H, small, bx + bpad_x, by + 2 + small.ascent, btxt, ui.warn, .{});
+            canvas.fillRoundedRect(@floatFromInt(bx - 1), @floatFromInt(by - 1), @floatFromInt(bw + 2), @floatFromInt(bh + 2), 6.0, th.warn_border);
+            canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(by), @floatFromInt(bw), @floatFromInt(bh), 5.0, th.warn_bg);
+            _ = ui.text(buf, W, H, small, bx + bpad_x, by + 2 + small.ascent, btxt, th.warn, .{});
             trunc_badge_x = bx;
         }
     }
@@ -1189,14 +1180,14 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
                     }
                     shown_parent = parent[@min(k + 1, parent.len)..];
                 }
-                pen += ui.text(buf, W, H, body, pen, head_base, lead, ui.faint, .{});
-                pen += ui.text(buf, W, H, body, pen, head_base, shown_parent, ui.faint, .{});
-                pen += ui.text(buf, W, H, body, pen, head_base, sep, ui.faint, .{});
+                pen += ui.text(buf, W, H, body, pen, head_base, lead, th.faint, .{});
+                pen += ui.text(buf, W, H, body, pen, head_base, shown_parent, th.faint, .{});
+                pen += ui.text(buf, W, H, body, pen, head_base, sep, th.faint, .{});
             }
         }
-        _ = ui.text(buf, W, H, body, pen, head_base, name_txt, ui.fg, .{ .style = .bold, .max_w = @max(room - (pen - hx), 12) });
+        _ = ui.text(buf, W, H, body, pen, head_base, name_txt, th.fg, .{ .style = .bold, .max_w = @max(room - (pen - hx), 12) });
     }
-    canvas.fillRoundedRect(@floatFromInt(lay.xp), @floatFromInt(lay.yp + pad + header_h - 1), @floatFromInt(lay.wp), 1.0, 0, ui.divider);
+    canvas.fillRoundedRect(@floatFromInt(lay.xp), @floatFromInt(lay.yp + pad + header_h - 1), @floatFromInt(lay.wp), 1.0, 0, th.divider);
 
     // ── Barra filtro rapido (`Ctrl+F` / `/`) ──────────────────────────────
     if (fx.filter_open) {
@@ -1204,8 +1195,8 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const fy0 = lay.filter_y;
         const fw = lay.wp - pad * 2;
         const fh: i32 = 34;
-        canvas.fillRoundedRect(@floatFromInt(fx0), @floatFromInt(fy0), @floatFromInt(fw), @floatFromInt(fh), @as(f32, @floatFromInt(fh)) / 2.0, ui.surface_hi);
-        ui.searchIcon(&canvas, @floatFromInt(fx0 + 20), @floatFromInt(fy0 + @divTrunc(fh, 2)), 15.0, paint.Color.rgba(ui.dim[0], ui.dim[1], ui.dim[2], 1.0));
+        canvas.fillRoundedRect(@floatFromInt(fx0), @floatFromInt(fy0), @floatFromInt(fw), @floatFromInt(fh), @as(f32, @floatFromInt(fh)) / 2.0, th.surface_hi);
+        ui.searchIcon(&canvas, @floatFromInt(fx0 + 20), @floatFromInt(fy0 + @divTrunc(fh, 2)), 15.0, paint.Color.rgba(th.dim[0], th.dim[1], th.dim[2], 1.0));
         const no_res = !fx.scanning and fx.filter_query.len > 0 and vis_n == 0;
         const tag_txt: []const u8 = if (no_res) "nessun risultato" else "";
         const tag_w: i32 = if (tag_txt.len > 0) ui.measure(small, .regular, tag_txt) + 16 else 0;
@@ -1213,8 +1204,8 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const in_max = @max(40, fw - 38 - 14 - tag_w);
         const in_base = fy0 + @divTrunc(fh - body_lh, 2) + body.ascent;
         if (fx.filter_query.len == 0) {
-            _ = ui.text(buf, W, H, body, in_x, in_base, "Filtra file…", ui.faint, .{ .max_w = in_max });
-            drawCaret(&canvas, in_x - 2, fy0, fh, ui.fg);
+            _ = ui.text(buf, W, H, body, in_x, in_base, "Filtra file…", th.faint, .{ .max_w = in_max });
+            drawCaret(&canvas, in_x - 2, fy0, fh, th.fg);
         } else {
             const q = &fx.filter_query;
             const caret_px = ui.measure(body, .regular, q.text()[0..q.cursor]);
@@ -1223,14 +1214,14 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
             if (q.selection()) |r| {
                 const x0 = @max(in_x, tx + ui.measure(body, .regular, q.text()[0..r.start]));
                 const x1 = @min(in_x + in_max, tx + ui.measure(body, .regular, q.text()[0..r.end]));
-                if (x1 > x0) canvas.fillRoundedRect(@floatFromInt(x0 - 1), @floatFromInt(fy0 + 7), @floatFromInt(x1 - x0 + 2), @floatFromInt(fh - 14), 3.0, paint.Color.rgba(122, 162, 255, 0.40));
+                if (x1 > x0) canvas.fillRoundedRect(@floatFromInt(x0 - 1), @floatFromInt(fy0 + 7), @floatFromInt(x1 - x0 + 2), @floatFromInt(fh - 14), 3.0, th.input_sel);
             }
-            _ = ui.text(buf, W, H, body, tx, in_base, q.text(), ui.fg, .{ .x_lo = in_x, .x_hi = in_x + in_max });
-            if (q.selection() == null) drawCaret(&canvas, tx + caret_px, fy0, fh, ui.fg);
+            _ = ui.text(buf, W, H, body, tx, in_base, q.text(), th.fg, .{ .x_lo = in_x, .x_hi = in_x + in_max });
+            if (q.selection() == null) drawCaret(&canvas, tx + caret_px, fy0, fh, th.fg);
         }
         if (tag_txt.len > 0) {
             const tbase = fy0 + @divTrunc(fh - small_lh, 2) + small.ascent;
-            _ = ui.text(buf, W, H, small, fx0 + fw - tag_w + 4, tbase, tag_txt, ui.warn, .{});
+            _ = ui.text(buf, W, H, small, fx0 + fw - tag_w + 4, tbase, tag_txt, th.warn, .{});
         }
     }
 
@@ -1238,14 +1229,14 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
     if (fx.err) |e| {
         const sy = lay.yp + pad + header_h + lay.filter_h;
         const sbase = sy + @divTrunc(status_h - small_lh, 2) + small.ascent;
-        _ = ui.text(buf, W, H, small, hx, sbase, e, ui.warn, .{ .max_w = lay.wp - pad * 2 });
+        _ = ui.text(buf, W, H, small, hx, sbase, e, th.warn, .{ .max_w = lay.wp - pad * 2 });
     }
 
     // Scansione asincrona in corso: spinner al centro senza congelare la finestra.
     if (fx.scanning) {
         const cx: f32 = @floatFromInt(lay.xp + @divTrunc(lay.wp, 2));
         const cy: f32 = @floatFromInt(lay.grid_y + 44);
-        canvas.drawSpinner(cx, cy, 14.0, 2.5, spin_phase, paint.Color.rgba(205, 210, 230, 1.0));
+        canvas.drawSpinner(cx, cy, 14.0, 2.5, spin_phase, th.spinner);
         return;
     }
 
@@ -1265,27 +1256,48 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const x = rc[0];
         const y = rc[1];
         const tw = lay.card_w;
-        const th = lay.thumb_h;
+        const th_h = lay.thumb_h;
         var ext_buf: [8]u8 = undefined;
+        const fkind = file_kind.Kind.ofEntry(e.name, e.is_dir);
+        const kind_c = fkind.color(th.accent_palette);
 
         if (e.is_dir) {
-            canvas.fillRoundedRect(@floatFromInt(x), @floatFromInt(y), @floatFromInt(tw), @floatFromInt(th), rad, ui.surface);
-            ui.folderIcon(&canvas, x, y, tw, th);
+            canvas.fillRoundedRect(@floatFromInt(x), @floatFromInt(y), @floatFromInt(tw), @floatFromInt(th_h), rad, th.surface);
+            ui.folderIcon(&canvas, x, y, tw, th_h, th);
         } else if (e.thumb_w != 0) {
             const ra = @as(f32, @floatFromInt(e.thumb_w)) / @as(f32, @floatFromInt(e.thumb_h));
-            const rt = @as(f32, @floatFromInt(tw)) / @as(f32, @floatFromInt(th));
+            const rt = @as(f32, @floatFromInt(tw)) / @as(f32, @floatFromInt(th_h));
             const fit: ui.Fit = if (@max(ra / rt, rt / ra) < 1.45) .cover else .contain;
-            ui.thumb(&canvas, buf, W, H, x, y, tw, th, e.thumb_rgba, e.thumb_w, e.thumb_h, rad, fit, ui.surface, clip);
+            ui.thumb(&canvas, buf, W, H, x, y, tw, th_h, e.thumb_rgba, e.thumb_w, e.thumb_h, rad, fit, th.surface, clip);
+            // File non-immagine con anteprima (video, PDF, 3D…): piccolo
+            // distintivo colorato di categoria in basso a destra, come in android_ui.
+            if (fkind != .image) {
+                const blab = fkind.badge();
+                const bw = ui.measure(small, .bold, blab) + 12;
+                const bh = small_lh + 6;
+                const bx = x + tw - bw - 6;
+                const by = y + th_h - bh - 6;
+                // Sopra la miniatura: sempre velo scuro con accento chiaro per leggibilità.
+                const over_c = ui_theme.colorToRgb3(fkind.color(zicro.theme.dark.accent));
+                canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(by), @floatFromInt(bw), @floatFromInt(bh), 5.0, paint.Color.rgba(0, 0, 0, 0.72));
+                _ = ui.text(buf, W, H, small, bx + 6, by + 3 + small.ascent, blab, over_c, .{ .style = .bold, .clip = clip });
+            }
         } else {
-            canvas.fillRoundedRect(@floatFromInt(x), @floatFromInt(y), @floatFromInt(tw), @floatFromInt(th), rad, ui.surface);
-            canvas.fillRoundedRect(@floatFromInt(x), @floatFromInt(y), @floatFromInt(tw), @floatFromInt(th), rad, kindColor(e.name));
-            const ext_txt = extUpper(&ext_buf, e.name);
-            ui.textCentered(buf, W, H, body, x + @divTrunc(tw, 2), y + @divTrunc(th - body_lh, 2) + body.ascent, ext_txt, ui.dim, .{ .style = .bold, .max_w = tw - 16, .clip = clip });
+            // Distintivo colorato per categoria di file (come in android_ui):
+            // tessera neutra + pastiglia tinta al 18% dell'accento con sigla in grassetto.
+            canvas.fillRoundedRect(@floatFromInt(x), @floatFromInt(y), @floatFromInt(tw), @floatFromInt(th_h), rad, th.surface);
+            const blab = fkind.badge();
+            const bw = @max(ui.measure(body, .bold, blab) + 22, @divTrunc(tw * 2, 5));
+            const bh = @max(body_lh + 14, @divTrunc(th_h * 3, 8));
+            const bx = x + @divTrunc(tw - bw, 2);
+            const by = y + @divTrunc(th_h - bh, 2);
+            canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(by), @floatFromInt(bw), @floatFromInt(bh), 8.0, zicro.theme.alpha(kind_c, 0.18));
+            ui.textCentered(buf, W, H, body, bx + @divTrunc(bw, 2), by + @divTrunc(bh - body_lh, 2) + body.ascent, blab, ui_theme.colorToRgb3(kind_c), .{ .style = .bold, .max_w = bw - 8, .clip = clip });
         }
-        if (@as(i32, @intCast(vi)) == fx.sel) ui.selectionRing(&canvas, x, y, tw, th, rad);
+        if (@as(i32, @intCast(vi)) == fx.sel) ui.selectionRing(&canvas, x, y, tw, th_h, rad, th);
 
-        const nbase = y + th + 9 + body.ascent;
-        _ = ui.text(buf, W, H, body, x + 2, nbase, e.name, ui.fg, .{ .max_w = tw - 4, .clip = clip });
+        const nbase = y + th_h + 9 + body.ascent;
+        _ = ui.text(buf, W, H, body, x + 2, nbase, e.name, th.fg, .{ .max_w = tw - 4, .clip = clip });
         var meta_buf: [48]u8 = undefined;
         const meta: []const u8 = if (e.is_dir) "Cartella" else blk: {
             var sz_buf: [24]u8 = undefined;
@@ -1295,7 +1307,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
             else
                 ext_txt;
         };
-        _ = ui.text(buf, W, H, small, x + 2, nbase - body.ascent + body_lh + 3 + small.ascent, meta, ui.dim, .{ .max_w = tw - 4, .clip = clip });
+        _ = ui.text(buf, W, H, small, x + 2, nbase - body.ascent + body_lh + 3 + small.ascent, meta, th.dim, .{ .max_w = tw - 4, .clip = clip });
     }
 
     canvas.clip = saved_clip;

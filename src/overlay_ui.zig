@@ -5,28 +5,15 @@
 
 const std = @import("std");
 const glyph = @import("glyph.zig");
+const ui_theme = @import("ui_theme.zig");
 const zicro = @import("zicro");
 const paint = zicro.paint;
 
-// ── Palette ──────────────────────────────────────────────────────────────────
-
-/// Fondo dei pannelli: copre tutta la finestra (il contenuto sotto distrae).
-pub const backdrop = paint.Color.rgba(11, 12, 17, 0.985);
-/// Superfici rialzate: campo di ricerca, segmenti, tessere senza miniatura.
-pub const surface = paint.Color.rgba(255, 255, 255, 0.06);
-pub const surface_hi = paint.Color.rgba(255, 255, 255, 0.11);
-pub const divider = paint.Color.rgba(255, 255, 255, 0.07);
-pub const accent = paint.Color.rgba(122, 162, 255, 1.0);
-pub const badge_bg = paint.Color.rgba(0, 0, 0, 0.66);
-
-pub const fg = [3]u8{ 236, 238, 244 };
-pub const dim = [3]u8{ 148, 154, 170 };
-pub const faint = [3]u8{ 104, 110, 126 };
-pub const warn = [3]u8{ 240, 170, 110 };
-pub const err = [3]u8{ 240, 120, 110 };
-pub const link = [3]u8{ 122, 162, 255 };
-/// Testo su accento (segmento attivo, badge "in coda").
-pub const on_accent = [3]u8{ 12, 16, 28 };
+// Colori sopra miniature foto/video (es. badge durata YouTube): restano fuori
+// da `ui_theme` perché poggiano su fotogrammi arbitrari e devono restare testo
+// chiaro su velo scuro in entrambi i temi.
+const media_badge_bg = paint.Color.rgba(0, 0, 0, 0.68);
+const media_badge_fg = [3]u8{ 238, 240, 246 };
 
 /// Corpi dei pannelli: testo (titoli, campo) e dettagli (metadati, badge).
 pub const Fonts = struct {
@@ -298,11 +285,12 @@ pub fn thumb(canvas: *paint.Canvas, buf: []u8, W: u32, H: u32, x: i32, y: i32, w
 // ── Pezzi ricorrenti ─────────────────────────────────────────────────────────
 
 /// Anello di selezione attorno a un riquadro (staccato di 3 px).
-pub fn selectionRing(canvas: *paint.Canvas, x: i32, y: i32, w: i32, h: i32, rad: f32) void {
-    canvas.strokeRoundedRect(@as(f32, @floatFromInt(x)) - 3.0, @as(f32, @floatFromInt(y)) - 3.0, @as(f32, @floatFromInt(w)) + 6.0, @as(f32, @floatFromInt(h)) + 6.0, rad + 3.0, 2.0, accent);
+pub fn selectionRing(canvas: *paint.Canvas, x: i32, y: i32, w: i32, h: i32, rad: f32, th: *const ui_theme.Theme) void {
+    canvas.strokeRoundedRect(@as(f32, @floatFromInt(x)) - 3.0, @as(f32, @floatFromInt(y)) - 3.0, @as(f32, @floatFromInt(w)) + 6.0, @as(f32, @floatFromInt(h)) + 6.0, rad + 3.0, 2.0, th.accent);
 }
 
-/// Badge scuro con testo piccolo, ancorato in basso a destra di `x1,y1`.
+/// Badge scuro con testo piccolo, ancorato in basso a destra di `x1,y1`
+/// (usato sopra le miniature foto/video: chiaro su velo scuro in entrambi i temi).
 pub fn badgeBR(canvas: *paint.Canvas, buf: []u8, W: u32, H: u32, f: *glyph.Raster, x1: i32, y1: i32, s: []const u8, clip: ClipY) void {
     const tw = measure(f, .regular, s);
     const lh = Fonts.lineH(f);
@@ -310,8 +298,8 @@ pub fn badgeBR(canvas: *paint.Canvas, buf: []u8, W: u32, H: u32, f: *glyph.Raste
     const bh = lh + 6;
     const bx = x1 - bw;
     const by = y1 - bh;
-    canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(by), @floatFromInt(bw), @floatFromInt(bh), 5.0, badge_bg);
-    _ = text(buf, W, H, f, bx + 6, by + 3 + f.ascent, s, fg, .{ .clip = clip });
+    canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(by), @floatFromInt(bw), @floatFromInt(bh), 5.0, media_badge_bg);
+    _ = text(buf, W, H, f, bx + 6, by + 3 + f.ascent, s, media_badge_fg, .{ .clip = clip });
 }
 
 /// Lente d'ingrandimento centrata in `cx,cy` (campo di ricerca).
@@ -325,17 +313,17 @@ pub fn searchIcon(canvas: *paint.Canvas, cx: f32, cy: f32, size: f32, color: pai
 }
 
 /// Cartella disegnata (linguetta + corpo) centrata nel riquadro.
-pub fn folderIcon(canvas: *paint.Canvas, x: i32, y: i32, w: i32, h: i32) void {
+pub fn folderIcon(canvas: *paint.Canvas, x: i32, y: i32, w: i32, h: i32, th: *const ui_theme.Theme) void {
     const fw: i32 = @min(@divTrunc(w * 2, 5), @divTrunc(h * 4, 5));
     const fh: i32 = @divTrunc(fw * 3, 4);
     const fx0 = x + @divTrunc(w - fw, 2);
     const fy0 = y + @divTrunc(h - fh, 2);
     const tab_h = @max(5, @divTrunc(fh, 6));
-    canvas.fillRoundedRect(@floatFromInt(fx0), @floatFromInt(fy0), @floatFromInt(@divTrunc(fw * 2, 5)), @floatFromInt(tab_h * 2), 4.0, paint.Color.rgba(214, 170, 92, 1.0));
-    canvas.fillRoundedRect(@floatFromInt(fx0), @floatFromInt(fy0 + tab_h), @floatFromInt(fw), @floatFromInt(fh - tab_h), 6.0, paint.Color.rgba(232, 188, 106, 1.0));
+    canvas.fillRoundedRect(@floatFromInt(fx0), @floatFromInt(fy0), @floatFromInt(@divTrunc(fw * 2, 5)), @floatFromInt(tab_h * 2), 4.0, th.folder_tab);
+    canvas.fillRoundedRect(@floatFromInt(fx0), @floatFromInt(fy0 + tab_h), @floatFromInt(fw), @floatFromInt(fh - tab_h), 6.0, th.folder_body);
 }
 
 /// Fondo pieno su tutto il frame.
-pub fn fillBackdrop(canvas: *paint.Canvas, W: u32, H: u32) void {
-    canvas.fillRoundedRect(0, 0, @floatFromInt(W), @floatFromInt(H), 0, backdrop);
+pub fn fillBackdrop(canvas: *paint.Canvas, W: u32, H: u32, th: *const ui_theme.Theme) void {
+    canvas.fillRoundedRect(0, 0, @floatFromInt(W), @floatFromInt(H), 0, th.backdrop);
 }

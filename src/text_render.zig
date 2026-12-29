@@ -12,6 +12,7 @@ const glyph = @import("glyph.zig");
 const md_layout = @import("md_layout.zig");
 const highlight = @import("highlight.zig");
 const doc_search = @import("doc_search.zig");
+const ui_theme = @import("ui_theme.zig");
 const zpaint = @import("zicro").paint;
 const Rgb = glyph.Rgb;
 
@@ -32,47 +33,52 @@ const table_sample_rows: usize = 2000;
 const pad_x: i32 = 6;
 const pad_y: i32 = 6;
 
-// Palette: primo piano allineato a viewer (funzione `harmonize`); lo sfondo
-// resta #080810 perché il compositore della GUI lo rende trasparente (effetto
-// vetro della finestra, vedi composeFrame) — sotto vetro il valore non si vede.
-const bg = Rgb.fromHex("#080810"); // key di trasparenza del compositore (8,8,16)
-const fg = Rgb.fromHex("#cdcdcd"); // corpo del testo (viewer: ~gray 205)
-const c_line_no = Rgb.fromHex("#7c829c"); // numeri di riga (editor IDE: muted slate blue-gray)
-const c_keyword = Rgb.fromHex("#96aaeb"); // keyword (viewer: rgb 150,170,235)
-const c_string = Rgb.fromHex("#9ebc96"); // stringhe (viewer: rgb 158,188,150)
-const c_comment = Rgb.fromHex("#707070"); // commenti (viewer: gray 112)
-const c_md_code = Rgb.fromHex("#9ece6a"); // codice inline/blocchi markdown
-const c_md_link = Rgb.fromHex("#7aa2f7"); // link markdown
+/// Chiave di trasparenza del compositore (`composeTextFrame` / viewport sul
+/// vetro): NON è un colore del tema (resta `#080810` in entrambi i temi e non va
+/// mai usata come colore di sfondo opaco).
+pub const transparency_key = Rgb.fromHex("#080810");
 
-// Griglia tabellare (parità viewer). Lo sfondo è OPACO e diverso dalla key di
-// trasparenza (#080810), così il compositore della GUI NON lo rende trasparente
-// → tabella leggibile su vetro scuro invece che sul wallpaper.
-// Palette grigio-neutra allineata al viewer di riferimento (egui): sfondo
-// extreme #101115, accent blu #6286F8. Rimosso il tinto viola precedente.
-const table_bg = Rgb.fromHex("#101116"); // sfondo opaco scuro (righe pari)
-const table_zebra = Rgb.fromHex("#16171d"); // righe dispari (striping a zebra)
-const table_header_bg = Rgb.fromHex("#21232f"); // barra d'intestazione (neutra, hint blu)
-const c_th = Rgb.fromHex("#e6e9f2"); // intestazioni colonna (bold)
-const c_gutter = Rgb.fromHex("#676873"); // numeri di riga nel gutter
-const c_grid = Rgb.fromHex("#2b2c34"); // linee della griglia (│ ─ ┼)
+/// Ruolo semantico di un tratto di testo: separa l'analisi/evidenziazione dalla
+/// palette così schermo (scuro/chiaro) e stampa su carta (`printColor`) lavorano
+/// sul ruolo e mai sul confronto RGB (#86).
+pub const TextRole = enum {
+    fg,
+    line_no,
+    keyword,
+    string,
+    comment,
+    md_code,
+    md_link,
+    table_th,
+    table_gutter,
+    table_grid,
+};
 
-// Barra delle linguette (workbook multi-foglio). La tab attiva "aggancia" lo
-// sfondo del foglio (table_bg) con una barretta accent in cima; le inattive
-// restano sul fondo scuro della barra.
+fn roleColor(th: *const ui_theme.Theme, role: TextRole) Rgb {
+    return switch (role) {
+        .fg => th.doc_fg,
+        .line_no => th.doc_line_no,
+        .keyword => th.doc_keyword,
+        .string => th.doc_string,
+        .comment => th.doc_comment,
+        .md_code => th.doc_md_code,
+        .md_link => th.doc_md_link,
+        .table_th => th.table_th,
+        .table_gutter => th.table_gutter,
+        .table_grid => th.table_grid,
+    };
+}
+
+// Barra delle linguette (workbook multi-foglio).
 const tab_bar_h: i32 = 30; // altezza barra linguette (px)
 const tab_pad_x: i32 = 16; // padding orizzontale dentro la linguetta
-const c_tab_bar_bg = Rgb.fromHex("#191b24"); // fondo barra / linguette inattive
-const c_tab_active_bg = table_bg; // linguetta attiva = sfondo del foglio
-const c_tab_accent = Rgb.fromHex("#6286f8"); // barretta accent della tab attiva
-const c_tab_text = Rgb.fromHex("#8a8c99"); // testo linguette inattive
-const c_tab_text_active = Rgb.fromHex("#e6e9f2"); // testo linguetta attiva
 
 /// Parametri di resa: larghezza in pixel dell'immagine prodotta (idealmente la
-/// larghezza della finestra) e corpo del carattere (scalato dallo zoom del
-/// chiamante). L'altezza è determinata dal contenuto.
+/// larghezza della finestra), corpo del carattere e tema attivo.
 pub const RenderOpts = struct {
     width: usize = 1024,
     pointsize: usize = 15,
+    theme: *const ui_theme.Theme = &ui_theme.dark,
 };
 
 /// Oltre questa dimensione il file è mostrato in modalità plain (niente numeri
@@ -105,10 +111,10 @@ fn docTextPx(pointsize: usize) f32 {
     return doc_body_px_1x * (@as(f32, @floatFromInt(pointsize)) / 15.0);
 }
 
-/// Un tratto di testo omogeneo (stesso colore e stile) su una riga visiva.
+/// Un tratto di testo omogeneo (stesso ruolo semantico e stile) su una riga visiva.
 const Run = struct {
     text: []const u8,
-    color: Rgb,
+    role: TextRole,
     style: glyph.Style = .regular,
 };
 
@@ -136,7 +142,7 @@ pub fn render(gpa: std.mem.Allocator, io: std.Io, decoded: *const decoder_mod.De
     var rows: std.ArrayList(Row) = .empty;
     _ = try buildRows(arena, &rows, null, &raster, decoded, name, opts);
 
-    return paint(gpa, &raster, rows.items, name, opts, bg);
+    return paint(gpa, &raster, rows.items, name, opts, transparency_key);
 }
 
 /// Metriche della griglia monospazio dell'ultima rasterizzazione, per mappare
@@ -379,13 +385,13 @@ fn layoutTableDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, c: decoder_
 /// che intersecano il viewport. `off_y`/`x_src`/`x_dst` vengono da
 /// `compose.textBlitGeom` — la stessa geometria di selezione e hit-test, così i
 /// tre non possono divergere. Costo per frame: O(glifi visibili).
-pub fn paintDocViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32) !void {
+pub fn paintDocViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, th: *const ui_theme.Theme) !void {
     // Fondo: key trasparente ovunque (margini oltre il documento = vetro). Il
     // buffer è allineato a 4 (composited_rgba), quindi si riempie a word: un
     // `@memset` u32 al posto del loop scalare byte-per-byte. Byte order R,G,B,A
     // → in little-endian la word è r | g<<8 | b<<16 | 0<<24.
     {
-        const key: u32 = @as(u32, bg.r) | (@as(u32, bg.g) << 8) | (@as(u32, bg.b) << 16);
+        const key: u32 = @as(u32, transparency_key.r) | (@as(u32, transparency_key.g) << 8) | (@as(u32, transparency_key.b) << 16);
         const words: []u32 = @as([*]u32, @ptrCast(@alignCast(buf.ptr)))[0 .. @as(usize, W) * H];
         @memset(words, key);
     }
@@ -402,8 +408,8 @@ pub fn paintDocViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x
         const gutter_px: i32 = pad_x + @as(i32, @intCast(dl.gutter_cols)) * advance - @divTrunc(advance, 2);
         const gx_end = std.math.clamp(gutter_px + dx, 0, Wi);
         if (gx_end > 0) {
-            const g_bg = Rgb.fromHex("#12131a"); // sfondo scuro neutro del gutter
-            const border_col = Rgb.fromHex("#262836"); // separatore verticale sottile
+            const g_bg = th.doc_gutter_bg;
+            const border_col = th.doc_gutter_border;
             // Riempimento a word u32 per riga (memset), non 4 byte per pixel: il
             // gutter viene ridipinto a ogni frame di scroll su tutta l'altezza.
             const bg_w: u32 = @as(u32, g_bg.r) | (@as(u32, g_bg.g) << 8) | (@as(u32, g_bg.b) << 16) | (0xFF << 24);
@@ -422,7 +428,7 @@ pub fn paintDocViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x
 
     // Prima riga che interseca il viewport (le righe partono a pad_y + r*line_h).
     const first: usize = if (off_y_i > pad_y) @intCast(@divTrunc(off_y_i - pad_y, line_h)) else 0;
-    const g_bg = Rgb.fromHex("#12131a");
+    const g_bg = th.doc_gutter_bg;
     var r: usize = first;
     while (r < dl.rows.len) : (r += 1) {
         const y_doc: i32 = pad_y + @as(i32, @intCast(r)) * line_h;
@@ -431,7 +437,11 @@ pub fn paintDocViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x
         var col: i32 = 0;
         run_loop: for (dl.rows[r], 0..) |run, run_idx| {
             const is_gutter_run = dl.gutter_cols > 0 and run_idx == 0;
-            const lut = glyph.RunLut.init(if (is_gutter_run) g_bg else bg, run.color, is_gutter_run);
+            const run_col = roleColor(th, run.role);
+            const lut = if (is_gutter_run)
+                glyph.RunLut.init(g_bg, run_col, true)
+            else
+                glyph.RunLut.initGlass(transparency_key, th.doc_aa_bg, run_col);
             var i: usize = 0;
             while (i < run.text.len) {
                 const seq = std.unicode.utf8ByteSequenceLength(run.text[i]) catch 1;
@@ -442,7 +452,7 @@ pub fn paintDocViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x
                 i = end;
                 if (pen_x >= Wi) break :run_loop; // resto della riga fuori a destra
                 if (pen_x + advance < 0) continue; // ancora fuori a sinistra
-                try drawCodepointRgba(dl.raster, buf, Wi, Hi, pen_x, baseline, run.style, cp, run.color, &lut);
+                try drawCodepointRgba(dl.raster, buf, Wi, Hi, pen_x, baseline, run.style, cp, run_col, &lut);
             }
         }
     }
@@ -455,7 +465,7 @@ pub fn paintDocViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x
 /// `rgbToRgba`. `off_y`/`x_src`/`x_dst` vengono da `compose.textBlitGeom`, la
 /// stessa geometria di selezione, evidenziazione riga e hit-test: la riga r sta
 /// a y = pad_y + (1 + r) * row_h nello spazio LOGICO, come nella vecchia bitmap.
-pub fn paintTableViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, header_band: u32) !void {
+pub fn paintTableViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, header_band: u32, th: *const ui_theme.Theme) !void {
     if (dl.table == null) return;
     const tl = &dl.table.?;
     const raster = dl.raster;
@@ -494,19 +504,19 @@ pub fn paintTableViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32,
         if (cx1 <= cx0) continue;
         const sy: i32 = if (py < hb) py else py + off_i;
         if (sy < 0 or sy >= src_h) continue;
-        @memset(row[@intCast(cx0)..@intCast(cx1)], tableRowBgWord(sy, row_h, n_visual, tl.col_w.len == 0));
+        @memset(row[@intCast(cx0)..@intCast(cx1)], tableRowBgWord(sy, row_h, n_visual, tl.col_w.len == 0, th));
     }
 
     // Tabella senza colonne: solo la scritta segnaposto.
     if (tl.col_w.len == 0) {
-        const lut = glyph.RunLut.init(table_bg, fg, true);
-        try drawTextRgbaClip(raster, buf, Wi, cx0, cx1, 0, Hi, pad_x + dx, pad_y + raster.ascent, .regular, "(tabella vuota)", fg, Wi, &lut);
+        const lut = glyph.RunLut.init(th.table_bg, th.doc_fg, true);
+        try drawTextRgbaClip(raster, buf, Wi, cx0, cx1, 0, Hi, pad_x + dx, pad_y + raster.ascent, .regular, "(tabella vuota)", th.doc_fg, Wi, &lut);
         return;
     }
 
     // 2) Gridline verticali ai confini di colonna (1 px, colore della griglia).
     {
-        const grid_w = opaqueWord(c_grid);
+        const grid_w = opaqueWord(th.table_grid);
         var gx: i32 = pad_x + tl.gutter_w;
         var bi: usize = 0;
         while (true) {
@@ -534,25 +544,25 @@ pub fn paintTableViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32,
     while (line < n_visual) : (line += 1) {
         const y_doc = pad_y + line * row_h;
         if (y_doc - off_i >= Hi) break;
-        try paintTableLine(tl, raster, buf, Wi, dx, cx0, cx1, hb, Hi, line, y_doc + text_dy - off_i);
+        try paintTableLine(tl, raster, buf, Wi, dx, cx0, cx1, hb, Hi, line, y_doc + text_dy - off_i, th);
     }
     // 4) Header ancorato: ridisegnato non scrollato dentro la sola banda in alto.
     if (hb > 0) {
-        try paintTableLine(tl, raster, buf, Wi, dx, cx0, cx1, 0, hb, 0, pad_y + text_dy);
+        try paintTableLine(tl, raster, buf, Wi, dx, cx0, cx1, 0, hb, 0, pad_y + text_dy, th);
     }
 }
 
 /// Colore di fondo (word RGBA opaca) della riga di pixel LOGICA `sy`: barra
 /// d'intestazione, sua sottolineatura, zebra delle righe dispari o fondo pieno.
-fn tableRowBgWord(sy: i32, row_h: i32, n_visual: i32, empty: bool) u32 {
-    if (empty) return opaqueWord(table_bg);
+fn tableRowBgWord(sy: i32, row_h: i32, n_visual: i32, empty: bool, th: *const ui_theme.Theme) u32 {
+    if (empty) return opaqueWord(th.table_bg);
     const body_bot = pad_y + n_visual * row_h;
-    if (sy < pad_y or sy >= body_bot) return opaqueWord(table_bg);
-    if (sy == pad_y + row_h - 1) return opaqueWord(c_grid); // sottolineatura header
+    if (sy < pad_y or sy >= body_bot) return opaqueWord(th.table_bg);
+    if (sy == pad_y + row_h - 1) return opaqueWord(th.table_grid); // sottolineatura header
     const line = @divTrunc(sy - pad_y, row_h);
-    if (line == 0) return opaqueWord(table_header_bg);
+    if (line == 0) return opaqueWord(th.table_header_bg);
     const ri = line - 1;
-    return opaqueWord(if (@mod(ri, 2) == 1) table_zebra else table_bg);
+    return opaqueWord(if (@mod(ri, 2) == 1) th.table_zebra else th.table_bg);
 }
 
 /// Word RGBA opaca (byte order R,G,B,A → little-endian r | g<<8 | b<<16 | ff<<24).
@@ -562,31 +572,31 @@ inline fn opaqueWord(color: Rgb) u32 {
 
 /// Testo di una linea visiva della tabella (0 = header, n = riga dati n-1):
 /// numero di riga nel gutter + celle, clippato al rettangolo del viewport.
-fn paintTableLine(tl: *const TableLayout, raster: *glyph.Raster, buf: []u8, Wi: i32, dx: i32, cx0: i32, cx1: i32, cy0: i32, cy1: i32, line: i32, base: i32) !void {
+fn paintTableLine(tl: *const TableLayout, raster: *glyph.Raster, buf: []u8, Wi: i32, dx: i32, cx0: i32, cx1: i32, cy0: i32, cy1: i32, line: i32, base: i32, th: *const ui_theme.Theme) !void {
     const is_header = line == 0;
-    const row_bg = if (is_header) table_header_bg else if (@mod(line - 1, 2) == 1) table_zebra else table_bg;
-    const gutter_lut = glyph.RunLut.init(row_bg, c_gutter, true);
+    const row_bg = if (is_header) th.table_header_bg else if (@mod(line - 1, 2) == 1) th.table_zebra else th.table_bg;
+    const gutter_lut = glyph.RunLut.init(row_bg, th.table_gutter, true);
     var nb: [24]u8 = undefined;
     const gtext: []const u8 = if (is_header) "#" else (std.fmt.bufPrint(&nb, "{d}", .{line}) catch "");
-    try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, pad_x, tl.gutter_w, base, if (is_header) .bold else .regular, gtext, c_gutter, true, &gutter_lut);
+    try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, pad_x, tl.gutter_w, base, if (is_header) .bold else .regular, gtext, th.table_gutter, true, &gutter_lut);
 
     var x: i32 = pad_x + tl.gutter_w;
     if (is_header) {
-        const th_lut = glyph.RunLut.init(row_bg, c_th, true);
+        const th_lut = glyph.RunLut.init(row_bg, th.table_th, true);
         for (tl.col_w, 0..) |wd, i| {
             if (x + dx >= cx1) break; // resto della riga fuori a destra
             const cell = if (i < tl.csv.headers.len) tl.csv.headers[i] else "";
-            try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, x, wd, base, .bold, cell, c_th, false, &th_lut);
+            try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, x, wd, base, .bold, cell, th.table_th, false, &th_lut);
             x += wd;
         }
         return;
     }
-    const fg_lut = glyph.RunLut.init(row_bg, fg, true);
+    const fg_lut = glyph.RunLut.init(row_bg, th.doc_fg, true);
     const row = tl.csv.rows[@intCast(line - 1)];
     for (tl.col_w, 0..) |wd, i| {
         if (x + dx >= cx1) break;
         const cell = if (i < row.len) row[i] else "";
-        try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, x, wd, base, .regular, cell, fg, tl.numeric[i], &fg_lut);
+        try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, x, wd, base, .regular, cell, th.doc_fg, tl.numeric[i], &fg_lut);
         x += wd;
     }
 }
@@ -679,7 +689,7 @@ fn drawCodepointRgba(raster: *glyph.Raster, buf: []u8, buf_w: i32, buf_h: i32, p
             } else {
                 const idx = widx * 4;
                 glyph.blend(buf[idx .. idx + 3], color, cov);
-                if (!(buf[idx] == bg.r and buf[idx + 1] == bg.g and buf[idx + 2] == bg.b)) buf[idx + 3] = 255;
+                if (!(buf[idx] == transparency_key.r and buf[idx + 1] == transparency_key.g and buf[idx + 2] == transparency_key.b)) buf[idx + 3] = 255;
             }
         }
     }
@@ -739,11 +749,11 @@ pub const TextMesh = struct {
     }
 };
 
-/// Colore di sfondo del documento come clear color RGBA normalizzato.
+/// Colore di sfondo del documento come clear color RGBA normalizzato (key `#080810`).
 pub const clear_bg = [4]f32{
-    @as(f32, @floatFromInt(bg.r)) / 255.0,
-    @as(f32, @floatFromInt(bg.g)) / 255.0,
-    @as(f32, @floatFromInt(bg.b)) / 255.0,
+    @as(f32, @floatFromInt(transparency_key.r)) / 255.0,
+    @as(f32, @floatFromInt(transparency_key.g)) / 255.0,
+    @as(f32, @floatFromInt(transparency_key.b)) / 255.0,
     1.0,
 };
 
@@ -793,9 +803,10 @@ pub fn buildTextMesh(gpa: std.mem.Allocator, decoded: *const decoder_mod.Decoded
         const baseline = pad_y + @as(i32, @intCast(r)) * line_h + raster.ascent;
         var col: i32 = 0;
         for (row) |run| {
-            const cr: f32 = @as(f32, @floatFromInt(run.color.r)) / 255.0;
-            const cg: f32 = @as(f32, @floatFromInt(run.color.g)) / 255.0;
-            const cb: f32 = @as(f32, @floatFromInt(run.color.b)) / 255.0;
+            const rc = roleColor(opts.theme, run.role);
+            const cr: f32 = @as(f32, @floatFromInt(rc.r)) / 255.0;
+            const cg: f32 = @as(f32, @floatFromInt(rc.g)) / 255.0;
+            const cb: f32 = @as(f32, @floatFromInt(rc.b)) / 255.0;
             var i: usize = 0;
             while (i < run.text.len) {
                 const seq = std.unicode.utf8ByteSequenceLength(run.text[i]) catch 1;
@@ -855,13 +866,14 @@ fn paint(gpa: std.mem.Allocator, raster: *glyph.Raster, rows: []const Row, name:
         const baseline = pad_y + @as(i32, @intCast(r)) * line_h + raster.ascent;
         var col: i32 = 0;
         for (row) |run| {
+            const run_col = roleColor(opts.theme, run.role);
             var i: usize = 0;
             while (i < run.text.len) {
                 const seq = std.unicode.utf8ByteSequenceLength(run.text[i]) catch 1;
                 const end = @min(i + seq, run.text.len);
                 const cp: u32 = utf8_lossy.decode(run.text[i..end]) orelse run.text[i];
                 const pen_x = pad_x + col * advance;
-                try raster.drawCodepoint(pixels, w_i, h_i, pen_x, baseline, run.style, cp, run.color);
+                try raster.drawCodepoint(pixels, w_i, h_i, pen_x, baseline, run.style, cp, run_col);
                 col += 1;
                 i = end;
             }
@@ -1052,6 +1064,7 @@ pub fn tableNaturalSize(gpa: std.mem.Allocator, c: decoder_mod.CsvData, opts: Re
 /// `raster` è il Raster sans già inizializzato dal chiamante (così chi ha già
 /// letto le metriche non paga un secondo parse del TTF).
 fn paintTable(gpa: std.mem.Allocator, raster: *glyph.Raster, c: decoder_mod.CsvData, opts: RenderOpts) !decoder_mod.ImageData {
+    const th = opts.theme;
     const ascent = raster.ascent;
     const row_h: i32 = raster.lineHeight() + row_extra;
     const ncols = c.headers.len;
@@ -1061,8 +1074,8 @@ fn paintTable(gpa: std.mem.Allocator, raster: *glyph.Raster, c: decoder_mod.CsvD
         const height: usize = @intCast(2 * pad_y + row_h);
         const pixels = try gpa.alignedAlloc(u8, .@"4", width * height * 4);
         errdefer gpa.free(pixels);
-        fillBackground(pixels, table_bg);
-        try drawText(raster, pixels, @intCast(width), @intCast(height), pad_x, pad_y + ascent, .regular, "(tabella vuota)", fg, @intCast(width));
+        fillBackground(pixels, th.table_bg);
+        try drawText(raster, pixels, @intCast(width), @intCast(height), pad_x, pad_y + ascent, .regular, "(tabella vuota)", th.doc_fg, @intCast(width));
         return .{ .width = width, .height = height, .pixels = pixels, .name = try gpa.dupe(u8, "table") };
     }
 
@@ -1084,35 +1097,35 @@ fn paintTable(gpa: std.mem.Allocator, raster: *glyph.Raster, c: decoder_mod.CsvD
 
     const pixels = try gpa.alignedAlloc(u8, .@"4", width * height * 4);
     errdefer gpa.free(pixels);
-    fillBackground(pixels, table_bg);
+    fillBackground(pixels, th.table_bg);
 
     // Barra d'intestazione (piena, tutta larghezza) e righe a zebra.
-    fillRect(pixels, width, height, 0, pad_y, w_i, pad_y + row_h, table_header_bg);
+    fillRect(pixels, width, height, 0, pad_y, w_i, pad_y + row_h, th.table_header_bg);
     for (c.rows, 0..) |_, ri| {
         if (ri % 2 == 1) {
             const yt = pad_y + (1 + @as(i32, @intCast(ri))) * row_h;
-            fillRect(pixels, width, height, 0, yt, w_i, yt + row_h, table_zebra);
+            fillRect(pixels, width, height, 0, yt, w_i, yt + row_h, th.table_zebra);
         }
     }
 
     // Gridline verticali ai confini di colonna + sottolineatura header.
     var gx: i32 = pad_x + gutter_w;
-    fillRect(pixels, width, height, gx - 1, pad_y, gx, pad_y + n_visual * row_h, c_grid);
+    fillRect(pixels, width, height, gx - 1, pad_y, gx, pad_y + n_visual * row_h, th.table_grid);
     for (col_w) |wd| {
         gx += wd;
-        fillRect(pixels, width, height, gx - 1, pad_y, gx, pad_y + n_visual * row_h, c_grid);
+        fillRect(pixels, width, height, gx - 1, pad_y, gx, pad_y + n_visual * row_h, th.table_grid);
     }
-    fillRect(pixels, width, height, 0, pad_y + row_h - 1, w_i, pad_y + row_h, c_grid);
+    fillRect(pixels, width, height, 0, pad_y + row_h - 1, w_i, pad_y + row_h, th.table_grid);
 
     // Testo: intestazione (grassetto) + righe dati (numeri di riga nel gutter).
     const text_dy = @divTrunc(row_extra, 2) + ascent;
     // Header.
     {
         const base = pad_y + text_dy;
-        try drawCellText(raster, pixels, w_i, h_i, pad_x, gutter_w, base, .bold, "#", c_gutter, true);
+        try drawCellText(raster, pixels, w_i, h_i, pad_x, gutter_w, base, .bold, "#", th.table_gutter, true);
         var x = pad_x + gutter_w;
         for (c.headers, 0..) |hh, i| {
-            try drawCellText(raster, pixels, w_i, h_i, x, col_w[i], base, .bold, hh, c_th, false);
+            try drawCellText(raster, pixels, w_i, h_i, x, col_w[i], base, .bold, hh, th.table_th, false);
             x += col_w[i];
         }
     }
@@ -1121,11 +1134,11 @@ fn paintTable(gpa: std.mem.Allocator, raster: *glyph.Raster, c: decoder_mod.CsvD
         const base = pad_y + (1 + @as(i32, @intCast(ri))) * row_h + text_dy;
         var nb: [24]u8 = undefined;
         const num = std.fmt.bufPrint(&nb, "{d}", .{ri + 1}) catch "";
-        try drawCellText(raster, pixels, w_i, h_i, pad_x, gutter_w, base, .regular, num, c_gutter, true);
+        try drawCellText(raster, pixels, w_i, h_i, pad_x, gutter_w, base, .regular, num, th.table_gutter, true);
         var x = pad_x + gutter_w;
         for (col_w, 0..) |wd, i| {
             const cell = if (i < row.len) row[i] else "";
-            try drawCellText(raster, pixels, w_i, h_i, x, wd, base, .regular, cell, fg, numeric[i]);
+            try drawCellText(raster, pixels, w_i, h_i, x, wd, base, .regular, cell, th.doc_fg, numeric[i]);
             x += wd;
         }
     }
@@ -1138,7 +1151,7 @@ fn paintTable(gpa: std.mem.Allocator, raster: *glyph.Raster, c: decoder_mod.CsvD
 /// grassetto). Riempie `bounds_out[i]` col bordo destro X della linguetta i (per
 /// l'hit-test dei click), fino a `bounds_out.len` linguette. Immagine RGB alta
 /// `tab_bar_h` × `width`.
-pub fn renderTabBar(gpa: std.mem.Allocator, cache: *glyph.RasterCache, sheets: []const decoder_mod.Sheet, active: usize, width: u32, bounds_out: []u32) !decoder_mod.ImageData {
+pub fn renderTabBar(gpa: std.mem.Allocator, cache: *glyph.RasterCache, sheets: []const decoder_mod.Sheet, active: usize, width: u32, bounds_out: []u32, th: *const ui_theme.Theme) !decoder_mod.ImageData {
     const raster = try cache.get(gpa, pxHeight(14), .sans);
 
     const h_i: i32 = tab_bar_h;
@@ -1148,7 +1161,7 @@ pub fn renderTabBar(gpa: std.mem.Allocator, cache: *glyph.RasterCache, sheets: [
 
     const pixels = try gpa.alignedAlloc(u8, .@"4", w * h * 4);
     errdefer gpa.free(pixels);
-    fillBackground(pixels, c_tab_bar_bg);
+    fillBackground(pixels, th.tab_bar_bg);
 
     const base = @divTrunc(tab_bar_h - raster.lineHeight(), 2) + raster.ascent;
     var x: i32 = 0;
@@ -1157,13 +1170,13 @@ pub fn renderTabBar(gpa: std.mem.Allocator, cache: *glyph.RasterCache, sheets: [
         const tw = try measureText(raster, if (i == active) .bold else .regular, s.name);
         const x_end = @min(x + tw + 2 * tab_pad_x, w_i);
         if (i == active) {
-            fillRect(pixels, w, h, x, 0, x_end, h_i, c_tab_active_bg);
+            fillRect(pixels, w, h, x, 0, x_end, h_i, th.tab_active_bg);
             // Barretta accent in cima alla linguetta attiva.
-            fillRect(pixels, w, h, x, 0, x_end, 2, c_tab_accent);
+            fillRect(pixels, w, h, x, 0, x_end, 2, th.tab_accent);
         }
         // Separatore verticale a destra della linguetta.
-        fillRect(pixels, w, h, x_end - 1, 0, x_end, h_i, c_grid);
-        const col = if (i == active) c_tab_text_active else c_tab_text;
+        fillRect(pixels, w, h, x_end - 1, 0, x_end, h_i, th.table_grid);
+        const col = if (i == active) th.tab_text_active else th.tab_text;
         try drawText(raster, pixels, w_i, h_i, x + tab_pad_x, base, if (i == active) .bold else .regular, s.name, col, x_end - tab_pad_x / 2);
         if (i < bounds_out.len) bounds_out[i] = @intCast(@max(x_end, 0));
         x = x_end;
@@ -1257,12 +1270,12 @@ fn layoutCode(arena: std.mem.Allocator, rows: *std.ArrayList(Row), row_spans: ?*
                     gnum_block[(line_no - 1) * gutter_cols ..][0..gutter_cols]
                 else
                     blank;
-                try run_list.append(arena, .{ .text = g, .color = c_line_no });
+                try run_list.append(arena, .{ .text = g, .role = .line_no });
             }
             if (lang) |l| {
                 try tokenize(arena, &run_list, chunk, l);
             } else if (chunk.len > 0) {
-                try run_list.append(arena, .{ .text = chunk, .color = fg });
+                try run_list.append(arena, .{ .text = chunk, .role = .fg });
             }
             try rows.append(arena, try run_list.toOwnedSlice(arena));
 
@@ -1323,15 +1336,15 @@ fn blankGutter(arena: std.mem.Allocator, cols: usize) ![]u8 {
     return buf;
 }
 
-/// Evidenziazione di un pezzo di riga (`highlight`) tradotta nei colori a schermo:
+/// Evidenziazione di un pezzo di riga (`highlight`) tradotta in ruoli semantici:
 /// parole chiave in grassetto. I run puntano dentro `chunk`.
 fn tokenize(arena: std.mem.Allocator, runs: *std.ArrayList(Run), chunk: []const u8, lang: highlight.Lang) !void {
     var it = highlight.iterate(chunk, lang);
     while (it.next()) |x| try runs.append(arena, switch (x.role) {
-        .plain => .{ .text = x.text, .color = fg },
-        .keyword => .{ .text = x.text, .color = c_keyword, .style = .bold },
-        .string => .{ .text = x.text, .color = c_string },
-        .comment => .{ .text = x.text, .color = c_comment },
+        .plain => .{ .text = x.text, .role = .fg },
+        .keyword => .{ .text = x.text, .role = .keyword, .style = .bold },
+        .string => .{ .text = x.text, .role = .string },
+        .comment => .{ .text = x.text, .role = .comment },
     });
 }
 
@@ -1355,7 +1368,7 @@ fn layoutMarkdown(arena: std.mem.Allocator, rows: *std.ArrayList(Row), raster: *
             continue;
         }
         if (in_fence) {
-            try line_runs.append(arena, .{ .text = try arena.dupe(u8, line), .color = c_md_code });
+            try line_runs.append(arena, .{ .text = try arena.dupe(u8, line), .role = .md_code });
             try wrapRuns(arena, rows, line_runs.items, total_cols);
             continue;
         }
@@ -1364,7 +1377,7 @@ fn layoutMarkdown(arena: std.mem.Allocator, rows: *std.ArrayList(Row), raster: *
         var level: usize = 0;
         while (level < trimmed.len and level < 4 and trimmed[level] == '#') level += 1;
         if (level > 0 and level < trimmed.len and trimmed[level] == ' ') {
-            try mdInline(arena, &line_runs, trimmed[level + 1 ..], .bold, fg);
+            try mdInline(arena, &line_runs, trimmed[level + 1 ..], .bold, .fg);
             try wrapRuns(arena, rows, line_runs.items, total_cols);
             continue;
         }
@@ -1372,26 +1385,26 @@ fn layoutMarkdown(arena: std.mem.Allocator, rows: *std.ArrayList(Row), raster: *
         // Liste puntate, conservando l'indentazione.
         if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ")) {
             const indent = try blankGutter(arena, line.len - trimmed.len);
-            try line_runs.append(arena, .{ .text = indent, .color = fg });
-            try line_runs.append(arena, .{ .text = "• ", .color = fg });
-            try mdInline(arena, &line_runs, trimmed[2..], .regular, fg);
+            try line_runs.append(arena, .{ .text = indent, .role = .fg });
+            try line_runs.append(arena, .{ .text = "• ", .role = .fg });
+            try mdInline(arena, &line_runs, trimmed[2..], .regular, .fg);
             try wrapRuns(arena, rows, line_runs.items, total_cols);
             continue;
         }
 
-        try mdInline(arena, &line_runs, line, .regular, fg);
+        try mdInline(arena, &line_runs, line, .regular, .fg);
         try wrapRuns(arena, rows, line_runs.items, total_cols);
     }
 }
 
 /// Analizza lo stile inline (`codice`, **grassetto**, *corsivo*, [testo](url)) e
 /// accoda run. `base_style` è lo stile di fondo (grassetto per gli header).
-fn mdInline(arena: std.mem.Allocator, runs: *std.ArrayList(Run), text: []const u8, base_style: glyph.Style, base_color: Rgb) !void {
+fn mdInline(arena: std.mem.Allocator, runs: *std.ArrayList(Run), text: []const u8, base_style: glyph.Style, base_role: TextRole) !void {
     var i: usize = 0;
     var plain_start: usize = 0;
     const flush = struct {
-        fn f(a: std.mem.Allocator, rs: *std.ArrayList(Run), t: []const u8, from: usize, to: usize, st: glyph.Style, col: Rgb) !void {
-            if (to > from) try rs.append(a, .{ .text = t[from..to], .color = col, .style = st });
+        fn f(a: std.mem.Allocator, rs: *std.ArrayList(Run), t: []const u8, from: usize, to: usize, st: glyph.Style, rl: TextRole) !void {
+            if (to > from) try rs.append(a, .{ .text = t[from..to], .role = rl, .style = st });
         }
     }.f;
 
@@ -1399,16 +1412,16 @@ fn mdInline(arena: std.mem.Allocator, runs: *std.ArrayList(Run), text: []const u
         const c = text[i];
         if (c == '`') {
             if (std.mem.indexOfScalarPos(u8, text, i + 1, '`')) |end| {
-                try flush(arena, runs, text, plain_start, i, base_style, base_color);
-                try runs.append(arena, .{ .text = text[i + 1 .. end], .color = c_md_code });
+                try flush(arena, runs, text, plain_start, i, base_style, base_role);
+                try runs.append(arena, .{ .text = text[i + 1 .. end], .role = .md_code });
                 i = end + 1;
                 plain_start = i;
                 continue;
             }
         } else if (c == '*' and i + 1 < text.len and text[i + 1] == '*') {
             if (std.mem.indexOfPos(u8, text, i + 2, "**")) |end| {
-                try flush(arena, runs, text, plain_start, i, base_style, base_color);
-                try runs.append(arena, .{ .text = text[i + 2 .. end], .color = base_color, .style = .bold });
+                try flush(arena, runs, text, plain_start, i, base_style, base_role);
+                try runs.append(arena, .{ .text = text[i + 2 .. end], .role = base_role, .style = .bold });
                 i = end + 2;
                 plain_start = i;
                 continue;
@@ -1416,8 +1429,8 @@ fn mdInline(arena: std.mem.Allocator, runs: *std.ArrayList(Run), text: []const u
         } else if (c == '*') {
             if (std.mem.indexOfScalarPos(u8, text, i + 1, '*')) |end| {
                 if (end > i + 1) {
-                    try flush(arena, runs, text, plain_start, i, base_style, base_color);
-                    try runs.append(arena, .{ .text = text[i + 1 .. end], .color = base_color, .style = .italic });
+                    try flush(arena, runs, text, plain_start, i, base_style, base_role);
+                    try runs.append(arena, .{ .text = text[i + 1 .. end], .role = base_role, .style = .italic });
                     i = end + 1;
                     plain_start = i;
                     continue;
@@ -1427,8 +1440,8 @@ fn mdInline(arena: std.mem.Allocator, runs: *std.ArrayList(Run), text: []const u
             if (std.mem.indexOfScalarPos(u8, text, i + 1, ']')) |close| {
                 if (close + 1 < text.len and text[close + 1] == '(') {
                     if (std.mem.indexOfScalarPos(u8, text, close + 2, ')')) |paren| {
-                        try flush(arena, runs, text, plain_start, i, base_style, base_color);
-                        try runs.append(arena, .{ .text = text[i + 1 .. close], .color = c_md_link });
+                        try flush(arena, runs, text, plain_start, i, base_style, base_role);
+                        try runs.append(arena, .{ .text = text[i + 1 .. close], .role = .md_link });
                         i = paren + 1;
                         plain_start = i;
                         continue;
@@ -1438,11 +1451,11 @@ fn mdInline(arena: std.mem.Allocator, runs: *std.ArrayList(Run), text: []const u
         }
         i += 1;
     }
-    try flush(arena, runs, text, plain_start, text.len, base_style, base_color);
+    try flush(arena, runs, text, plain_start, text.len, base_style, base_role);
 }
 
 /// Manda a capo una riga logica (lista di run) in righe visive larghe al più
-/// `max_cols` colonne, spezzando i run e conservandone colore e stile.
+/// `max_cols` colonne, spezzando i run e conservandone ruolo e stile.
 fn wrapRuns(arena: std.mem.Allocator, rows: *std.ArrayList(Row), line_runs: []const Run, max_cols: usize) !void {
     const rows_before = rows.items.len;
     var cur: std.ArrayList(Run) = .empty;
@@ -1457,7 +1470,7 @@ fn wrapRuns(arena: std.mem.Allocator, rows: *std.ArrayList(Row), line_runs: []co
             col += 1;
             i = end;
             if (col >= max_cols) {
-                try cur.append(arena, .{ .text = run.text[seg_start..i], .color = run.color, .style = run.style });
+                try cur.append(arena, .{ .text = run.text[seg_start..i], .role = run.role, .style = run.style });
                 try rows.append(arena, try cur.toOwnedSlice(arena));
                 cur = .empty;
                 col = 0;
@@ -1465,7 +1478,7 @@ fn wrapRuns(arena: std.mem.Allocator, rows: *std.ArrayList(Row), line_runs: []co
             }
         }
         if (i > seg_start) {
-            try cur.append(arena, .{ .text = run.text[seg_start..i], .color = run.color, .style = run.style });
+            try cur.append(arena, .{ .text = run.text[seg_start..i], .role = run.role, .style = run.style });
         }
     }
     // Riga finale: anche vuota se la riga logica non ha prodotto nulla (preserva
@@ -1586,7 +1599,7 @@ fn layoutTable(arena: std.mem.Allocator, rows: *std.ArrayList(Row), c: decoder_m
     const ncols = c.headers.len;
     if (ncols == 0) {
         const run = try arena.alloc(Run, 1);
-        run[0] = .{ .text = "(tabella vuota)", .color = fg };
+        run[0] = .{ .text = "(tabella vuota)", .role = .fg };
         try rows.append(arena, run);
         return;
     }
@@ -1613,10 +1626,10 @@ fn layoutTable(arena: std.mem.Allocator, rows: *std.ArrayList(Row), c: decoder_m
     // Riga di intestazione: "#" nel gutter + celle header in grassetto.
     {
         var hdr: std.ArrayList(Run) = .empty;
-        try hdr.append(arena, .{ .text = try padCell(arena, "#", gutter_w, true), .color = c_gutter, .style = .bold });
+        try hdr.append(arena, .{ .text = try padCell(arena, "#", gutter_w, true), .role = .table_gutter, .style = .bold });
         for (c.headers, 0..) |h, i| {
-            try hdr.append(arena, .{ .text = sep_mid, .color = c_grid });
-            try hdr.append(arena, .{ .text = try padCell(arena, h, widths[i], false), .color = c_th, .style = .bold });
+            try hdr.append(arena, .{ .text = sep_mid, .role = .table_grid });
+            try hdr.append(arena, .{ .text = try padCell(arena, h, widths[i], false), .role = .table_th, .style = .bold });
         }
         try rows.append(arena, try hdr.toOwnedSlice(arena));
     }
@@ -1624,11 +1637,11 @@ fn layoutTable(arena: std.mem.Allocator, rows: *std.ArrayList(Row), c: decoder_m
     // Riga-regola sotto l'intestazione: ─ nel gutter, ┼ agli incroci di colonna.
     {
         var rule: std.ArrayList(Run) = .empty;
-        try rule.append(arena, .{ .text = try repeatCp(arena, "─", gutter_w), .color = c_grid });
+        try rule.append(arena, .{ .text = try repeatCp(arena, "─", gutter_w), .role = .table_grid });
         for (widths) |wd| {
             // "─┼─" allinea il ┼ sotto il │ di sep_mid; poi ─ per la cella.
-            try rule.append(arena, .{ .text = "─┼─", .color = c_grid });
-            try rule.append(arena, .{ .text = try repeatCp(arena, "─", wd), .color = c_grid });
+            try rule.append(arena, .{ .text = "─┼─", .role = .table_grid });
+            try rule.append(arena, .{ .text = try repeatCp(arena, "─", wd), .role = .table_grid });
         }
         try rows.append(arena, try rule.toOwnedSlice(arena));
     }
@@ -1637,11 +1650,11 @@ fn layoutTable(arena: std.mem.Allocator, rows: *std.ArrayList(Row), c: decoder_m
     for (c.rows, 0..) |row, ri| {
         var line: std.ArrayList(Run) = .empty;
         const num = try std.fmt.allocPrint(arena, "{d}", .{ri + 1});
-        try line.append(arena, .{ .text = try padCell(arena, num, gutter_w, true), .color = c_gutter });
+        try line.append(arena, .{ .text = try padCell(arena, num, gutter_w, true), .role = .table_gutter });
         for (widths, 0..) |wd, i| {
             const cell = if (i < row.len) row[i] else "";
-            try line.append(arena, .{ .text = sep_mid, .color = c_grid });
-            try line.append(arena, .{ .text = try padCell(arena, cell, wd, false), .color = fg });
+            try line.append(arena, .{ .text = sep_mid, .role = .table_grid });
+            try line.append(arena, .{ .text = try padCell(arena, cell, wd, false), .role = .fg });
         }
         try rows.append(arena, try line.toOwnedSlice(arena));
     }
@@ -1667,22 +1680,19 @@ pub const PrintRun = struct {
     style: glyph.Style,
 };
 
-/// Colore su carta di un colore della palette a schermo: stesso significato
-/// (keyword, stringhe, codice, link…), ma scuro su bianco.
-fn printColor(c: Rgb) Rgb {
-    const map = [_][2]Rgb{
-        .{ fg, Rgb.fromHex("#1a1a1a") },
-        .{ c_line_no, Rgb.fromHex("#8a8f9f") },
-        .{ c_keyword, Rgb.fromHex("#1f3fa8") },
-        .{ c_string, Rgb.fromHex("#2f6b2a") },
-        .{ c_comment, Rgb.fromHex("#6e6e6e") },
-        .{ c_md_code, Rgb.fromHex("#3c6e14") },
-        .{ c_md_link, Rgb.fromHex("#1a56c4") },
+/// Colore su carta di un ruolo semantico del testo (stampa, fuori da `ui_theme`):
+/// la stampa produce sempre inchiostro scuro su foglio bianco indipendentemente
+/// dal tema attivo a schermo (#86).
+fn printColor(role: TextRole) Rgb {
+    return switch (role) {
+        .fg, .table_th => Rgb.fromHex("#1a1a1a"),
+        .line_no, .table_gutter, .table_grid => Rgb.fromHex("#8a8f9f"),
+        .keyword => Rgb.fromHex("#1f3fa8"),
+        .string => Rgb.fromHex("#2f6b2a"),
+        .comment => Rgb.fromHex("#6e6e6e"),
+        .md_code => Rgb.fromHex("#3c6e14"),
+        .md_link => Rgb.fromHex("#1a56c4"),
     };
-    for (map) |m| {
-        if (m[0].r == c.r and m[0].g == c.g and m[0].b == c.b) return m[1];
-    }
-    return map[0][1];
 }
 
 /// Testo o codice impaginato per la stampa: le righe visive sono quelle del
@@ -1747,7 +1757,7 @@ pub const PrintDoc = struct {
             for (row) |run| {
                 const n: i32 = @intCast(std.unicode.utf8CountCodepoints(run.text) catch run.text.len);
                 if (n > 0 and std.mem.trim(u8, run.text, " ").len > 0)
-                    try out.append(gpa, .{ .x = margin + col * advance, .baseline = baseline, .text = run.text, .color = printColor(run.color), .style = run.style });
+                    try out.append(gpa, .{ .x = margin + col * advance, .baseline = baseline, .text = run.text, .color = printColor(run.role), .style = run.style });
                 col += n;
             }
         };
@@ -1757,11 +1767,12 @@ pub const PrintDoc = struct {
         const h: i32 = @intCast(self.page.height);
         const label = try std.fmt.allocPrint(self.arena.allocator(), "{s} · {d} / {d}", .{ name, index + 1, self.pageCount() });
         const n: i32 = @intCast(std.unicode.utf8CountCodepoints(label) catch label.len);
+        // Piè di pagina su carta: stesso grigio muto della stampa (`printColor(.line_no)`).
         try out.append(gpa, .{
             .x = @max(margin, w - margin - n * advance),
             .baseline = h - margin + self.raster.descent,
             .text = label,
-            .color = Rgb.fromHex("#8a8f9f"),
+            .color = printColor(.line_no),
             .style = .regular,
         });
     }
@@ -1771,33 +1782,8 @@ pub const PrintDoc = struct {
 
 // --- Markdown impaginato (md_layout) a schermo -------------------------------
 
-/// Colori del markdown sul vetro scuro: stessa palette del resto del viewer.
-pub const md_screen_theme: md_layout.Theme = blk: {
-    @setEvalBranchQuota(20_000);
-    break :blk .{
-        .text = fg,
-        .heading = Rgb.fromHex("#e6e9f2"),
-        .muted = Rgb.fromHex("#8a8c99"),
-        .link = c_md_link,
-        .inline_code = c_md_code,
-        .inline_code_bg = Rgb.fromHex("#1d1f28"),
-        .code = fg,
-        .code_bg = Rgb.fromHex("#13141b"),
-        .keyword = c_keyword,
-        .string = c_string,
-        .comment = c_comment,
-        .quote_bar = Rgb.fromHex("#3b3f52"),
-        .quote_text = Rgb.fromHex("#a3a8b8"),
-        .rule = Rgb.fromHex("#2b2c34"),
-        .table_border = Rgb.fromHex("#2b2c34"),
-        .table_head_bg = Rgb.fromHex("#1a1b23"),
-        .table_zebra = Rgb.fromHex("#111218"),
-        .marker = Rgb.fromHex("#8a8c99"),
-        .check = c_md_link,
-    };
-};
-
-/// Colori del markdown su carta (stampa).
+/// Colori del markdown su carta (stampa, fuori da `ui_theme`): restano sempre
+/// scuri su foglio bianco, identici sia in tema scuro sia in tema chiaro (#86).
 pub const md_paper_theme: md_layout.Theme = blk: {
     @setEvalBranchQuota(20_000);
     break :blk .{
@@ -1897,7 +1883,7 @@ fn layoutMarkdownDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, src: []c
         .pad_x = md_pad_x,
         .pad_y = @round(b * 0.9),
         .max_text_width = md_max_w,
-    }, md_screen_theme, sm.measurer());
+    }, opts.theme.md, sm.measurer());
 
     try out_lines.ensureTotalCapacityPrecise(gpa, doc.lines.len);
     for (doc.lines) |ln| out_lines.appendAssumeCapacity(try gpa.dupe(u8, ln.text));
@@ -1978,10 +1964,10 @@ fn fillRectWords(buf: []u8, W: u32, H: u32, x0f: f32, y0f: f32, wf: f32, hf: f32
 }
 
 /// Dipinge la porzione visibile del markdown (come `paintDocViewport`).
-pub fn paintMdViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32) !void {
+pub fn paintMdViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, th: *const ui_theme.Theme) !void {
     const mdv = &(dl.md orelse return);
     {
-        const key: u32 = @as(u32, bg.r) | (@as(u32, bg.g) << 8) | (@as(u32, bg.b) << 16);
+        const key: u32 = @as(u32, transparency_key.r) | (@as(u32, transparency_key.g) << 8) | (@as(u32, transparency_key.b) << 16);
         const words: []u32 = @as([*]u32, @ptrCast(@alignCast(buf.ptr)))[0 .. @as(usize, W) * H];
         @memset(words, key);
     }
@@ -2012,7 +1998,7 @@ pub fn paintMdViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_
                 if (run.hidden) continue;
                 const r = mdv.rasters[run.font];
                 const style = doc.fonts[run.font].style;
-                const lut = glyph.RunLut.init(bg, run.color, false);
+                const lut = glyph.RunLut.initGlass(transparency_key, th.doc_aa_bg, run.color);
                 var pen: i32 = @intFromFloat(@round(run.x + dx));
                 var it = utf8_lossy.iterate(run.text);
                 while (it.next()) |cp| {
@@ -2055,7 +2041,7 @@ pub fn mdLinkAt(dl: *const DocLayout, x: f32, y: f32) ?u32 {
 
 /// Sottolinea tutti i tratti (anche su più righe) del link `link_idx` visibili
 /// nel viewport corrente: visita solo le righe `[first_line, end_line)` del link.
-pub fn drawMdLinkHover(dl: *const DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, link_idx: u32) void {
+pub fn drawMdLinkHover(dl: *const DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, link_idx: u32, th: *const ui_theme.Theme) void {
     const mdv = dl.md orelse return;
     const doc = &mdv.doc;
     if (link_idx >= doc.links.len) return;
@@ -2070,15 +2056,13 @@ pub fn drawMdLinkHover(dl: *const DocLayout, buf: []u8, W: u32, H: u32, off_y: u
         if (ln.y + ln.h < oy or ln.y > oy + hf) continue;
         for (ln.links) |ls| {
             if (ls.link != link_idx) continue;
-            fillRectWords(buf, W, H, ls.x0 + dx, ls.underline_y - oy, ls.x1 - ls.x0, ls.underline_h, c_md_link);
+            fillRectWords(buf, W, H, ls.x0 + dx, ls.underline_y - oy, ls.x1 - ls.x0, ls.underline_h, th.doc_md_link);
         }
     }
 }
 
-const md_sel_color = [3]u8{ 70, 110, 190 };
-
 /// Evidenzia la selezione (`a`..`b`, in righe e colonne) sul markdown.
-pub fn drawMdSelection(dl: *const DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, a_in: [2]i32, b_in: [2]i32) void {
+pub fn drawMdSelection(dl: *const DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, a_in: [2]i32, b_in: [2]i32, th: *const ui_theme.Theme) void {
     const mdv = dl.md orelse return;
     const lines = mdv.doc.lines;
     if (lines.len == 0) return;
@@ -2088,6 +2072,8 @@ pub fn drawMdSelection(dl: *const DocLayout, buf: []u8, W: u32, H: u32, off_y: u
     const oy: f32 = @floatFromInt(off_y);
     const dx: f32 = @as(f32, @floatFromInt(x_dst)) - @as(f32, @floatFromInt(x_src));
     const first = @max(@as(usize, @intCast(@max(a[0], 0))), mdFirstLine(&mdv.doc, oy));
+    const sa: u32 = th.sel_alpha;
+    const inv: u32 = 256 - sa;
     var row = first;
     while (row < lines.len and row <= @as(usize, @intCast(@max(b[0], 0)))) : (row += 1) {
         const ln = lines[row];
@@ -2110,8 +2096,15 @@ pub fn drawMdSelection(dl: *const DocLayout, buf: []u8, W: u32, H: u32, off_y: u
             while (px < @min(xb, @as(i32, @intCast(W)))) : (px += 1) {
                 const idx: usize = @intCast((py * @as(i32, @intCast(W)) + px) * 4);
                 const d = buf[idx .. idx + 4];
-                for (0..3) |k| d[k] = @intCast((@as(u32, d[k]) * 160 + @as(u32, md_sel_color[k]) * 96) / 256);
-                d[3] = @max(d[3], 96);
+                if (d[3] == 0) {
+                    d[0] = th.sel_color[0];
+                    d[1] = th.sel_color[1];
+                    d[2] = th.sel_color[2];
+                    d[3] = th.sel_alpha;
+                } else {
+                    for (0..3) |k| d[k] = @intCast((@as(u32, d[k]) * inv + @as(u32, th.sel_color[k]) * sa) >> 8);
+                    d[3] = @max(d[3], th.sel_alpha);
+                }
             }
         }
     }
@@ -2127,14 +2120,7 @@ pub const MatchRect = struct {
     y1: f32,
 };
 
-const match_other_rgb = [3]u8{ 225, 180, 45 };
-const match_other_alpha: u8 = 78;
-const match_active_rgb = [3]u8{ 255, 125, 30 };
-const match_active_alpha: u8 = 145;
-const match_active_border = [3]u8{ 255, 185, 80 };
-const match_active_border_alpha: u8 = 235;
-
-pub fn blendMatchRect(buf: []u8, W: u32, H: u32, x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32, clip_x0: i32, clip_x1: i32, clip_y0: i32, clip_y1: i32, active: bool) void {
+pub fn blendMatchRect(buf: []u8, W: u32, H: u32, x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32, clip_x0: i32, clip_x1: i32, clip_y0: i32, clip_y1: i32, active: bool, th: *const ui_theme.Theme) void {
     const xa = @max(x0_in, clip_x0);
     const xb = @min(x1_in, clip_x1);
     const ya = @max(y0_in, clip_y0);
@@ -2144,11 +2130,11 @@ pub fn blendMatchRect(buf: []u8, W: u32, H: u32, x0_in: i32, y0_in: i32, x1_in: 
     if (!active) {
         // Percorso veloce per i match non attivi (quasi tutti nel viewport):
         // aritmetica a shift `>> 8` (nessuna divisione per pixel, come `drawMdSelection`).
-        const a: u32 = match_other_alpha;
+        const a: u32 = th.match_other_alpha;
         const inv: u32 = 256 - a;
-        const r_pre: u32 = @as(u32, match_other_rgb[0]) * a;
-        const g_pre: u32 = @as(u32, match_other_rgb[1]) * a;
-        const b_pre: u32 = @as(u32, match_other_rgb[2]) * a;
+        const r_pre: u32 = @as(u32, th.match_other_rgb[0]) * a;
+        const g_pre: u32 = @as(u32, th.match_other_rgb[1]) * a;
+        const b_pre: u32 = @as(u32, th.match_other_rgb[2]) * a;
         var py = ya;
         while (py < yb) : (py += 1) {
             const row_base = @as(usize, @intCast(py)) * w_usize;
@@ -2156,17 +2142,24 @@ pub fn blendMatchRect(buf: []u8, W: u32, H: u32, x0_in: i32, y0_in: i32, x1_in: 
             while (px < xb) : (px += 1) {
                 const idx = (row_base + @as(usize, @intCast(px))) * 4;
                 const d = buf[idx .. idx + 4];
-                d[0] = @intCast((r_pre + @as(u32, d[0]) * inv) >> 8);
-                d[1] = @intCast((g_pre + @as(u32, d[1]) * inv) >> 8);
-                d[2] = @intCast((b_pre + @as(u32, d[2]) * inv) >> 8);
-                d[3] = @max(d[3], match_other_alpha);
+                if (d[3] == 0) {
+                    d[0] = th.match_other_rgb[0];
+                    d[1] = th.match_other_rgb[1];
+                    d[2] = th.match_other_rgb[2];
+                    d[3] = th.match_other_alpha;
+                } else {
+                    d[0] = @intCast((r_pre + @as(u32, d[0]) * inv) >> 8);
+                    d[1] = @intCast((g_pre + @as(u32, d[1]) * inv) >> 8);
+                    d[2] = @intCast((b_pre + @as(u32, d[2]) * inv) >> 8);
+                    d[3] = @max(d[3], th.match_other_alpha);
+                }
             }
         }
         return;
     }
-    const a: u32 = match_active_alpha;
+    const a: u32 = th.match_active_alpha;
     const inv: u32 = 256 - a;
-    const ba: u32 = match_active_border_alpha;
+    const ba: u32 = th.match_active_border_alpha;
     const binv: u32 = 256 - ba;
     var py = ya;
     while (py < yb) : (py += 1) {
@@ -2177,11 +2170,25 @@ pub fn blendMatchRect(buf: []u8, W: u32, H: u32, x0_in: i32, y0_in: i32, x1_in: 
             const idx = (row_base + @as(usize, @intCast(px))) * 4;
             const d = buf[idx .. idx + 4];
             if (is_y_edge or px == x0_in or px == x1_in - 1) {
-                inline for (0..3) |k| d[k] = @intCast((@as(u32, match_active_border[k]) * ba + @as(u32, d[k]) * binv) >> 8);
-                d[3] = @max(d[3], match_active_border_alpha);
+                if (d[3] == 0) {
+                    d[0] = th.match_active_border[0];
+                    d[1] = th.match_active_border[1];
+                    d[2] = th.match_active_border[2];
+                    d[3] = th.match_active_border_alpha;
+                } else {
+                    inline for (0..3) |k| d[k] = @intCast((@as(u32, th.match_active_border[k]) * ba + @as(u32, d[k]) * binv) >> 8);
+                    d[3] = @max(d[3], th.match_active_border_alpha);
+                }
             } else {
-                inline for (0..3) |k| d[k] = @intCast((@as(u32, match_active_rgb[k]) * a + @as(u32, d[k]) * inv) >> 8);
-                d[3] = @max(d[3], match_active_alpha);
+                if (d[3] == 0) {
+                    d[0] = th.match_active_rgb[0];
+                    d[1] = th.match_active_rgb[1];
+                    d[2] = th.match_active_rgb[2];
+                    d[3] = th.match_active_alpha;
+                } else {
+                    inline for (0..3) |k| d[k] = @intCast((@as(u32, th.match_active_rgb[k]) * a + @as(u32, d[k]) * inv) >> 8);
+                    d[3] = @max(d[3], th.match_active_alpha);
+                }
             }
         }
     }
@@ -2287,6 +2294,7 @@ pub fn drawTextMatches(
     row_spans: []const RowSpan,
     matches: []const doc_search.TextMatch,
     active_idx: ?usize,
+    th: *const ui_theme.Theme,
 ) void {
     if (matches.len == 0 or row_spans.len == 0 or m.advance <= 0 or m.line_h <= 0) return;
     const Wi: i32 = @intCast(W);
@@ -2320,7 +2328,7 @@ pub fn drawTextMatches(
                 const x0 = content_pad_x + cols[0] * m.advance + dx;
                 const x1 = content_pad_x + cols[1] * m.advance + dx;
                 const y0 = m.pad_y + @as(i32, @intCast(r)) * m.line_h - off_i;
-                blendMatchRect(buf, W, H, x0, y0, x1, y0 + m.line_h, 0, Wi, 0, Hi, is_active);
+                blendMatchRect(buf, W, H, x0, y0, x1, y0 + m.line_h, 0, Wi, 0, Hi, is_active, th);
             }
         }
     }
@@ -2400,6 +2408,7 @@ pub fn drawMdMatches(
     x_dst: u32,
     matches: []const doc_search.MdMatch,
     active_idx: ?usize,
+    th: *const ui_theme.Theme,
 ) void {
     if (matches.len == 0) return;
     const mdv = dl.md orelse return;
@@ -2435,7 +2444,7 @@ pub fn drawMdMatches(
                         const xa: i32 = @intFromFloat(@round(ln.xs[cols[0]] + dx));
                         const xb: i32 = @intFromFloat(@round(ln.xs[cols[1]] + dx));
                         const is_active = if (active_idx) |ai| ai == mi else false;
-                        blendMatchRect(buf, W, H, xa, ya, xb, yb, 0, Wi, 0, Hi, is_active);
+                        blendMatchRect(buf, W, H, xa, ya, xb, yb, 0, Wi, 0, Hi, is_active, th);
                     }
                 }
             }
@@ -2474,6 +2483,7 @@ pub fn drawTableMatches(
     tl: *const TableLayout,
     matches: []const doc_search.TableMatch,
     active_idx: ?usize,
+    th: *const ui_theme.Theme,
 ) void {
     if (matches.len == 0 or tl.col_w.len == 0 or tl.col_x.len == 0 or tl.row_h <= 0) return;
     const Wi: i32 = @intCast(W);
@@ -2501,6 +2511,7 @@ pub fn drawTableMatches(
             act: ?usize,
             first_row: u32,
             last_row: u32,
+            theme: *const ui_theme.Theme,
         ) void {
             var mi = doc_search.firstTableMatchFromRow(ms, first_row);
             while (mi < ms.len and ms[mi].row <= last_row) {
@@ -2516,7 +2527,7 @@ pub fn drawTableMatches(
                 const x0 = t.col_x[c] + dx_i;
                 const x1 = x0 + t.col_w[c] - 1;
                 const y0 = pad_y + @as(i32, @intCast(r)) * t.row_h - scroll_y;
-                blendMatchRect(b, w, h, x0, y0, x1, y0 + t.row_h - 1, clip_x0, clip_x1, clip_y0, clip_y1, cell_active);
+                blendMatchRect(b, w, h, x0, y0, x1, y0 + t.row_h - 1, clip_x0, clip_x1, clip_y0, clip_y1, cell_active, theme);
             }
         }
     }.run;
@@ -2528,13 +2539,13 @@ pub fn drawTableMatches(
         const first_row: u32 = @intCast(@max(first_body_i, if (hb > 0) @as(i32, 1) else 0));
         const last_row: u32 = @intCast(last_body_i);
         if (first_row <= last_row) {
-            drawRange(buf, W, H, dx, cx0, cx1, hb, Hi, off_i, tl, matches, active_idx, first_row, last_row);
+            drawRange(buf, W, H, dx, cx0, cx1, hb, Hi, off_i, tl, matches, active_idx, first_row, last_row, th);
         }
     }
 
     // 2) Intestazione pinnata in cima (row == 0, non scrollata verticalmente).
     if (hb > 0) {
-        drawRange(buf, W, H, dx, cx0, cx1, 0, hb, 0, tl, matches, active_idx, 0, 0);
+        drawRange(buf, W, H, dx, cx0, cx1, 0, hb, 0, tl, matches, active_idx, 0, 0, th);
     }
 }
 
@@ -2606,6 +2617,7 @@ pub fn drawPdfMatches(
     page: u32,
     pdf: doc_search.PdfResults,
     active_idx: ?usize,
+    th: *const ui_theme.Theme,
 ) void {
     if (pdf.matches.len == 0 or W == 0 or H == 0 or src_w == 0 or src_h == 0) return;
     const Wi: i32 = @intCast(W);
@@ -2621,7 +2633,7 @@ pub fn drawPdfMatches(
             const y0: i32 = @intFromFloat(@floor(sr.y0));
             const x1: i32 = @intFromFloat(@ceil(sr.x1));
             const y1: i32 = @intFromFloat(@ceil(sr.y1));
-            blendMatchRect(buf, W, H, x0, y0, x1, y1, 0, Wi, 0, Hi, is_active);
+            blendMatchRect(buf, W, H, x0, y0, x1, y1, 0, Wi, 0, Hi, is_active, th);
         }
     }
 }

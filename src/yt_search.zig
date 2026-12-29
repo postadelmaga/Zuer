@@ -11,6 +11,7 @@ const std = @import("std");
 const decoder_mod = @import("decoder.zig");
 const glyph = @import("glyph.zig");
 const ui = @import("overlay_ui.zig");
+const ui_theme = @import("ui_theme.zig");
 const clipboard = @import("clipboard.zig");
 const videomod = @import("video.zig");
 const gui_state_mod = @import("gui_state.zig");
@@ -1949,16 +1950,6 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
 
 // ── Disegno dell'overlay ─────────────────────────────────────────────────────
 
-const panel_bg = paint.Color.rgba(13, 15, 22, 0.94);
-const card_bg = paint.Color.rgba(26, 30, 41, 0.98);
-const sel_accent = paint.Color.rgba(120, 160, 255, 0.95);
-const input_bg = paint.Color.rgba(28, 32, 44, 0.9);
-const badge_bg = paint.Color.rgba(0, 0, 0, 0.72);
-const text_fg = [3]u8{ 235, 238, 245 };
-const text_dim = [3]u8{ 150, 158, 175 };
-const text_err = [3]u8{ 240, 120, 110 };
-const text_link = [3]u8{ 120, 160, 255 };
-
 /// Codepoint nel testo (= colonne: i glifi dell'overlay sono a cella fissa).
 fn colCount(t: []const u8) usize {
     var n: usize = 0;
@@ -2091,25 +2082,26 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
 
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
+    const th = state.uiTheme();
     const body = fonts.body;
     const small = fonts.small;
     const body_lh = ui.Fonts.lineH(body);
     const small_lh = ui.Fonts.lineH(small);
 
-    ui.fillBackdrop(&canvas, W, H);
+    ui.fillBackdrop(&canvas, W, H, th);
 
     // ── Campo di ricerca: pillola con la lente, testo proporzionale ────────
     const fx0 = lay.xp + pad;
     const fy0 = lay.yp + pad;
     const fw = lay.wp - pad * 2;
-    canvas.fillRoundedRect(@floatFromInt(fx0), @floatFromInt(fy0), @floatFromInt(fw), @floatFromInt(input_h), @as(f32, @floatFromInt(input_h)) / 2.0, if (yt.sel < 0) ui.surface_hi else ui.surface);
-    ui.searchIcon(&canvas, @floatFromInt(fx0 + 24), @floatFromInt(fy0 + @divTrunc(input_h, 2)), 18.0, paint.Color.rgba(ui.dim[0], ui.dim[1], ui.dim[2], 1.0));
+    canvas.fillRoundedRect(@floatFromInt(fx0), @floatFromInt(fy0), @floatFromInt(fw), @floatFromInt(input_h), @as(f32, @floatFromInt(input_h)) / 2.0, if (yt.sel < 0) th.surface_hi else th.surface);
+    ui.searchIcon(&canvas, @floatFromInt(fx0 + 24), @floatFromInt(fy0 + @divTrunc(input_h, 2)), 18.0, paint.Color.rgba(th.dim[0], th.dim[1], th.dim[2], 1.0));
     const in_x = fx0 + 46;
     const in_max = fw - 46 - input_h; // a destra lo spinner
     const in_base = fy0 + @divTrunc(input_h - body_lh, 2) + body.ascent;
     if (yt.query.len == 0) {
-        _ = ui.text(buf, W, H, body, in_x, in_base, "Cerca su YouTube", ui.faint, .{ .max_w = in_max });
-        if (yt.sel < 0) drawCaret(&canvas, in_x - 3, fy0, ui.fg);
+        _ = ui.text(buf, W, H, body, in_x, in_base, "Cerca su YouTube", th.faint, .{ .max_w = in_max });
+        if (yt.sel < 0) drawCaret(&canvas, in_x - 3, fy0, th.fg);
     } else {
         // La vista scorre quanto basta a tenere il caret dentro il campo.
         const q = &yt.query;
@@ -2119,17 +2111,17 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         if (q.selection()) |r| {
             const x0 = @max(in_x, tx + ui.measure(body, .regular, q.text()[0..r.start]));
             const x1 = @min(in_x + in_max, tx + ui.measure(body, .regular, q.text()[0..r.end]));
-            if (x1 > x0) canvas.fillRoundedRect(@floatFromInt(x0 - 1), @floatFromInt(fy0 + 10), @floatFromInt(x1 - x0 + 2), @floatFromInt(input_h - 20), 3.0, paint.Color.rgba(122, 162, 255, 0.40));
+            if (x1 > x0) canvas.fillRoundedRect(@floatFromInt(x0 - 1), @floatFromInt(fy0 + 10), @floatFromInt(x1 - x0 + 2), @floatFromInt(input_h - 20), 3.0, th.input_sel);
         }
-        _ = ui.text(buf, W, H, body, tx, in_base, q.text(), ui.fg, .{ .x_lo = in_x, .x_hi = in_x + in_max });
+        _ = ui.text(buf, W, H, body, tx, in_base, q.text(), th.fg, .{ .x_lo = in_x, .x_hi = in_x + in_max });
         // Caret solo col fuoco sul campo (nessuna card selezionata: le frecce
         // muovono lui, non la griglia).
-        if (yt.sel < 0 and q.selection() == null) drawCaret(&canvas, tx + caret_px, fy0, ui.fg);
+        if (yt.sel < 0 and q.selection() == null) drawCaret(&canvas, tx + caret_px, fy0, th.fg);
     }
     if (yt.searching or yt.opening) {
         const scx: f32 = @floatFromInt(fx0 + fw - @divTrunc(input_h, 2));
         const scy: f32 = @floatFromInt(fy0 + @divTrunc(input_h, 2));
-        canvas.drawSpinner(scx, scy, @as(f32, @floatFromInt(input_h)) * 0.22, 2.2, spin_phase, paint.Color.rgba(205, 210, 230, 1.0));
+        canvas.drawSpinner(scx, scy, @as(f32, @floatFromInt(input_h)) * 0.22, 2.2, spin_phase, th.spinner);
     }
 
     // ── Riga sotto il campo: Coda a sinistra, qualità a destra (o su due righe strette) ──
@@ -2138,17 +2130,17 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const tb = q0[1] + @divTrunc(lay.ctrl.chip_h - small_lh, 2) + small.ascent;
         // Controllo segmentato: binario comune, il segmento attivo in rilievo.
         const n: i32 = @intCast(quality_labels.len);
-        canvas.fillRoundedRect(@floatFromInt(q0[0] - 3), @floatFromInt(q0[1] - 3), @floatFromInt(n * lay.ctrl.chip_w + 6), @floatFromInt(lay.ctrl.chip_h + 6), 9.0, ui.surface);
+        canvas.fillRoundedRect(@floatFromInt(q0[0] - 3), @floatFromInt(q0[1] - 3), @floatFromInt(n * lay.ctrl.chip_w + 6), @floatFromInt(lay.ctrl.chip_h + 6), 9.0, th.surface);
         for (quality_labels, 0..) |lab, qi| {
             const rc = chipRect(lay, qi);
             const selq = yt.quality == @as(u8, @intCast(qi));
-            if (selq) canvas.fillRoundedRect(@floatFromInt(rc[0]), @floatFromInt(rc[1]), @floatFromInt(rc[2]), @floatFromInt(rc[3]), 7.0, ui.surface_hi);
-            ui.textCentered(buf, W, H, small, rc[0] + @divTrunc(rc[2], 2), tb, lab, if (selq) ui.fg else ui.dim, .{ .max_w = rc[2] - 4 });
+            if (selq) canvas.fillRoundedRect(@floatFromInt(rc[0]), @floatFromInt(rc[1]), @floatFromInt(rc[2]), @floatFromInt(rc[3]), 7.0, th.surface_hi);
+            ui.textCentered(buf, W, H, small, rc[0] + @divTrunc(rc[2], 2), tb, lab, if (selq) th.fg else th.dim, .{ .max_w = rc[2] - 4 });
         }
         const rc = queueChipRect(lay);
         const qtb = rc[1] + @divTrunc(lay.ctrl.chip_h - small_lh, 2) + small.ascent;
-        canvas.fillRoundedRect(@floatFromInt(rc[0] - 3), @floatFromInt(rc[1] - 3), @floatFromInt(rc[2] + 6), @floatFromInt(rc[3] + 6), 9.0, if (yt.show_queue) ui.surface_hi else ui.surface);
-        const lab_rgb = if (yt.show_queue) ui.fg else ui.dim;
+        canvas.fillRoundedRect(@floatFromInt(rc[0] - 3), @floatFromInt(rc[1] - 3), @floatFromInt(rc[2] + 6), @floatFromInt(rc[3] + 6), 9.0, if (yt.show_queue) th.surface_hi else th.surface);
+        const lab_rgb = if (yt.show_queue) th.fg else th.dim;
         const lw = ui.text(buf, W, H, small, rc[0] + 12, qtb, "Coda", lab_rgb, .{});
         if (yt.queue.items.len > 0) {
             var nb: [12]u8 = undefined;
@@ -2156,8 +2148,8 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
             const nw = ui.measure(small, .regular, ns);
             const bw = @max(nw + 12, lay.ctrl.chip_h - 8);
             const bx = rc[0] + 12 + lw + 8;
-            canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(rc[1] + 4), @floatFromInt(bw), @floatFromInt(lay.ctrl.chip_h - 8), @as(f32, @floatFromInt(lay.ctrl.chip_h - 8)) / 2.0, ui.accent);
-            ui.textCentered(buf, W, H, small, bx + @divTrunc(bw, 2), qtb, ns, ui.on_accent, .{});
+            canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(rc[1] + 4), @floatFromInt(bw), @floatFromInt(lay.ctrl.chip_h - 8), @as(f32, @floatFromInt(lay.ctrl.chip_h - 8)) / 2.0, th.accent);
+            ui.textCentered(buf, W, H, small, bx + @divTrunc(bw, 2), qtb, ns, th.on_accent, .{});
         }
     }
 
@@ -2168,17 +2160,17 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const sx = lay.xp + pad + 4;
         const smax = lay.wp - pad * 2 - 8;
         if (yt.opening) {
-            _ = ui.text(buf, W, H, small, sx, sbase, "Apertura dello stream…", ui.dim, .{ .max_w = smax });
+            _ = ui.text(buf, W, H, small, sx, sbase, "Apertura dello stream…", th.dim, .{ .max_w = smax });
         } else if (yt.err == null) {
-            _ = ui.text(buf, W, H, small, sx, sbase, "La coda è vuota: tasto destro (o Ctrl+Invio) su un video per aggiungerlo", ui.dim, .{ .max_w = smax });
+            _ = ui.text(buf, W, H, small, sx, sbase, "La coda è vuota: tasto destro (o Ctrl+Invio) su un video per aggiungerlo", th.dim, .{ .max_w = smax });
         } else if (yt.err) |e| {
-            const used = ui.text(buf, W, H, small, sx, sbase, e, ui.err, .{ .max_w = smax });
+            const used = ui.text(buf, W, H, small, sx, sbase, e, th.err, .{ .max_w = smax });
             // Il link per esteso dopo il messaggio, se c'è posto: si legge anche
             // senza cliccare (e si copia a mano).
             if (missingShown(yt)) {
                 const lx = sx + used + 12;
                 const room = sx + smax - lx;
-                if (room >= ui.measure(small, .regular, ytdlp.download_url)) _ = ui.text(buf, W, H, small, lx, sbase, ytdlp.download_url, ui.link, .{});
+                if (room >= ui.measure(small, .regular, ytdlp.download_url)) _ = ui.text(buf, W, H, small, lx, sbase, ytdlp.download_url, th.link, .{});
             }
         }
     }
@@ -2188,14 +2180,14 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const top = lay.yp + pad + input_h + lay.ctrl.band_h;
         const cy = top + @divTrunc(@as(i32, @intCast(H)) - top, 3);
         const cx = lay.xp + @divTrunc(lay.wp, 2);
-        ui.textCentered(buf, W, H, body, cx, cy, if (yt.query.len == 0) "Cerca un video e premi Invio" else "Premi Invio per cercare", ui.dim, .{ .max_w = lay.wp });
+        ui.textCentered(buf, W, H, body, cx, cy, if (yt.query.len == 0) "Cerca un video e premi Invio" else "Premi Invio per cercare", th.dim, .{ .max_w = lay.wp });
         const hints = [_][]const u8{
             "Tasto destro su un video: aggiungi alla coda",
             "Ctrl+O: apri la pagina su YouTube",
             "Esc: chiudi",
         };
         for (hints, 0..) |h, k| {
-            ui.textCentered(buf, W, H, small, cx, cy + 14 + body_lh + @as(i32, @intCast(k)) * (small_lh + 6), h, ui.faint, .{ .max_w = lay.wp });
+            ui.textCentered(buf, W, H, small, cx, cy + 14 + body_lh + @as(i32, @intCast(k)) * (small_lh + 6), h, th.faint, .{ .max_w = lay.wp });
         }
     }
 
@@ -2216,12 +2208,12 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const selected = @as(i32, @intCast(i)) == yt.sel;
 
         if (r.thumb_w != 0) {
-            ui.thumb(&canvas, buf, W, H, x, y, lay.card_w, lay.thumb_h, r.thumb_rgba, r.thumb_w, r.thumb_h, rad, .cover, ui.surface, clip);
+            ui.thumb(&canvas, buf, W, H, x, y, lay.card_w, lay.thumb_h, r.thumb_rgba, r.thumb_w, r.thumb_h, rad, .cover, th.surface, clip);
         } else {
             // Miniatura non ancora arrivata: segnaposto.
-            canvas.fillRoundedRect(@floatFromInt(x), @floatFromInt(y), @floatFromInt(lay.card_w), @floatFromInt(lay.thumb_h), rad, ui.surface);
+            canvas.fillRoundedRect(@floatFromInt(x), @floatFromInt(y), @floatFromInt(lay.card_w), @floatFromInt(lay.thumb_h), rad, th.surface);
         }
-        if (selected) ui.selectionRing(&canvas, x, y, lay.card_w, lay.thumb_h, rad);
+        if (selected) ui.selectionRing(&canvas, x, y, lay.card_w, lay.thumb_h, rad, th);
 
         if (r.duration.len > 0) ui.badgeBR(&canvas, buf, W, H, small, x + lay.card_w - 8, y + lay.thumb_h - 8, r.duration, clip);
 
@@ -2232,15 +2224,15 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
             const qlab = (if (yt.show_queue) std.fmt.bufPrint(&qb, "#{d}", .{qn}) else std.fmt.bufPrint(&qb, "In coda · {d}", .{qn})) catch "In coda";
             const bw = ui.measure(small, .regular, qlab) + 14;
             const bh = small_lh + 6;
-            canvas.fillRoundedRect(@floatFromInt(x + 8), @floatFromInt(y + 8), @floatFromInt(bw), @floatFromInt(bh), @as(f32, @floatFromInt(bh)) / 2.0, ui.accent);
-            _ = ui.text(buf, W, H, small, x + 15, y + 11 + small.ascent, qlab, ui.on_accent, .{ .clip = clip });
+            canvas.fillRoundedRect(@floatFromInt(x + 8), @floatFromInt(y + 8), @floatFromInt(bw), @floatFromInt(bh), @as(f32, @floatFromInt(bh)) / 2.0, th.accent);
+            _ = ui.text(buf, W, H, small, x + 15, y + 11 + small.ascent, qlab, th.on_accent, .{ .clip = clip });
         }
 
         const tbase = y + lay.thumb_h + 10 + body.ascent;
-        const lines = ui.text2(buf, W, H, body, x + 2, tbase, title_step, r.title, ui.fg, .{ .max_w = lay.card_w - 4, .clip = clip });
+        const lines = ui.text2(buf, W, H, body, x + 2, tbase, title_step, r.title, th.fg, .{ .max_w = lay.card_w - 4, .clip = clip });
         if (r.channel.len > 0) {
             const cbase = tbase + @as(i32, lines) * title_step - body.ascent + 3 + small.ascent;
-            _ = ui.text(buf, W, H, small, x + 2, cbase, r.channel, ui.dim, .{ .max_w = lay.card_w - 4, .clip = clip });
+            _ = ui.text(buf, W, H, small, x + 2, cbase, r.channel, th.dim, .{ .max_w = lay.card_w - 4, .clip = clip });
         }
     }
 

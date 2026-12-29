@@ -9,6 +9,7 @@
 const std = @import("std");
 const aspect_fit = @import("aspect_fit.zig");
 const text_render = @import("text_render.zig");
+const ui_theme = @import("ui_theme.zig");
 
 /// Numero massimo di linguette di cui teniamo i confini per l'hit-test. Fogli
 /// oltre questo limite si disegnano ma non sono cliccabili (workbook enormi).
@@ -30,6 +31,15 @@ pub const TabBarState = struct {
 /// Condiviso da selezione/evidenziazione, etichette (gui.zig) e controlli video.
 pub fn blendPixel(buf: []u8, idx: usize, r: u8, g: u8, b: u8, a: u8) void {
     if (a == 0) return;
+    if (buf[idx + 3] == 0) {
+        // Pixel trasparente (vetro): scrivi il colore puro con la sua alpha,
+        // senza sporcarlo col RGB invisibile di fondo (key #080810).
+        buf[idx + 0] = r;
+        buf[idx + 1] = g;
+        buf[idx + 2] = b;
+        buf[idx + 3] = a;
+        return;
+    }
     const af: u32 = a;
     const inv: u32 = 255 - af;
     buf[idx + 0] = @intCast((@as(u32, r) * af + @as(u32, buf[idx + 0]) * inv) / 255);
@@ -172,9 +182,6 @@ pub fn composeTextFrame(
     }
 }
 
-const sel_color = [3]u8{ 70, 110, 190 };
-const sel_alpha: u8 = 96;
-
 /// Numero di codepoint (= colonne monospazio) in una riga UTF-8.
 pub fn cpLen(s: []const u8) i32 {
     var n: i32 = 0;
@@ -189,7 +196,7 @@ pub fn cpLen(s: []const u8) i32 {
 
 /// Evidenzia la selezione (stream: dalla colonna d'ancora, righe intere in
 /// mezzo, fino all'estremo) con rettangoli translucidi sulla griglia monospazio.
-pub fn drawTextSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, layout_w: u32, center_min_w: u32, m: text_render.Metrics, lines: []const []const u8, a_in: [2]i32, b_in: [2]i32) void {
+pub fn drawTextSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, layout_w: u32, center_min_w: u32, m: text_render.Metrics, lines: []const []const u8, a_in: [2]i32, b_in: [2]i32, th: *const ui_theme.Theme) void {
     if (lines.len == 0 or m.advance <= 0 or m.line_h <= 0) return;
     const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x, layout_w, center_min_w);
     var a = a_in;
@@ -230,7 +237,7 @@ pub fn drawTextSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scro
         while (py < yb) : (py += 1) {
             var px = xa;
             while (px < xb) : (px += 1) {
-                blendPixel(buf, (py * W + px) * 4, sel_color[0], sel_color[1], sel_color[2], sel_alpha);
+                blendPixel(buf, (py * W + px) * 4, th.sel_color[0], th.sel_color[1], th.sel_color[2], th.sel_alpha);
             }
         }
     }
@@ -239,7 +246,7 @@ pub fn drawTextSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scro
 /// Come `drawTextSelection`, ma per le tabelle ritenute (`TableLayout`): calcola
 /// la lunghezza in codepoint solo sulle righe effettivamente visibili, senza
 /// tenere in RAM la copia TAB-separata dell'intera tabella.
-pub fn drawTableSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, layout_w: u32, m: text_render.Metrics, tl: *const text_render.TableLayout, a_in: [2]i32, b_in: [2]i32) void {
+pub fn drawTableSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, layout_w: u32, m: text_render.Metrics, tl: *const text_render.TableLayout, a_in: [2]i32, b_in: [2]i32, th: *const ui_theme.Theme) void {
     const n_u = tl.rowCount();
     if (n_u == 0 or m.advance <= 0 or m.line_h <= 0) return;
     const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x, layout_w, 0);
@@ -278,20 +285,17 @@ pub fn drawTableSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scr
         while (py < yb) : (py += 1) {
             var px = xa;
             while (px < xb) : (px += 1) {
-                blendPixel(buf, (py * W + px) * 4, sel_color[0], sel_color[1], sel_color[2], sel_alpha);
+                blendPixel(buf, (py * W + px) * 4, th.sel_color[0], th.sel_color[1], th.sel_color[2], th.sel_alpha);
             }
         }
     }
 }
 
-const row_hl_color = [3]u8{ 70, 110, 190 };
-const row_hl_alpha: u8 = 80;
-
 /// Evidenzia a tutta larghezza la riga selezionata di una tabella-archivio.
 /// Stessa geometria di `drawTextSelection`: la riga dati `sel_row` è la linea
 /// `1 + sel_row` (la linea 0 è l'header). Non dipinge sotto la banda header
 /// pinnata (`header_band`). Overlay economico: nessuna ri-rasterizzazione.
-pub fn drawTableRowHighlight(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, layout_w: u32, m: text_render.Metrics, sel_row: i32, header_band: u32) void {
+pub fn drawTableRowHighlight(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, layout_w: u32, m: text_render.Metrics, sel_row: i32, header_band: u32, th: *const ui_theme.Theme) void {
     if (m.line_h <= 0 or sel_row < 0) return;
     const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x, layout_w, 0);
     const Hi: i32 = @intCast(H);
@@ -304,7 +308,7 @@ pub fn drawTableRowHighlight(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, 
     while (py < yb) : (py += 1) {
         var px: u32 = 0;
         while (px < W) : (px += 1) {
-            blendPixel(buf, (py * W + px) * 4, row_hl_color[0], row_hl_color[1], row_hl_color[2], row_hl_alpha);
+            blendPixel(buf, (py * W + px) * 4, th.row_hl_color[0], th.row_hl_color[1], th.row_hl_color[2], th.row_hl_alpha);
         }
     }
 }
@@ -520,6 +524,8 @@ fn downsample2xAlpha(src: []const u8, sw: u32, dst: []u8, dw: u32, dh: u32) void
 pub const checker_tile_px: u32 = 12;
 const checker_light: u32 = 204;
 const checker_dark: u32 = 153;
+// Sfondi espliciti per immagini con trasparenza (tasto `v`: scacchiera, vetro,
+// bianco, scuro): dipendono dalla scelta sulla foto, non dal tema UI (#86).
 const bg_dark_rgb = [3]u32{ 24, 24, 28 };
 
 /// Compone un pixel straight RGBA `(r, g, b, a)` sullo sfondo `alpha_bg` alle

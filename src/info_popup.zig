@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const zicro = @import("zicro");
 const paint = zicro.paint;
 const glyph = @import("glyph.zig");
+const ui_theme = @import("ui_theme.zig");
 const yt_search = @import("yt_search.zig");
 const decoder_mod = @import("decoder.zig");
 const gui_state_mod = @import("gui_state.zig");
@@ -278,14 +279,8 @@ fn localTime(secs: i64) ?Tm {
     return tm;
 }
 
-const panel_bg = paint.Color.rgba(13, 15, 22, 0.97);
-const title_fg = [3]u8{ 235, 238, 245 };
-const label_fg = [3]u8{ 120, 160, 255 };
-const value_fg = [3]u8{ 205, 210, 225 };
-const hint_fg = [3]u8{ 110, 118, 135 };
-
 /// Disegna la scheda al centro del frame `W`×`H`. Con `shared.mutex` acquisito.
-pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, card: *const Card) void {
+pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, card: *const Card, th: *const ui_theme.Theme) void {
     if (W < 200 or H < 120) return;
     const adv = raster.advance;
     if (adv <= 0) return;
@@ -311,24 +306,25 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, card: *const Card)
 
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
-    canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pw), @floatFromInt(ph), 14.0, panel_bg);
+    canvas.fillRoundedRect(@floatFromInt(px - 1), @floatFromInt(py - 1), @floatFromInt(pw + 2), @floatFromInt(ph + 2), 15.0, th.panel_border);
+    canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pw), @floatFromInt(ph), 14.0, th.panel_bg);
 
     const x = px + pad;
     const inner_w = pw - 2 * pad;
     const y_end = py + ph - pad;
     var y = py + pad;
     var tb: [256]u8 = undefined;
-    _ = yt_search.drawText(buf, W, H, raster, x, y + raster.ascent, ellipsize(&tb, card.title.slice(), cols), title_fg, inner_w);
+    _ = yt_search.drawText(buf, W, H, raster, x, y + raster.ascent, ellipsize(&tb, card.title.slice(), cols), th.fg, inner_w);
     y += line_h + @divTrunc(line_h, 2);
     const vcols = cols -| label_cols;
     for (card.rows[0..card.n]) |*r| {
         if (y + line_h > y_end) break;
-        _ = yt_search.drawText(buf, W, H, raster, x, y + raster.ascent, r.label, label_fg, (label_cols - 1) * adv);
+        _ = yt_search.drawText(buf, W, H, raster, x, y + raster.ascent, r.label, th.accent_rgb, (label_cols - 1) * adv);
         var vb: [256]u8 = undefined;
-        _ = yt_search.drawText(buf, W, H, raster, x + label_cols * adv, y + raster.ascent, ellipsize(&vb, r.value.slice(), vcols), value_fg, inner_w - label_cols * adv);
+        _ = yt_search.drawText(buf, W, H, raster, x + label_cols * adv, y + raster.ascent, ellipsize(&vb, r.value.slice(), vcols), th.value_fg, inner_w - label_cols * adv);
         y += line_h;
     }
     if (y + line_h <= y_end + 4) {
-        _ = yt_search.drawText(buf, W, H, raster, x, y + @divTrunc(line_h, 2) + raster.ascent, "i  Esc  chiudi", hint_fg, inner_w);
+        _ = yt_search.drawText(buf, W, H, raster, x, y + @divTrunc(line_h, 2) + raster.ascent, "i  Esc  chiudi", th.faint, inner_w);
     }
 }

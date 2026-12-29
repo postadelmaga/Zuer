@@ -19,6 +19,7 @@ const zrame = @import("zrame");
 const paint = zicro.paint;
 const LineEdit = zicro.line_edit.LineEdit;
 const ui = @import("overlay_ui.zig");
+const ui_theme = @import("ui_theme.zig");
 const glyph = @import("glyph.zig");
 const doc_search = @import("doc_search.zig");
 const text_render = @import("text_render.zig");
@@ -1320,12 +1321,9 @@ pub fn scrollToActiveLocked(state: *GuiAppState, cur_w: u32, cur_h: u32) bool {
 
 // ── Disegno della barra compatta in alto a destra ────────────────────────────
 
-const bar_bg = paint.Color.rgba(16, 18, 26, 0.94);
-const bar_border = paint.Color.rgba(255, 255, 255, 0.15);
-const field_bg = paint.Color.rgba(255, 255, 255, 0.07);
-
-fn barCacheKey(s: *const State, bw: i32, fonts: ui.Fonts) u64 {
+fn barCacheKey(s: *const State, bw: i32, fonts: ui.Fonts, mode: ui_theme.Mode) u64 {
     var h = std.hash.Wyhash.init(0x5a7e_7001);
+    h.update(&.{@backingInt(mode)});
     h.update(std.mem.asBytes(&bw));
     h.update(s.query.text());
     h.update(std.mem.asBytes(&s.query.cursor));
@@ -1427,10 +1425,11 @@ pub fn draw(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fonts, spi
     const bw = rect.w;
 
     // Percorso veloce con cache della pillola (tutti i frame di scroll a ricerca finita).
+    const th = state.uiTheme();
     const cw: u32 = @intCast(bw + 2);
     const ch: u32 = @intCast(bar_h + 2);
     if (!s.searching and !s.pending_restart) {
-        const key = barCacheKey(s, bw, fonts);
+        const key = barCacheKey(s, bw, fonts, th.mode);
         if (!s.cache.valid or s.cache.key != key or s.cache.w != cw or s.cache.h != ch) {
             const need = @as(usize, cw) * ch * 4;
             if (s.cache.rgba.len < need) {
@@ -1439,7 +1438,7 @@ pub fn draw(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fonts, spi
             }
             if (s.cache.rgba.len >= need) {
                 @memset(s.cache.rgba[0..need], 0);
-                drawPillInto(s.cache.rgba[0..need], cw, ch, 1, 1, bw, s, fonts, spin_phase);
+                drawPillInto(s.cache.rgba[0..need], cw, ch, 1, 1, bw, s, fonts, spin_phase, th);
                 s.cache.w = cw;
                 s.cache.h = ch;
                 s.cache.key = key;
@@ -1452,7 +1451,7 @@ pub fn draw(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fonts, spi
             return;
         }
     }
-    drawPillInto(buf, W, H, bx, by, bw, s, fonts, spin_phase);
+    drawPillInto(buf, W, H, bx, by, bw, s, fonts, spin_phase, th);
     s.field_in_x0 = bx + 6 + 27;
 }
 
@@ -1475,7 +1474,7 @@ fn updateCharOffsets(s: *State, body: *glyph.Raster) void {
     s.char_count = @intCast(count);
 }
 
-fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State, fonts: ui.Fonts, spin_phase: f32) void {
+fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State, fonts: ui.Fonts, spin_phase: f32, th: *const ui_theme.Theme) void {
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
     const body = fonts.body;
@@ -1484,18 +1483,18 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State,
     const small_lh = ui.Fonts.lineH(small);
 
     // Cornice esterna + corpo opaco/semiopaco (leggibile anche su vetro).
-    canvas.fillRoundedRect(@floatFromInt(bx - 1), @floatFromInt(by - 1), @floatFromInt(bw + 2), @floatFromInt(bar_h + 2), 11.0, bar_border);
-    canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(by), @floatFromInt(bw), @floatFromInt(bar_h), 10.0, bar_bg);
+    canvas.fillRoundedRect(@floatFromInt(bx - 1), @floatFromInt(by - 1), @floatFromInt(bw + 2), @floatFromInt(bar_h + 2), 11.0, th.bar_border);
+    canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(by), @floatFromInt(bw), @floatFromInt(bar_h), 10.0, th.bar_bg);
 
     // Testo di stato a destra: contatore «k / N», «nessun risultato», o spinner.
     var status_buf: [48]u8 = undefined;
     var status_str: []const u8 = "";
-    var status_rgb = ui.dim;
+    var status_rgb = th.dim;
     const total = s.results.len();
     const busy = s.searching or s.pending_restart;
     if (s.pdf_unsupported) {
         status_str = if (bw >= 300) "non supportata" else "n/d";
-        status_rgb = ui.warn;
+        status_rgb = th.warn;
     } else if (busy) {
         status_str = if (total > 0)
             (std.fmt.bufPrint(&status_buf, "{d} / {d}{s}", .{ @min(s.active + 1, total), total, if (s.capped) "+" else "" }) catch "")
@@ -1504,11 +1503,11 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State,
     } else if (s.query.len > 0 and s.search_done) {
         if (total == 0) {
             status_str = if (bw >= 280) "nessun risultato" else "0 / 0";
-            status_rgb = ui.warn;
+            status_rgb = th.warn;
         } else {
             const k = if (s.active_valid and s.active < total) s.active + 1 else 1;
             status_str = std.fmt.bufPrint(&status_buf, "{d} / {d}{s}", .{ k, total, if (s.capped) "+" else "" }) catch "";
-            status_rgb = ui.dim;
+            status_rgb = th.dim;
         }
     }
 
@@ -1522,10 +1521,10 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State,
     const fh = bar_h - 10;
     const fw = @max(64, bw - 12 - right_reserved);
     s.field_fw = fw;
-    canvas.fillRoundedRect(@floatFromInt(fx), @floatFromInt(fy), @floatFromInt(fw), @floatFromInt(fh), 7.0, field_bg);
+    canvas.fillRoundedRect(@floatFromInt(fx), @floatFromInt(fy), @floatFromInt(fw), @floatFromInt(fh), 7.0, th.field_bg);
 
     // Lente a sinistra dentro il campo.
-    ui.searchIcon(&canvas, @floatFromInt(fx + 14), @floatFromInt(fy + @divTrunc(fh, 2)), 13.0, paint.Color.rgba(ui.dim[0], ui.dim[1], ui.dim[2], 1.0));
+    ui.searchIcon(&canvas, @floatFromInt(fx + 14), @floatFromInt(fy + @divTrunc(fh, 2)), 13.0, paint.Color.rgba(th.dim[0], th.dim[1], th.dim[2], 1.0));
 
     const in_x = fx + 27;
     const in_max = @max(24, fw - 33);
@@ -1535,8 +1534,8 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State,
 
     if (q.len == 0) {
         s.text_shift = 0;
-        _ = ui.text(buf, W, H, body, in_x, in_base, "Cerca…", ui.faint, .{ .max_w = in_max });
-        canvas.fillRoundedRect(@floatFromInt(in_x - 2), @floatFromInt(fy + 5), 2.0, @floatFromInt(fh - 10), 1.0, paint.Color.rgba(ui.fg[0], ui.fg[1], ui.fg[2], 0.9));
+        _ = ui.text(buf, W, H, body, in_x, in_base, "Cerca…", th.faint, .{ .max_w = in_max });
+        canvas.fillRoundedRect(@floatFromInt(in_x - 2), @floatFromInt(fy + 5), 2.0, @floatFromInt(fh - 10), 1.0, paint.Color.rgba(th.fg[0], th.fg[1], th.fg[2], 0.9));
     } else {
         const caret_px = ui.measure(body, .regular, q.text()[0..q.cursor]);
         const shift = @max(0, caret_px - (in_max - 6));
@@ -1546,13 +1545,13 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State,
             const sx0 = @max(in_x, tx + ui.measure(body, .regular, q.text()[0..sel.start]));
             const sx1 = @min(in_x + in_max, tx + ui.measure(body, .regular, q.text()[0..sel.end]));
             if (sx1 > sx0) {
-                canvas.fillRoundedRect(@floatFromInt(sx0 - 1), @floatFromInt(fy + 4), @floatFromInt(sx1 - sx0 + 2), @floatFromInt(fh - 8), 3.0, paint.Color.rgba(122, 162, 255, 0.42));
+                canvas.fillRoundedRect(@floatFromInt(sx0 - 1), @floatFromInt(fy + 4), @floatFromInt(sx1 - sx0 + 2), @floatFromInt(fh - 8), 3.0, th.input_sel);
             }
         }
-        _ = ui.text(buf, W, H, body, tx, in_base, q.text(), ui.fg, .{ .x_lo = in_x, .x_hi = in_x + in_max });
+        _ = ui.text(buf, W, H, body, tx, in_base, q.text(), th.fg, .{ .x_lo = in_x, .x_hi = in_x + in_max });
         if (q.selection() == null) {
             const cx = std.math.clamp(tx + caret_px, in_x, in_x + in_max);
-            canvas.fillRoundedRect(@floatFromInt(cx), @floatFromInt(fy + 5), 2.0, @floatFromInt(fh - 10), 1.0, paint.Color.rgba(ui.fg[0], ui.fg[1], ui.fg[2], 0.9));
+            canvas.fillRoundedRect(@floatFromInt(cx), @floatFromInt(fy + 5), 2.0, @floatFromInt(fh - 10), 1.0, paint.Color.rgba(th.fg[0], th.fg[1], th.fg[2], 0.9));
         }
     }
 
@@ -1561,7 +1560,7 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State,
     if (busy) {
         const scx: f32 = @floatFromInt(right_x - 9);
         const scy: f32 = @floatFromInt(by + @divTrunc(bar_h, 2));
-        canvas.drawSpinner(scx, scy, 7.0, 2.0, spin_phase, paint.Color.rgba(205, 210, 230, 1.0));
+        canvas.drawSpinner(scx, scy, 7.0, 2.0, spin_phase, th.spinner);
         right_x -= spin_space;
     }
     if (status_str.len > 0) {

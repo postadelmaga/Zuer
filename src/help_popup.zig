@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const zicro = @import("zicro");
 const paint = zicro.paint;
 const glyph = @import("glyph.zig");
+const ui_theme = @import("ui_theme.zig");
 const yt_search = @import("yt_search.zig");
 
 const Entry = struct { k: []const u8, d: []const u8 };
@@ -63,11 +64,6 @@ pub const sections = [_]Section{
     } },
 };
 
-const panel_bg = paint.Color.rgba(13, 15, 22, 0.97);
-const title_fg = [3]u8{ 120, 160, 255 };
-const key_fg = [3]u8{ 235, 238, 245 };
-const desc_fg = [3]u8{ 150, 158, 175 };
-
 const key_cols = 21; // larghezza della colonna tasti, in caratteri
 const desc_cols = 31;
 
@@ -78,7 +74,7 @@ fn sectionRows(s: Section) usize {
 
 /// Disegna il popup al centro del frame `W`×`H` (due colonne se c'è posto).
 /// Con `shared.mutex` acquisito o comunque fuori da altre scritture del buffer.
-pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster) void {
+pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, th: *const ui_theme.Theme) void {
     if (W < 200 or H < 160) return;
     const adv = raster.advance;
     const line_h = raster.ascent - raster.descent + 4;
@@ -112,7 +108,8 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster) void {
 
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
-    canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pw), @floatFromInt(ph), 14.0, panel_bg);
+    canvas.fillRoundedRect(@floatFromInt(px - 1), @floatFromInt(py - 1), @floatFromInt(pw + 2), @floatFromInt(ph + 2), 15.0, th.panel_border);
+    canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pw), @floatFromInt(ph), 14.0, th.panel_bg);
 
     const y_end = py + ph - pad + line_h;
     var col: i32 = 0;
@@ -124,12 +121,12 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster) void {
         }
         const x = px + pad + col * (col_w + pad);
         const max_w = px + pw - pad - x;
-        if (y + line_h <= y_end) _ = yt_search.drawText(buf, W, H, raster, x, y + raster.ascent, s.title, title_fg, max_w);
+        if (y + line_h <= y_end) _ = yt_search.drawText(buf, W, H, raster, x, y + raster.ascent, s.title, th.accent_rgb, max_w);
         y += line_h;
         for (s.entries) |e| {
             if (y + line_h > y_end) break;
-            _ = yt_search.drawText(buf, W, H, raster, x, y + raster.ascent, e.k, key_fg, @min(max_w, (key_cols - 1) * adv));
-            _ = yt_search.drawText(buf, W, H, raster, x + key_cols * adv, y + raster.ascent, e.d, desc_fg, max_w - key_cols * adv);
+            _ = yt_search.drawText(buf, W, H, raster, x, y + raster.ascent, e.k, th.fg, @min(max_w, (key_cols - 1) * adv));
+            _ = yt_search.drawText(buf, W, H, raster, x + key_cols * adv, y + raster.ascent, e.d, th.dim, max_w - key_cols * adv);
             y += line_h;
         }
         y += line_h;

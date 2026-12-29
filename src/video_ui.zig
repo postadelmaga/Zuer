@@ -15,7 +15,10 @@ const glyph = @import("glyph.zig");
 const video = @import("video.zig");
 const VideoState = video.VideoState;
 
-// ── Oscilloscopio stile Winamp (neon glow su vetro) ─────────────────────────
+// ── Oscilloscopio e overlay media (fuori da `ui_theme`) ─────────────────────
+// Tutto ciò che vive in questo file (oscilloscopio neon, controlli player e
+// sottotitoli) si disegna sopra un video o un fondo audio scuro e resta
+// intenzionalmente chiaro su velo scuro in entrambi i temi (#86).
 const osc_bg_edge = [4]u8{ 3, 5, 9, 175 };
 const osc_bg_center = [4]u8{ 10, 16, 26, 115 };
 

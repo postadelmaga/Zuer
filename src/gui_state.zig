@@ -24,6 +24,7 @@ const file_explorer = @import("file_explorer.zig");
 const search_bar = @import("search_bar.zig");
 const hud_mod = @import("hud.zig");
 const info_popup = @import("info_popup.zig");
+const ui_theme = @import("ui_theme.zig");
 const compose = @import("compose.zig");
 const TabBarState = compose.TabBarState;
 const zrame = @import("zrame");
@@ -507,6 +508,9 @@ pub const GuiAppState = struct {
     // file di testo corrente e tiene lo scroll agganciato al fondo se ci si era.
     // Immutabile post-init.
     follow: bool = false,
+    /// Tema grafico attivo, letto da un solo punto atomico (nessuna globale nuda):
+    /// tutti i thread usano `themeMode()` / `uiTheme()`.
+    theme_mode: std.atomic.Value(u8) = .init(@backingInt(ui_theme.Mode.dark)),
 
     // Stato file (lista della cartella): popolata da `initFileList` prima dello
     // spawn dei thread; `current_file_index` è poi mutato solo dal thread
@@ -560,6 +564,14 @@ pub const GuiAppState = struct {
     shared: Shared = .{},
     nav: Nav = .{},
     pf: Pf = .{},
+
+    pub fn themeMode(self: *const GuiAppState) ui_theme.Mode {
+        return ui_theme.Mode.fromU8(self.theme_mode.load(.acquire));
+    }
+
+    pub fn uiTheme(self: *const GuiAppState) *const ui_theme.Theme {
+        return ui_theme.get(self.themeMode());
+    }
 
     /// Ricostruisce la geometria dal buffer staging (il vertex buffer GPU: vertici
     /// interleaved pos+normal+uv+tangent a stride 48, poi indici u32) e la
@@ -743,36 +755,20 @@ pub fn isInsideArchive(path: []const u8) bool {
 /// minimale ed elegante, uguale per ogni tipo di file (immagine, video, pdf, mesh…).
 /// Il margin resta abbastanza ampio da ospitare l'ombra senza tagliarla.
 pub fn minimalFrame(s: zrame.Style) zrame.Style {
+    return minimalFrameForTheme(s, &ui_theme.dark);
+}
+
+pub fn minimalFrameForTheme(s: zrame.Style, th: *const ui_theme.Theme) zrame.Style {
     var out = s;
-    // Il contenuto occupa TUTTA la finestra: nessun gutter, nessuna ombra (che
-    // dovrebbe vivere nel gutter). Della cornice resta solo la forma: gli angoli
-    // arrotondati del pannello (`corner_radius`) ritagliano il contenuto in modo
-    // concentrico e anti-aliasato, senza fascia di dissolvenza lungo i bordi —
-    // il vetro/fumo del preset si vede solo negli angoli, dove il contenuto è
-    // ritagliato, non come cornice.
-    // Nessun gutter e nessuna ombra: con una fascia trasparente intorno al
-    // pannello il compositor vi applicava blur/tinta e l'ombra diventava una banda
-    // scura netta (provato: non va). La definizione la danno l'anello da 1 px e
-    // la dissolvenza degli angoli qui sotto.
     out.margin = 0;
     out.shadow_blur = 0;
     out.shadow_offset_y = 0;
-    // Vetro noir/fumé per ciò che resta scoperto (angoli, contenuti con alpha,
-    // documenti di testo col fondo trasparente): spinge la tinta del preset verso
-    // il nero e la rende più coprente, così il testo chiaro stacca sul blur del
-    // compositor; lo sheen dà il gradiente "fumo" verticale.
-    out.glass = .{ .r = out.glass.r * 0.35, .g = out.glass.g * 0.35, .b = out.glass.b * 0.42, .a = @max(out.glass.a, 0.85) };
-    out.sheen = @max(out.sheen, 0.14);
+    out.glass = th.glass_tint;
+    out.sheen = th.glass_sheen;
     out.content_fade_width = 0;
     out.content_radius = out.corner_radius; // concentrico: margine 0
-    // Niente dissolvenza negli angoli: il pannello di vetro (noir, quasi opaco)
-    // sta SOTTO il contenuto, quindi sfumare il contenuto scopre il vetro scuro e
-    // l'angolo mostra un arco nero invece di fondersi col desktop (provato: non
-    // va). Il ritaglio anti-aliasato del pannello basta.
     out.corner_fade_width = 0;
-    // Anello di definizione 1 px sopra il contenuto (chiaro in alto, scuro in
-    // basso): una finestra chiara senza cornice altrimenti "sparisce" su fondo chiaro.
-    out.edge_ring_alpha = 0.10;
+    out.edge_ring_alpha = th.edge_ring_alpha;
     return out;
 }
 

@@ -17,6 +17,13 @@ const Rgb = glyph.Rgb;
 
 pub const Mode = enum(u8) {
     dark = 0,
+
+    pub fn fromU8(v: u8) Mode {
+        return switch (v) {
+            0 => .dark,
+            else => .dark,
+        };
+    }
 };
 
 pub const Theme = struct {

@@ -25,6 +25,7 @@ const WinKind = layout.WinKind;
 const compose = @import("compose.zig");
 const glyph = @import("glyph.zig");
 const overlay_ui = @import("overlay_ui.zig");
+const ui_theme = @import("ui_theme.zig");
 const max_tabs = compose.max_tabs;
 // Stato condiviso dell'app (GuiAppState raggruppato per lock + helper posseduti).
 const gui_state_mod = @import("gui_state.zig");
@@ -81,7 +82,8 @@ const text_zoom_max: f32 = 6.0;
 /// chiamante deve trattare lo stato condiviso come potenzialmente cambiato.
 fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) std.ArrayList(decoder_mod.Decoded) {
     const pointsize: usize = @intFromFloat(@round(14.0 * text_zoom));
-    const opts = text_render.RenderOpts{ .width = @max(width, 64), .pointsize = @max(pointsize, 6) };
+    const th = state.uiTheme();
+    const opts = text_render.RenderOpts{ .width = @max(width, 64), .pointsize = @max(pointsize, 6), .theme = th };
 
     // GPU solo se riesce: renderer assente, fallito o perso → percorso CPU qui sotto.
     // Il markdown ha solo il percorso CPU (impaginazione proporzionale).
@@ -139,7 +141,7 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) std.ArrayList(
     var tb_local: compose.TabBarState = .{};
     if (ok and dec == .workbook) {
         const wb = &dec.workbook;
-        if (text_render.renderTabBar(state.gpa, &state.raster_cache, wb.sheets, wb.active, @max(width, 64), &tb_local.bounds)) |img_val| {
+        if (text_render.renderTabBar(state.gpa, &state.raster_cache, wb.sheets, wb.active, @max(width, 64), &tb_local.bounds, th)) |img_val| {
             var img = img_val;
             defer img.deinit(state.gpa);
             tb_local.w = @intCast(img.width);
@@ -360,7 +362,7 @@ fn followPoll(state: *GuiAppState, viewport_h: u32) bool {
 /// fornisce la fase temporale in secondi. Quando `bbox_only` è vero il resto del
 /// framebuffer è già trasparente (stessa taglia, nessun overlay): si azzera solo
 /// il riquadro dello spinner invece dell'intero buffer a 60 Hz.
-fn drawLoader(buf: []u8, W: u32, H: u32, frame: u32, bbox_only: bool) void {
+fn drawLoader(buf: []u8, W: u32, H: u32, frame: u32, bbox_only: bool, th: *const ui_theme.Theme) void {
     const cx: f32 = @as(f32, @floatFromInt(W)) / 2.0;
     const cy: f32 = @as(f32, @floatFromInt(H)) / 2.0;
     const radius: f32 = @max(@as(f32, @floatFromInt(@min(W, H))) / 14.0, 18.0);
@@ -392,7 +394,7 @@ fn drawLoader(buf: []u8, W: u32, H: u32, frame: u32, bbox_only: bool) void {
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
     const phase: f32 = @as(f32, @floatFromInt(frame)) / 60.0; // clock ~60 Hz → secondi
-    canvas.drawSpinner(cx, cy, radius, width, phase, paint.Color.rgba(205, 210, 230, 1.0));
+    canvas.drawSpinner(cx, cy, radius, width, phase, th.spinner);
 }
 
 const blendLabelPx = compose.blendPixel;
@@ -527,6 +529,8 @@ fn drawFilenameLabel(
     label_hover: bool,
     truncated_badge: bool,
     trunc_hover: bool,
+    th: *const ui_theme.Theme,
+    on_media: bool,
 ) void {
     print_mod.button.store(0, .monotonic);
     gui_state_mod.label_rect.store(0, .monotonic);
@@ -562,24 +566,34 @@ fn drawFilenameLabel(
         gui_state_mod.label_rect.store(gui_state_mod.packLabelRect(box_x, box_y, box_w, box_h), .monotonic);
     }
 
-    // Sfondo pill scuro via il Canvas straight di zicro (buffer 4-allineato).
+    // Sfondo pill via il Canvas straight di zicro (buffer 4-allineato).
+    // Sopra foto/video/3D (`on_media`) resta testo chiaro su velo scuro in
+    // entrambi i temi; sopra documenti di testo segue la palette del tema.
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
     if (print_btn) |hover| {
         const bx = wi - margin - btn_s;
         const by = box_y + @divTrunc(box_h - btn_s, 2);
-        if (bx > box_x + box_w) print_mod.drawButton(&canvas, @floatFromInt(bx), @floatFromInt(by), @floatFromInt(btn_s), alpha, hover);
+        if (bx > box_x + box_w) print_mod.drawButton(&canvas, @floatFromInt(bx), @floatFromInt(by), @floatFromInt(btn_s), alpha, hover, th, on_media);
     }
     const hover_hi = clickable and label_hover;
-    if (hover_hi) {
-        canvas.fillRoundedRect(@floatFromInt(box_x - 1), @floatFromInt(box_y - 1), @floatFromInt(box_w + 2), @floatFromInt(box_h + 2), 7.0, paint.Color.rgba(128, 178, 255, 0.55 * alpha));
-        canvas.fillRoundedRect(@floatFromInt(box_x), @floatFromInt(box_y), @floatFromInt(box_w), @floatFromInt(box_h), 6.0, paint.Color.rgba(34, 42, 66, 0.88 * alpha));
+    const label_fg: [3]u8 = if (on_media) .{ 235, 238, 245 } else th.fg;
+    if (on_media) {
+        if (hover_hi) {
+            canvas.fillRoundedRect(@floatFromInt(box_x - 1), @floatFromInt(box_y - 1), @floatFromInt(box_w + 2), @floatFromInt(box_h + 2), 7.0, paint.Color.rgba(128, 178, 255, 0.55 * alpha));
+            canvas.fillRoundedRect(@floatFromInt(box_x), @floatFromInt(box_y), @floatFromInt(box_w), @floatFromInt(box_h), 6.0, paint.Color.rgba(34, 42, 66, 0.88 * alpha));
+        } else {
+            canvas.fillRoundedRect(@floatFromInt(box_x), @floatFromInt(box_y), @floatFromInt(box_w), @floatFromInt(box_h), 6.0, paint.Color.rgba(16, 18, 26, 0.62 * alpha));
+        }
     } else {
-        canvas.fillRoundedRect(@floatFromInt(box_x), @floatFromInt(box_y), @floatFromInt(box_w), @floatFromInt(box_h), 6.0, paint.Color.rgba(16, 18, 26, 0.62 * alpha));
+        const bcol = if (hover_hi) th.pill_border_hi else th.pill_border;
+        const fcol = if (hover_hi) th.pill_bg_hi else th.pill_bg;
+        canvas.fillRoundedRect(@floatFromInt(box_x - 1), @floatFromInt(box_y - 1), @floatFromInt(box_w + 2), @floatFromInt(box_h + 2), 7.0, zicro.theme.alpha(bcol, bcol.a * alpha));
+        canvas.fillRoundedRect(@floatFromInt(box_x), @floatFromInt(box_y), @floatFromInt(box_w), @floatFromInt(box_h), 6.0, zicro.theme.alpha(fcol, fcol.a * alpha));
     }
 
     const baseline = box_y + pad_y + asc;
-    drawMonoLabelText(buf, W, H, raster, name, box_x + pad_x, baseline, .{ 235, 238, 245 }, alpha);
+    drawMonoLabelText(buf, W, H, raster, name, box_x + pad_x, baseline, label_fg, alpha);
 
     // Badge discreto «incompleto» in colore warn a sinistra del nome (#89).
     if (truncated_badge) {
@@ -590,9 +604,11 @@ fn drawFilenameLabel(
             gui_state_mod.trunc_badge_rect.store(bx, box_y, bw, box_h);
             const border_a: f32 = if (trunc_hover) 0.85 else 0.55;
             const fill_a: f32 = if (trunc_hover) 0.90 else 0.78;
-            canvas.fillRoundedRect(@floatFromInt(bx - 1), @floatFromInt(box_y - 1), @floatFromInt(bw + 2), @floatFromInt(box_h + 2), 7.0, paint.Color.rgba(overlay_ui.warn[0], overlay_ui.warn[1], overlay_ui.warn[2], border_a * alpha));
-            canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(box_y), @floatFromInt(bw), @floatFromInt(box_h), 6.0, paint.Color.rgba(38, 28, 16, fill_a * alpha));
-            drawMonoLabelText(buf, W, H, raster, btxt, bx + pad_x, baseline, overlay_ui.warn, alpha);
+            const w_col = if (on_media) ui_theme.dark.warn else th.warn;
+            const w_bg = if (on_media) ui_theme.dark.warn_bg else th.warn_bg;
+            canvas.fillRoundedRect(@floatFromInt(bx - 1), @floatFromInt(box_y - 1), @floatFromInt(bw + 2), @floatFromInt(box_h + 2), 7.0, paint.Color.rgba(w_col[0], w_col[1], w_col[2], border_a * alpha));
+            canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(box_y), @floatFromInt(bw), @floatFromInt(box_h), 6.0, zicro.theme.alpha(w_bg, fill_a * alpha));
+            drawMonoLabelText(buf, W, H, raster, btxt, bx + pad_x, baseline, w_col, alpha);
         }
     }
 }
@@ -600,12 +616,13 @@ fn drawFilenameLabel(
 /// Popup sopra ogni altro overlay: guida dei tasti o scheda informazioni (uno solo
 /// alla volta). Con `shared.mutex` acquisito.
 fn drawPopups(state: *GuiAppState, buf: []u8, W: u32, H: u32, raster: *glyph.Raster) void {
+    const th = state.uiTheme();
     if (state.shared.help) {
-        help_popup.draw(buf, W, H, raster);
+        help_popup.draw(buf, W, H, raster, th);
     } else if (state.shared.info) {
-        info_popup.draw(buf, W, H, raster, &state.shared.info_card);
+        info_popup.draw(buf, W, H, raster, &state.shared.info_card, th);
     }
-    print_mod.draw(buf, W, H, raster, &state.shared.print);
+    print_mod.draw(buf, W, H, raster, &state.shared.print, th);
 }
 
 /// Assicura che il framebuffer RGBA del worker (`composited_rgba`, 4-byte
@@ -660,9 +677,12 @@ fn drawLinkPillLocked(state: *GuiAppState, buf: []u8, W: u32, H: u32, small: *gl
     gui_state_mod.pdf_hud_rect.clear();
     if (W < 120 or H < 60) return;
     const sh = &state.shared;
+    const on_media = in_video or !sh.is_text;
+    // Sopra video/foto/PDF/3D la pillola resta chiara su velo scuro in entrambi i temi.
+    const th = if (on_media) &ui_theme.dark else state.uiTheme();
     var disp_buf: [512]u8 = undefined;
     var msg_txt: []const u8 = "";
-    var fg_rgb = overlay_ui.fg;
+    var fg_rgb = th.fg;
     var alpha: f32 = 1.0;
     var is_pdf_clickable = false;
     var is_jump_input = false;
@@ -679,7 +699,7 @@ fn drawLinkPillLocked(state: *GuiAppState, buf: []u8, W: u32, H: u32, small: *gl
     } else if (sh.hud_kind == .status and sh.link_msg_s > 0) {
         if (sh.link_msg) |m| {
             msg_txt = md_link.sanitizeDisplayUrl(&disp_buf, m);
-            fg_rgb = if (sh.link_msg_warn) overlay_ui.warn else overlay_ui.fg;
+            fg_rgb = if (sh.link_msg_warn) th.warn else th.fg;
             alpha = hud_mod.fadeAlpha(sh.link_msg_s);
         }
     } else if (sh.hud_kind == .pdf_page and sh.link_msg_s > 0 and
@@ -691,7 +711,7 @@ fn drawLinkPillLocked(state: *GuiAppState, buf: []u8, W: u32, H: u32, small: *gl
         is_pdf_clickable = alpha > 0.05;
     } else if (sh.trunc_hover and sh.truncation_reason.len > 0) {
         msg_txt = md_link.sanitizeDisplayUrl(&disp_buf, sh.truncation_reason);
-        fg_rgb = overlay_ui.warn;
+        fg_rgb = th.warn;
     }
     if (msg_txt.len == 0) {
         const hover = sh.md_hover_link orelse return;
@@ -724,21 +744,17 @@ fn drawLinkPillLocked(state: *GuiAppState, buf: []u8, W: u32, H: u32, small: *gl
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
     const hi_border = is_jump_input or (is_pdf_clickable and sh.pdf_hud_hover);
-    const border_col = if (hi_border)
-        paint.Color.rgba(128, 178, 255, (if (is_jump_input) @as(f32, 0.78) else 0.55) * alpha)
-    else
-        paint.Color.rgba(255, 255, 255, 0.14 * alpha);
-    const bg_col = if (hi_border)
-        paint.Color.rgba(28, 34, 52, 0.94 * alpha)
-    else
-        paint.Color.rgba(15, 17, 25, 0.94 * alpha);
+    const border_base = if (hi_border) th.bar_border_hi else th.bar_border;
+    const bg_base = if (hi_border) th.bar_bg_hi else th.bar_bg;
+    const border_col = zicro.theme.alpha(border_base, border_base.a * alpha);
+    const bg_col = zicro.theme.alpha(bg_base, bg_base.a * alpha);
     canvas.fillRoundedRect(@floatFromInt(px - 1), @floatFromInt(py - 1), @floatFromInt(pill_w + 2), @floatFromInt(pill_h + 2), 8.0, border_col);
     canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pill_w), @floatFromInt(pill_h), 7.0, bg_col);
     const base = py + pad_y + small.ascent;
     _ = overlay_ui.text(buf, W, H, small, px + pad_x, base, msg_txt, fg_rgb, .{ .max_w = max_text_w, .alpha = alpha });
     if (caret_after_prefix) |pref| {
         const cx = px + pad_x + overlay_ui.measure(small, .regular, pref) + 1;
-        canvas.fillRoundedRect(@floatFromInt(cx), @floatFromInt(py + pad_y + 1), 1.5, @floatFromInt(@max(lh - 2, 8)), 0.5, paint.Color.rgba(128, 178, 255, 0.95));
+        canvas.fillRoundedRect(@floatFromInt(cx), @floatFromInt(py + pad_y + 1), 1.5, @floatFromInt(@max(lh - 2, 8)), 0.5, zicro.theme.alpha(th.accent, 0.95));
     }
 }
 
@@ -1115,7 +1131,7 @@ fn renderWorker(
                 continue;
             }
             const bbox_only = !overlay_open and loader_clean_w == cur_w and loader_clean_h == cur_h;
-            drawLoader(composited_rgba.*, cur_w, cur_h, spin_frame, bbox_only);
+            drawLoader(composited_rgba.*, cur_w, cur_h, spin_frame, bbox_only, state.uiTheme());
             if (overlay_open) {
                 loader_clean_w = 0;
                 full_frame_w = 0;
@@ -1252,7 +1268,7 @@ fn renderWorker(
                             const ctrl_top = if (vs.controls > 0.01) fr.h -| videomod.controlsBandRows(fr.h) else fr.h;
                             if (lr.y + lr.h <= ctrl_top) {
                                 clearRectRgba(composited_rgba.*, fr.w, lr);
-                                drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, lname, label_alpha, null, vid_clickable, vid_label_hover, false, false);
+                                drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, lname, label_alpha, null, vid_clickable, vid_label_hover, false, false, state.uiTheme(), true);
                                 pres_dirty = lr;
                                 label_only_done = true;
                             }
@@ -1290,7 +1306,7 @@ fn renderWorker(
                     videomod.drawVideoControls(composited_rgba.*, fr.w, fr.h, vs, raster, gpu_video and !state.shared.yt.subs_on);
                     // Fuori dalla fascia dei controlli il buffer è già quello buono.
                     if (pres_dirty == null) {
-                        if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, gui_state_mod.labelName(state), label_alpha, null, vid_clickable, vid_label_hover, false, false);
+                        if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, gui_state_mod.labelName(state), label_alpha, null, vid_clickable, vid_label_hover, false, false, state.uiTheme(), true);
                         vid_full_w = fr.w;
                         vid_full_h = fr.h;
                     }
@@ -1614,6 +1630,7 @@ fn renderWorker(
                     const hb = m.pad_y + m.line_h;
                     break :blk if (hb > 0) @min(@as(u32, @intCast(hb)), cur_h) else 0;
                 } else 0;
+                const th = state.uiTheme();
                 if (state.shared.text_doc) |*doc| {
                     // Layout ritenuto: dipingi SOLO le righe visibili direttamente
                     // nel frame (stessa geometria di selezione/hit-test). Le
@@ -1621,18 +1638,18 @@ fn renderWorker(
                     // header ancorato); documenti e markdown quello a griglia.
                     const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
                     if (doc.table != null) {
-                        text_render.paintTableViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band) catch |e| {
+                        text_render.paintTableViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, th) catch |e| {
                             std.debug.print("[gui] paintTableViewport fallito: {s}\n", .{@errorName(e)});
                         };
                     } else if (doc.md != null) {
-                        text_render.paintMdViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst) catch |e| {
+                        text_render.paintMdViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th) catch |e| {
                             std.debug.print("[gui] paintMdViewport fallito: {s}\n", .{@errorName(e)});
                         };
                         if (state.shared.md_hover_link) |hlink| {
-                            text_render.drawMdLinkHover(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, hlink);
+                            text_render.drawMdLinkHover(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, hlink, th);
                         }
                     } else {
-                        text_render.paintDocViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst) catch |e| {
+                        text_render.paintDocViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th) catch |e| {
                             std.debug.print("[gui] paintDocViewport fallito: {s}\n", .{@errorName(e)});
                         };
                     }
@@ -1647,7 +1664,7 @@ fn renderWorker(
                 // Listato archivio: evidenzia la riga selezionata (overlay, nessuna
                 // ri-rasterizzazione della tabella bitmap).
                 if (state.shared.is_table and state.shared.table_sel_row >= 0) {
-                    compose.drawTableRowHighlight(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_metrics, state.shared.table_sel_row, header_band);
+                    compose.drawTableRowHighlight(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_metrics, state.shared.table_sel_row, header_band, th);
                 }
                 // Evidenziazione match di ricerca nel viewport (solo i visibili, O(log M + vis)).
                 if (state.shared.search.open and state.shared.search.results.len() > 0) {
@@ -1657,13 +1674,13 @@ fn renderWorker(
                         switch (state.shared.search.results) {
                             .none => {},
                             .text => |ms| if (state.shared.decoded.textSlice()) |txt| {
-                                text_render.drawTextMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.text_metrics, txt, doc.row_spans, ms, act_idx);
+                                text_render.drawTextMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.text_metrics, txt, doc.row_spans, ms, act_idx, th);
                             },
                             .markdown => |ms| if (doc.md != null) {
-                                text_render.drawMdMatches(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, ms, act_idx);
+                                text_render.drawMdMatches(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, ms, act_idx, th);
                             },
                             .table => |ms| if (doc.table) |*tl| {
-                                text_render.drawTableMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, tl, ms, act_idx);
+                                text_render.drawTableMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, tl, ms, act_idx, th);
                             },
                             .pdf => {},
                         }
@@ -1673,11 +1690,11 @@ fn renderWorker(
                 const tbl_doc: ?*const text_render.TableLayout = if (state.shared.text_doc) |*d| (if (d.table) |*tl| tl else null) else null;
                 if (state.shared.sel_active and md_doc != null) {
                     const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
-                    text_render.drawMdSelection(md_doc.?, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.sel_a, state.shared.sel_b);
+                    text_render.drawMdSelection(md_doc.?, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.sel_a, state.shared.sel_b, th);
                 } else if (state.shared.sel_active and tbl_doc != null) {
-                    compose.drawTableSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_metrics, tbl_doc.?, state.shared.sel_a, state.shared.sel_b);
+                    compose.drawTableSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_metrics, tbl_doc.?, state.shared.sel_a, state.shared.sel_b, th);
                 } else if (state.shared.sel_active) {
-                    compose.drawTextSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w, state.shared.text_metrics, state.shared.text_lines.items, state.shared.sel_a, state.shared.sel_b);
+                    compose.drawTextSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w, state.shared.text_metrics, state.shared.text_lines.items, state.shared.sel_a, state.shared.sel_b, th);
                 }
                 // Scrollbar flottanti egui, disegnate dal Canvas straight di zicro
                 // direttamente sul frame RGBA8 (rilettura []u8 → []u32 aliasata).
@@ -1718,7 +1735,7 @@ fn renderWorker(
                     if (state.shared.search.open and state.shared.search.results == .pdf and state.shared.search.results.pdf.matches.len > 0) {
                         const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(state.shared.current_file_path).pageNumber());
                         const act_idx: ?usize = if (state.shared.search.active_valid) state.shared.search.active else null;
-                        text_render.drawPdfMatches(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, cur_page, state.shared.search.results.pdf, act_idx);
+                        text_render.drawPdfMatches(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, cur_page, state.shared.search.results.pdf, act_idx, state.uiTheme());
                     }
                 }
             }
@@ -1730,7 +1747,7 @@ fn renderWorker(
                 if (!state.shared.search.open) {
                     if (name_raster) |*r| {
                         const clickable = state.shared.source == .file and state.shared.current_file_path.len > 0;
-                        drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, gui_state_mod.labelName(state), label_alpha, if (print_mod.printable(state)) state.shared.print.hover else null, clickable, state.shared.label_hover, state.shared.truncation_reason.len > 0, state.shared.trunc_hover);
+                        drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, gui_state_mod.labelName(state), label_alpha, if (print_mod.printable(state)) state.shared.print.hover else null, clickable, state.shared.label_hover, state.shared.truncation_reason.len > 0, state.shared.trunc_hover, state.uiTheme(), !state.shared.is_text);
                     } else {
                         print_mod.button.store(0, .monotonic);
                         gui_state_mod.label_rect.store(0, .monotonic);
@@ -1914,7 +1931,7 @@ fn renderWorker(
                     compose.composeFrame(composited_rgba.*, cur_w, cur_h, mr, cur_w, cur_h, 0, 1.0, 0.0, 0.0, null, false, .checker);
                 }
                 if (name_raster) |*r| {
-                    drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, mesh_name_buf[0..mesh_name_len], label_alpha, null, mesh_clickable, mesh_label_hover, mesh_truncated, mesh_trunc_hover);
+                    drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, mesh_name_buf[0..mesh_name_len], label_alpha, null, mesh_clickable, mesh_label_hover, mesh_truncated, mesh_trunc_hover, state.uiTheme(), true);
                 } else {
                     print_mod.button.store(0, .monotonic);
                     gui_state_mod.label_rect.store(0, .monotonic);

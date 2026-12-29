@@ -451,11 +451,23 @@ pub const RunLut = struct {
     px: [256]u32,
 
     pub fn init(bg_rgb: Rgb, fg_rgb: Rgb, opaque_bg: bool) RunLut {
+        return initWithKey(bg_rgb, bg_rgb, fg_rgb, opaque_bg);
+    }
+
+    /// Come `init`, ma distingue la parola sentinella dello sfondo (`key_rgb`,
+    /// tipicamente la key di trasparenza `#080810` con alpha 0) dal colore di
+    /// fusione per l'anti-aliasing (`blend_bg`): così nel tema chiaro i bordi dei
+    /// glifi si fondono contro il vetro chiaro invece che contro `#080810`.
+    pub fn initGlass(key_rgb: Rgb, blend_bg: Rgb, fg_rgb: Rgb) RunLut {
+        return initWithKey(key_rgb, blend_bg, fg_rgb, false);
+    }
+
+    fn initWithKey(key_rgb: Rgb, blend_bg: Rgb, fg_rgb: Rgb, opaque_bg: bool) RunLut {
         const bg_a: u32 = if (opaque_bg) 0xFF else 0;
-        const bg_w: u32 = @as(u32, bg_rgb.r) | (@as(u32, bg_rgb.g) << 8) | (@as(u32, bg_rgb.b) << 16) | (bg_a << 24);
+        const bg_w: u32 = @as(u32, key_rgb.r) | (@as(u32, key_rgb.g) << 8) | (@as(u32, key_rgb.b) << 16) | (bg_a << 24);
         var out: RunLut = .{ .bg_word = bg_w, .px = undefined };
         out.px[0] = bg_w;
-        const bg_lin = [3]f32{ srgb_to_linear[bg_rgb.r], srgb_to_linear[bg_rgb.g], srgb_to_linear[bg_rgb.b] };
+        const bg_lin = [3]f32{ srgb_to_linear[blend_bg.r], srgb_to_linear[blend_bg.g], srgb_to_linear[blend_bg.b] };
         const fg_lin = [3]f32{ srgb_to_linear[fg_rgb.r], srgb_to_linear[fg_rgb.g], srgb_to_linear[fg_rgb.b] };
         var cov: usize = 1;
         while (cov < 255) : (cov += 1) {
@@ -464,10 +476,10 @@ pub const RunLut = struct {
             const r = linearToSrgb(bg_lin[0] * ia + fg_lin[0] * a);
             const g = linearToSrgb(bg_lin[1] * ia + fg_lin[1] * a);
             const b = linearToSrgb(bg_lin[2] * ia + fg_lin[2] * a);
-            const alpha: u32 = if (opaque_bg or !(r == bg_rgb.r and g == bg_rgb.g and b == bg_rgb.b)) 0xFF else 0;
+            const alpha: u32 = if (opaque_bg or !(r == key_rgb.r and g == key_rgb.g and b == key_rgb.b)) 0xFF else 0;
             out.px[cov] = @as(u32, r) | (@as(u32, g) << 8) | (@as(u32, b) << 16) | (alpha << 24);
         }
-        const fg_a: u32 = if (opaque_bg or !(fg_rgb.r == bg_rgb.r and fg_rgb.g == bg_rgb.g and fg_rgb.b == bg_rgb.b)) 0xFF else 0;
+        const fg_a: u32 = if (opaque_bg or !(fg_rgb.r == key_rgb.r and fg_rgb.g == key_rgb.g and fg_rgb.b == key_rgb.b)) 0xFF else 0;
         out.px[255] = @as(u32, fg_rgb.r) | (@as(u32, fg_rgb.g) << 8) | (@as(u32, fg_rgb.b) << 16) | (fg_a << 24);
         return out;
     }

@@ -21,6 +21,7 @@ const builtin = @import("builtin");
 const zicro = @import("zicro");
 const paint = zicro.paint;
 const glyph = @import("glyph.zig");
+const ui_theme = @import("ui_theme.zig");
 const yt_search = @import("yt_search.zig");
 const decoder_mod = @import("decoder.zig");
 const print_pdf = @import("print_pdf.zig");
@@ -135,15 +136,27 @@ pub fn printable(app_state: *GuiAppState) bool {
     };
 }
 
-/// Pulsante della stampa: un cerchio scuro come l'etichetta del nome, con una
-/// stampante disegnata a tratti (foglio in entrata, corpo, foglio in uscita).
+/// Pulsante della stampa: cerchio con stampante a tratti. Sopra foto/PDF
+/// (`on_media = true`) resta chiaro su velo scuro in entrambi i temi; sopra
+/// documenti di testo segue la palette del tema corrente.
 /// Registra il proprio rettangolo per l'hit-test (`button`).
-pub fn drawButton(canvas: *paint.Canvas, x: f32, y: f32, s: f32, alpha: f32, hover: bool) void {
+pub fn drawButton(canvas: *paint.Canvas, x: f32, y: f32, s: f32, alpha: f32, hover: bool, th: *const ui_theme.Theme, on_media: bool) void {
     button.store(packButton(x, y, s), .monotonic);
-    const bg_a: f32 = if (hover) 0.88 else 0.62;
-    canvas.fillRoundedRect(x, y, s, s, s / 2, if (hover) paint.Color.rgba(48, 56, 82, bg_a * alpha) else paint.Color.rgba(16, 18, 26, bg_a * alpha));
-    const fg = paint.Color.rgba(235, 238, 245, (if (hover) @as(f32, 1.0) else 0.9) * alpha);
-    const cut = if (hover) paint.Color.rgba(48, 56, 82, alpha) else paint.Color.rgba(16, 18, 26, alpha);
+    const fill_c: paint.Color = if (on_media)
+        // Sopra foto/PDF: sempre velo scuro con icona chiara in entrambi i temi.
+        (if (hover) paint.Color.rgba(48, 56, 82, 0.88 * alpha) else paint.Color.rgba(16, 18, 26, 0.62 * alpha))
+    else blk: {
+        const base = if (hover) th.pill_bg_hi else th.pill_bg;
+        break :blk zicro.theme.alpha(base, base.a * alpha);
+    };
+    const fg_rgb: [3]u8 = if (on_media) .{ 235, 238, 245 } else th.fg;
+    const fg = paint.Color.rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], (if (hover) @as(f32, 1.0) else 0.9) * alpha);
+    const cut = zicro.theme.alpha(fill_c, alpha);
+    if (!on_media) {
+        const b = if (hover) th.pill_border_hi else th.pill_border;
+        canvas.fillRoundedRect(x - 1, y - 1, s + 2, s + 2, (s + 2) / 2, zicro.theme.alpha(b, b.a * alpha));
+    }
+    canvas.fillRoundedRect(x, y, s, s, s / 2, fill_c);
     // Icona nel quadrato centrale (60% del cerchio).
     const i = s * 0.6;
     const ox = x + (s - i) / 2;
@@ -626,14 +639,8 @@ fn send(gpa: std.mem.Allocator, path: []const u8, title: []const u8, fit: bool, 
     return true;
 }
 
-const panel_bg = paint.Color.rgba(13, 15, 22, 0.97);
-const title_fg = [3]u8{ 120, 160, 255 };
-const text_fg = [3]u8{ 235, 238, 245 };
-const muted_fg = [3]u8{ 150, 158, 175 };
-const error_fg = [3]u8{ 255, 140, 120 };
-
 /// Pannello in basso al centro. Sotto `shared.mutex`, dal render worker.
-pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, ui: *const Ui) void {
+pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, ui: *const Ui, th: *const ui_theme.Theme) void {
     if (ui.phase == .none or W < 200 or H < 120) return;
     const adv = raster.advance;
     if (adv <= 0) return;
@@ -642,16 +649,16 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, ui: *const Ui) voi
 
     var lines: [5]struct { t: []const u8, c: [3]u8 } = undefined;
     var n: usize = 0;
-    lines[n] = .{ .t = ui.title.text(), .c = if (ui.phase == .failed) error_fg else title_fg };
+    lines[n] = .{ .t = ui.title.text(), .c = if (ui.phase == .failed) th.err else th.accent_rgb };
     n += 1;
-    lines[n] = .{ .t = ui.detail.text(), .c = muted_fg };
+    lines[n] = .{ .t = ui.detail.text(), .c = th.dim };
     n += 1;
     if (ui.phase == .confirm) {
-        lines[n] = .{ .t = "", .c = text_fg };
+        lines[n] = .{ .t = "", .c = th.fg };
         n += 1;
-        lines[n] = .{ .t = "Invio  stampa sulla stampante predefinita", .c = text_fg };
+        lines[n] = .{ .t = "Invio  stampa sulla stampante predefinita", .c = th.fg };
         n += 1;
-        lines[n] = .{ .t = "Esc    annulla", .c = text_fg };
+        lines[n] = .{ .t = "Esc    annulla", .c = th.fg };
         n += 1;
     }
 
@@ -666,7 +673,8 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, ui: *const Ui) voi
 
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
-    canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pw), @floatFromInt(ph), 14.0, panel_bg);
+    canvas.fillRoundedRect(@floatFromInt(px - 1), @floatFromInt(py - 1), @floatFromInt(pw + 2), @floatFromInt(ph + 2), 15.0, th.panel_border);
+    canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pw), @floatFromInt(ph), 14.0, th.panel_bg);
     var y = py + pad;
     for (lines[0..n]) |l| {
         _ = yt_search.drawText(buf, W, H, raster, px + pad, y + raster.ascent, l.t, l.c, pw - 2 * pad);
