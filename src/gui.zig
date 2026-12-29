@@ -667,7 +667,8 @@ fn drawOverlaysLocked(
         if (state.shared.search.searching) spin_frame.* +%= 1;
     }
     if (state.shared.fx.isActive()) {
-        if (uiFonts(ui_body, ui_small)) |f| file_explorer.drawOverlay(buf, W, H, scale, state, f);
+        if (uiFonts(ui_body, ui_small)) |f| file_explorer.drawOverlay(buf, W, H, scale, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
+        if (state.shared.fx.scanning or state.shared.fx.sorting) spin_frame.* +%= 1;
     }
     if (state.shared.yt.isActive()) {
         if (uiFonts(ui_body, ui_small)) |f| yt_search.drawOverlay(buf, W, H, scale, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
@@ -1100,9 +1101,13 @@ fn renderWorker(
         // Un cambio contenuto arma qualche present di rinforzo (vedi present_pulse).
         if (state.shared.file_changed) present_pulse = 4;
         if (present_pulse > 0) need_render = true;
-        // Spinner dell'overlay YouTube o della barra di ricerca nel documento.
+        // Spinner dell'overlay YouTube, dell'esploratore file o della barra di ricerca.
         if (state.shared.yt.isActive() and (state.shared.yt.searching or state.shared.yt.opening)) need_render = true;
         var text_animating = false;
+        if (state.shared.fx.isActive() and (state.shared.fx.scanning or state.shared.fx.sorting)) {
+            need_render = true;
+            text_animating = true;
+        }
         if (state.shared.search.open and state.shared.search.searching) {
             need_render = true;
             text_animating = true;

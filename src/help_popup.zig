@@ -56,6 +56,7 @@ pub const sections = [_]Section{
     } },
     .{ .title = "Esplora file", .entries = &.{
         .{ .k = "frecce  Invio", .d = "scegli / apri" },
+        .{ .k = mod ++ "F  /", .d = "filtra per nome" },
         .{ .k = "Backspace", .d = "cartella superiore" },
     } },
 };

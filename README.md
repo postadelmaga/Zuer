@@ -55,7 +55,7 @@ zuer tabella.csv         # nel terminale (solo Linux)
 | `Ctrl+P` (`⌘P` su macOS) o l'icona in alto | stampa PDF, immagini, testi e markdown (come li mostra) |
 | `Ctrl+F` (`⌘F` su macOS) | cerca in testo, codice, Markdown, tabelle e PDF (`Invio` / `Maiusc+Invio` per spostarsi) |
 | clic su link, `Backspace` | nei Markdown apre link web, file/cartelle locali e `#sezione`; `Backspace` torna indietro |
-| `e` `y` | esplora i file, cerca su YouTube |
+| `e` `y` | esplora i file (`Ctrl+F`/`/` filtra, pulsante ordina), cerca su YouTube |
 | `h` | tutti i tasti |
 | `Esc` | chiude il popup aperto, esce dallo schermo intero, poi chiude |
 | rotellina, PagSu/PagGiù | scorre il testo |

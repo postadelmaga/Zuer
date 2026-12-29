@@ -730,6 +730,23 @@ pub fn textCallback(win: *zrame.Window, bytes: [4]u8, len: u8, user: ?*anyopaque
         yt_search.editQuery(app_state, .{ .insert = bytes[0..len] });
         return;
     }
+    const fx = &app_state.shared.fx;
+    if (fx.isActive()) {
+        if (fx.filter_swallow_text) {
+            fx.filter_swallow_text = false;
+            if (app_state.ctrl_down or bytes[0] < 0x20) return;
+        }
+        if (fx.filter_open) {
+            if (app_state.ctrl_down or bytes[0] < 0x20) return;
+            file_explorer.editFilterLocked(app_state, .{ .insert = bytes[0..len] });
+            return;
+        }
+        if (!app_state.ctrl_down and len == 1 and bytes[0] == '/') {
+            file_explorer.openFilterLocked(app_state, false);
+            return;
+        }
+        return;
+    }
     const srch = &app_state.shared.search;
     if (srch.swallow_text) {
         srch.swallow_text = false;

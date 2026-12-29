@@ -31,30 +31,56 @@ const layout = @import("layout.zig");
 const diskcache = @import("diskcache.zig");
 // Copia host dell'helper di manutenzione cache (LRU per mtime + sweep dei tmp).
 const card_grid = @import("card_grid.zig");
+const doc_search = @import("doc_search.zig");
+const zicro = @import("zicro");
 
 /// Colonne di default finché il primo layout non aggiorna `FxState.grid_cols`
 /// tramite `card_grid.colsForFrame`.
 pub const default_grid_cols: i32 = 4;
 
-/// Tetto alle voci mostrate (cartelle sterminate) e alle miniature TENUTE IN RAM
-/// per generazione: `max_thumb_files` × `thumb_max`² × 4 B ≈ 24 MB nel caso
-/// peggiore. Lo stesso tetto limita anche i decode tentati (ognuno è un decode
-/// completo su un worker).
-pub const max_entries: usize = 512;
+/// Tetto alto alle voci caricate da una singola cartella (#74: rimosso il vecchio
+/// limite rigido a 512; oltre questa soglia compare un avviso visibile).
+/// Restano invariati `max_thumb_files` (96) e il budget RAM delle miniature (~24 MB).
+pub const max_entries: usize = 100_000;
 pub const max_thumb_files: usize = 96;
 /// Oltre questa dimensione niente miniatura (decode lento/pesante in RAM).
 pub const max_thumb_bytes: u64 = 256 * 1024 * 1024;
 /// Decode pesanti (PDF, video) in corso insieme per generazione.
 pub const max_heavy_inflight: u32 = 1;
 
+/// Criterio di ordinamento dell'esploratore (pulsante nell'intestazione, #74).
+pub const SortMode = enum {
+    name,
+    date,
+    size,
+
+    pub fn next(self: SortMode) SortMode {
+        return switch (self) {
+            .name => .date,
+            .date => .size,
+            .size => .name,
+        };
+    }
+
+    pub fn label(self: SortMode) []const u8 {
+        return switch (self) {
+            .name => "Nome",
+            .date => "Data",
+            .size => "Dim.",
+        };
+    }
+};
+
 /// Una voce della cartella (stringhe e miniatura possedute, vedi `freeEntries`).
 pub const Entry = struct {
     name: []u8,
     is_dir: bool,
     size: u64 = 0,
-    /// mtime della sorgente in ns (riempito da `fillSizes`): con `size` forma la
-    /// chiave della cache su disco, che si invalida così da sola.
+    /// mtime della sorgente in ns (riempito da `fillSizes` / `startStatAll`):
+    /// con `size` forma la chiave della cache su disco e guida l'ordinamento per data.
     mtime_ns: i128 = 0,
+    /// Vero quando `size` e `mtime_ns` sono già stati popolati con `statFile`.
+    meta_loaded: bool = false,
     /// Miniatura RGBA (vuota finché un job non la installa).
     thumb_rgba: []align(4) u8 = &.{},
     thumb_w: u32 = 0,
@@ -82,9 +108,30 @@ pub const FxState = struct {
     active_flag: std.atomic.Value(bool) = .init(false),
     /// Cartella mostrata (posseduta; vuota = mai aperta).
     dir: []u8 = &.{},
+    /// Array master delle voci della cartella (posseduto). Ogni `Entry` conserva
+    /// in modo stabile la propria miniatura anche al cambio di filtro/ordinamento.
     entries: []Entry = &.{},
-    /// Card selezionata (-1 = nessuna).
+    /// Indici dentro `entries` filtrati e ordinati per la vista corrente (#74).
+    /// Se vuoto mentre `entries.len > 0` e nessun filtro è attivo (es. test
+    /// diretti di `thumbs.zig`), `claimNext` usa direttamente `0..entries.len`.
+    visible: std.ArrayList(usize) = .empty,
+    /// Vero quando `visible` è gestito esplicitamente dall'esploratore (distingue
+    /// «filtro senza risultati» dai test unitari di `thumbs.zig` che non popolano `visible`).
+    visible_managed: bool = false,
+    /// Card selezionata nella lista visibile (-1 = nessuna).
     sel: i32 = -1,
+    /// Ordinamento attivo nell'esploratore (mantenuto durante la sessione).
+    sort_mode: SortMode = .name,
+    /// Vero quando la scansione asincrona della cartella è in corso.
+    scanning: bool = false,
+    /// Vero quando `statFile` asincrono per ordinamento Data/Dim. è in corso.
+    sorting: bool = false,
+    /// Vero quando `size`/`mtime_ns` sono già stati caricati per TUTTE le voci.
+    meta_all_loaded: bool = false,
+    /// Stato barra filtro rapido (`Ctrl+F` o `/` nell'esploratore, #74).
+    filter_open: bool = false,
+    filter_swallow_text: bool = false,
+    filter_query: zicro.line_edit.LineEdit(256) = .{},
     /// Scroll della griglia: lo `Scroll` di zicro.
     scroll: card_grid.GridScroll = .{},
     /// Prima riga di card visibile, aggiornata dal disegno: i job delle
@@ -125,9 +172,128 @@ pub const FxState = struct {
         fx.gen +%= 1;
         fx.thumb_jobs = 0;
         fx.heavy_inflight = 0;
+        fx.sorting = false;
         return fx.gen;
     }
+
+    /// Indice master in `entries` della card attualmente selezionata, o `null`.
+    pub fn selectedEntryIndex(fx: *const FxState) ?usize {
+        if (fx.sel < 0) return null;
+        const s: usize = @intCast(fx.sel);
+        if (fx.visible_managed) {
+            return if (s < fx.visible.items.len) fx.visible.items[s] else null;
+        }
+        return if (s < fx.entries.len) s else null;
+    }
 };
+
+/// Confronto case-insensitive (ASCII) fra nomi, per ordinamento da file manager.
+pub fn lessNameCi(a: []const u8, b: []const u8) bool {
+    const n = @min(a.len, b.len);
+    for (a[0..n], b[0..n]) |ca, cb| {
+        const la = std.ascii.toLower(ca);
+        const lb = std.ascii.toLower(cb);
+        if (la != lb) return la < lb;
+    }
+    return a.len < b.len;
+}
+
+/// Ordinamento canonico per nome (cartelle prima, poi case-insensitive).
+pub fn entryLessName(_: void, a: Entry, b: Entry) bool {
+    if (a.is_dir != b.is_dir) return a.is_dir;
+    return lessNameCi(a.name, b.name);
+}
+
+const IndexSortCtx = struct {
+    entries: []const Entry,
+    mode: SortMode,
+
+    fn less(ctx: IndexSortCtx, ai: usize, bi: usize) bool {
+        const a = ctx.entries[ai];
+        const b = ctx.entries[bi];
+        if (a.is_dir != b.is_dir) return a.is_dir; // cartelle sempre prima
+        switch (ctx.mode) {
+            .name => {},
+            .date => if (a.mtime_ns != b.mtime_ns) return a.mtime_ns > b.mtime_ns,
+            .size => if (!a.is_dir and a.size != b.size) return a.size > b.size,
+        }
+        return lessNameCi(a.name, b.name);
+    }
+};
+
+/// Ricostruisce `out_visible` filtrando `entries` con lo stesso motore
+/// smart-case Unicode di `doc_search` (minuscole, accenti, greco, cirillico)
+/// e ordinandoli secondo `sort_mode`. Conserva la selezione di `keep_entry_idx`
+/// se ancora presente nel risultato; altrimenti seleziona `0` (o `-1` se vuoto).
+pub fn rebuildVisible(
+    gpa: std.mem.Allocator,
+    entries: []const Entry,
+    sort_mode: SortMode,
+    filter_query: []const u8,
+    out_visible: *std.ArrayList(usize),
+    keep_entry_idx: ?usize,
+) !i32 {
+    out_visible.clearRetainingCapacity();
+    try out_visible.ensureTotalCapacity(gpa, entries.len);
+
+    if (filter_query.len == 0) {
+        for (0..entries.len) |i| out_visible.appendAssumeCapacity(i);
+    } else {
+        const cq = doc_search.CompiledQuery.compile(filter_query);
+        for (entries, 0..) |e, i| {
+            if (doc_search.findNext(e.name, 0, &cq) != null) {
+                out_visible.appendAssumeCapacity(i);
+            }
+        }
+    }
+
+    if (out_visible.items.len > 1) {
+        std.mem.sort(usize, out_visible.items, IndexSortCtx{ .entries = entries, .mode = sort_mode }, IndexSortCtx.less);
+    }
+
+    if (out_visible.items.len == 0) return -1;
+    if (keep_entry_idx) |keep| {
+        for (out_visible.items, 0..) |idx, pos| {
+            if (idx == keep) return @intCast(pos);
+        }
+    }
+    return 0;
+}
+
+/// Calcola la selezione iniziale all'apertura dell'esploratore (#74):
+/// - se `current_path` è un file nella cartella `dir_path` (o una voce
+///   d'archivio `arch.zip#voce` → `arch.zip`, o pagina PDF `doc.pdf#3` → `doc.pdf`),
+///   ritorna il suo indice dentro `visible`;
+/// - se il file non è nell'elenco (stream, file nascosto, percorso di un'altra
+///   cartella), ritorna `0` se ci sono voci visibili, altrimenti `-1`.
+pub fn initialSelectionIndex(
+    entries: []const Entry,
+    visible: []const usize,
+    current_path: []const u8,
+    dir_path: []const u8,
+) i32 {
+    if (visible.len == 0) return -1;
+    if (current_path.len == 0) return 0;
+    const clean = decoder_mod.stripFragment(current_path);
+    const target_dir = std.fs.path.dirname(clean) orelse ".";
+    const norm_dir = if (dir_path.len == 0) "." else dir_path;
+    const same_dir = std.mem.eql(u8, trimTrailingSep(target_dir), trimTrailingSep(norm_dir));
+    if (!same_dir) return 0;
+    const want_name = std.fs.path.basename(clean);
+    if (want_name.len == 0) return 0;
+    for (visible, 0..) |ei, pos| {
+        if (ei < entries.len and std.mem.eql(u8, entries[ei].name, want_name)) {
+            return @intCast(pos);
+        }
+    }
+    return 0;
+}
+
+fn trimTrailingSep(p: []const u8) []const u8 {
+    var end = p.len;
+    while (end > 1 and (p[end - 1] == '/' or p[end - 1] == '\\')) end -= 1;
+    return p[0..end];
+}
 
 /// Statistiche facoltative della pipeline (benchmark). Contatori atomici, tempi
 /// per voce sotto un mutex proprio: mai il mutex della GUI.
@@ -453,15 +619,16 @@ fn genAlive(h: *const Host, gen: u32) bool {
 
 /// Fase dimensioni del thumb worker: le `statFile` avvengono qui, fuori dal
 /// thread finestra, e i risultati sono installati per indice sotto lock (le
-/// voci non cambiano entro la stessa generazione). Va eseguita PRIMA delle
-/// miniature: il guard `size > max_thumb_bytes` legge questi valori, e la
-/// chiave della cache su disco è fatta di mtime + size.
-/// È anche il punto di INVALIDAZIONE delle miniature ereditate da `adoptThumbs`:
-/// se il file è cambiato sul disco la miniatura in RAM è stale e si ributta.
+/// voci non cambiano entro la stessa generazione).
+/// Su cartelle piccole (≤ 512 voci) statta tutte le voci come storicamente;
+/// su cartelle grandi (> 512 voci, es. 20.000 file) statta SOLO le voci
+/// attorno al viewport visibile e le prime `thumbable` non ancora stattate,
+/// evitando migliaia di `statFile` inutili finché non si ordina per Data/Dim. (#74).
 fn fillSizes(h: *const Host, gen: u32) void {
     const Pending = struct { idx: usize, name: []u8 };
     var dir_copy: []u8 = &.{};
     var names: std.ArrayList(Pending) = .empty;
+    var covered_all = false;
     defer {
         for (names.items) |n| h.gpa.free(n.name);
         names.deinit(h.gpa);
@@ -474,16 +641,46 @@ fn fillSizes(h: *const Host, gen: u32) void {
         const fx = h.fx;
         if (gen != fx.gen) return;
         dir_copy = h.gpa.dupe(u8, fx.dir) catch return;
-        for (fx.entries, 0..) |e, i| {
-            if (e.is_dir) continue;
-            const nm = h.gpa.dupe(u8, e.name) catch return;
-            names.append(h.gpa, .{ .idx = i, .name = nm }) catch {
-                h.gpa.free(nm);
-                return;
-            };
+        if (fx.entries.len <= 512) {
+            covered_all = true;
+            for (fx.entries, 0..) |e, i| {
+                if (e.is_dir or e.meta_loaded) continue;
+                const nm = h.gpa.dupe(u8, e.name) catch return;
+                names.append(h.gpa, .{ .idx = i, .name = nm }) catch {
+                    h.gpa.free(nm);
+                    return;
+                };
+            }
+        } else {
+            // Cartella grande: solo una finestra di 96 voci attorno al viewport
+            // visibile (più le prime `thumbable` fino a 128 voci) — stat solo dove serve.
+            const cols: usize = @intCast(@max(fx.grid_cols, card_grid.min_cols));
+            const off: usize = @intCast(@max(fx.top_row, 0));
+            const vis_len = if (fx.visible_managed) fx.visible.items.len else fx.entries.len;
+            const win_start = @min(off *| cols, vis_len);
+            const win_end = @min(win_start + 128, vis_len);
+            var k = win_start;
+            while (k < win_end) : (k += 1) {
+                const idx = if (fx.visible_managed) fx.visible.items[k] else k;
+                if (idx >= fx.entries.len) continue;
+                const e = fx.entries[idx];
+                if (e.is_dir or e.meta_loaded) continue;
+                const nm = h.gpa.dupe(u8, e.name) catch return;
+                names.append(h.gpa, .{ .idx = idx, .name = nm }) catch {
+                    h.gpa.free(nm);
+                    return;
+                };
+            }
         }
     }
-    if (names.items.len == 0) return;
+    if (names.items.len == 0) {
+        if (covered_all) {
+            h.mutex.lockUncancelable(h.io);
+            if (gen == h.fx.gen) h.fx.meta_all_loaded = true;
+            h.mutex.unlock(h.io);
+        }
+        return;
+    }
 
     var dir = std.Io.Dir.cwd().openDir(h.io, dir_copy, .{}) catch return;
     defer dir.close(h.io);
@@ -491,9 +688,6 @@ fn fillSizes(h: *const Host, gen: u32) void {
     const metas = h.gpa.alloc(Meta, names.items.len) catch return;
     defer h.gpa.free(metas);
     for (names.items, metas, 0..) |n, *m, k| {
-        // Cancellazione: 512 `statFile` costano (su Windows ognuna apre un
-        // handle), quindi si controlla la generazione ogni 32 voci e non solo
-        // alla fine — `enterDir` deve poter riciclare il thread in fretta.
         if (k % 32 == 0 and k != 0 and !genAlive(h, gen)) return;
         if (dir.statFile(h.io, n.name, .{})) |st| {
             m.* = .{ .size = st.size, .mtime_ns = @as(i128, st.mtime.nanoseconds) };
@@ -510,8 +704,7 @@ fn fillSizes(h: *const Host, gen: u32) void {
         if (n.idx >= fx.entries.len) continue;
         const e = &fx.entries[n.idx];
         // Il file è cambiato dall'ultima apertura: la miniatura ereditata da
-        // `adoptThumbs` non lo rappresenta più → si butta e si ritenta (anche
-        // in cache, dove la chiave mtime+size è ormai un'altra).
+        // `adoptThumbs` non lo rappresenta più → si butta e si ritenta.
         if (e.thumb_w != 0 and (e.size != m.size or e.mtime_ns != m.mtime_ns)) {
             h.gpa.free(e.thumb_rgba);
             e.thumb_rgba = &.{};
@@ -523,8 +716,146 @@ fn fillSizes(h: *const Host, gen: u32) void {
         }
         e.size = m.size;
         e.mtime_ns = m.mtime_ns;
+        e.meta_loaded = true;
     }
+    if (covered_all) fx.meta_all_loaded = true;
     h.changed.* = true;
+}
+
+/// Job asincrono di `statFile` per ordinare una cartella grande per Data o
+/// Dimensione senza mai bloccare il thread finestra (#74). Uscire o cambiare
+/// cartella (bump di `fx.gen`) annulla subito il lavoro al check ogni 64 voci.
+const StatAllJob = struct {
+    task: scheduler.Task = .{ .run_fn = run, .on_done = done, .priority = .interactive },
+    host: Host,
+    gen: u32,
+
+    fn run(t: *scheduler.Task) void {
+        const j: *StatAllJob = @fieldParentPtr("task", t);
+        runStatAll(&j.host, j.gen);
+    }
+
+    fn done(t: *scheduler.Task) void {
+        const j: *StatAllJob = @fieldParentPtr("task", t);
+        j.host.gpa.destroy(j);
+    }
+};
+
+fn runStatAll(h: *const Host, gen: u32) void {
+    const Pending = struct { idx: usize, name: []u8 };
+    var dir_copy: []u8 = &.{};
+    var pending: std.ArrayList(Pending) = .empty;
+    defer {
+        for (pending.items) |p| h.gpa.free(p.name);
+        pending.deinit(h.gpa);
+        h.gpa.free(dir_copy);
+    }
+    {
+        h.mutex.lockUncancelable(h.io);
+        defer h.mutex.unlock(h.io);
+        const fx = h.fx;
+        if (gen != fx.gen) return;
+        dir_copy = h.gpa.dupe(u8, fx.dir) catch {
+            fx.sorting = false;
+            h.changed.* = true;
+            return;
+        };
+        for (fx.entries, 0..) |e, i| {
+            if (e.meta_loaded) continue;
+            const nm = h.gpa.dupe(u8, e.name) catch break;
+            pending.append(h.gpa, .{ .idx = i, .name = nm }) catch {
+                h.gpa.free(nm);
+                break;
+            };
+        }
+    }
+
+    if (pending.items.len > 0) {
+        var dir = std.Io.Dir.cwd().openDir(h.io, dir_copy, .{}) catch {
+            h.mutex.lockUncancelable(h.io);
+            if (gen == h.fx.gen) {
+                h.fx.sorting = false;
+                h.changed.* = true;
+            }
+            h.mutex.unlock(h.io);
+            return;
+        };
+        defer dir.close(h.io);
+        const Meta = struct { size: u64, mtime_ns: i128 };
+        const metas = h.gpa.alloc(Meta, pending.items.len) catch {
+            h.mutex.lockUncancelable(h.io);
+            if (gen == h.fx.gen) {
+                h.fx.sorting = false;
+                h.changed.* = true;
+            }
+            h.mutex.unlock(h.io);
+            return;
+        };
+        defer h.gpa.free(metas);
+
+        for (pending.items, metas, 0..) |p, *m, k| {
+            if ((k & 63) == 0 and k != 0 and !genAlive(h, gen)) return;
+            if (dir.statFile(h.io, p.name, .{})) |st| {
+                m.* = .{ .size = st.size, .mtime_ns = @as(i128, st.mtime.nanoseconds) };
+            } else |_| {
+                m.* = .{ .size = 0, .mtime_ns = 0 };
+            }
+        }
+
+        h.mutex.lockUncancelable(h.io);
+        defer h.mutex.unlock(h.io);
+        const fx = h.fx;
+        if (gen != fx.gen) return;
+        for (pending.items, metas) |p, m| {
+            if (p.idx >= fx.entries.len) continue;
+            const e = &fx.entries[p.idx];
+            e.size = m.size;
+            e.mtime_ns = m.mtime_ns;
+            e.meta_loaded = true;
+        }
+        fx.meta_all_loaded = true;
+        fx.sorting = false;
+        const keep = fx.selectedEntryIndex();
+        if (rebuildVisible(h.gpa, fx.entries, fx.sort_mode, fx.filter_query.text(), &fx.visible, keep)) |new_sel| {
+            fx.sel = new_sel;
+            fx.follow_sel = true;
+        } else |_| {}
+        h.changed.* = true;
+        return;
+    }
+
+    h.mutex.lockUncancelable(h.io);
+    defer h.mutex.unlock(h.io);
+    const fx = h.fx;
+    if (gen != fx.gen) return;
+    fx.meta_all_loaded = true;
+    fx.sorting = false;
+    const keep = fx.selectedEntryIndex();
+    if (rebuildVisible(h.gpa, fx.entries, fx.sort_mode, fx.filter_query.text(), &fx.visible, keep)) |new_sel| {
+        fx.sel = new_sel;
+        fx.follow_sel = true;
+    } else |_| {}
+    h.changed.* = true;
+}
+
+/// Avvia il caricamento asincrono dei metadati (`size`, `mtime_ns`) per tutte
+/// le voci della generazione `gen`, riordinando `fx.visible` al termine.
+pub fn startStatAll(host: Host, gen: u32) void {
+    const s = scheduler.get() orelse {
+        runStatAll(&host, gen);
+        return;
+    };
+    const j = host.gpa.create(StatAllJob) catch return;
+    j.* = .{ .host = host, .gen = gen };
+    s.submit(&j.task) catch {
+        host.gpa.destroy(j);
+        host.mutex.lockUncancelable(host.io);
+        if (gen == host.fx.gen) {
+            host.fx.sorting = false;
+            host.changed.* = true;
+        }
+        host.mutex.unlock(host.io);
+    };
 }
 
 /// Fase di un job: prima si spazzola la cache su disco (nessun decode: le
@@ -535,10 +866,12 @@ const Phase = enum { cache, decode };
 /// Voce reclamata (nome posseduto + metadati per la chiave di cache).
 const Claim = struct {
     name: []u8,
-    /// Indice in `fx.entries`: stabile entro la generazione.
+    /// Indice in `fx.entries`: stabile entro la generazione anche se `fx.visible`
+    /// cambia per filtro o ordinamento.
     idx: usize,
     mtime_ns: i128,
     size: u64,
+    meta_loaded: bool,
     heavy: bool,
 };
 
@@ -606,6 +939,18 @@ fn claimNext(h: *const Host, gen: u32, phase: Phase, batch: *Batch) ClaimResult 
     const found: ?usize = blk: {
         if (@as(usize, fx.thumb_installed) >= max_thumb_files) break :blk null; // tetto RAM
         if (phase == .decode and @as(usize, fx.thumb_attempts) >= max_thumb_files) break :blk null; // tetto CPU
+        if (fx.visible_managed) {
+            const vn = fx.visible.items.len;
+            if (vn == 0) break :blk null;
+            const off: usize = @intCast(@max(fx.top_row, 0));
+            const cols: usize = @intCast(@max(fx.grid_cols, card_grid.min_cols));
+            const first = @min(off *| cols, vn - 1);
+            for (0..vn) |k| {
+                const ei = fx.visible.items[(first + k) % vn];
+                if (ei < fx.entries.len and claimable(fx, &fx.entries[ei], phase)) break :blk ei;
+            }
+            break :blk null;
+        }
         const n = fx.entries.len;
         if (n == 0) break :blk null;
         const off: usize = @intCast(@max(fx.top_row, 0));
@@ -635,7 +980,7 @@ fn claimNext(h: *const Host, gen: u32, phase: Phase, batch: *Batch) ClaimResult 
             if (heavy) fx.heavy_inflight += 1;
         },
     }
-    return .{ .claim = .{ .name = name, .idx = i, .mtime_ns = e.mtime_ns, .size = e.size, .heavy = heavy } };
+    return .{ .claim = .{ .name = name, .idx = i, .mtime_ns = e.mtime_ns, .size = e.size, .meta_loaded = e.meta_loaded, .heavy = heavy } };
 }
 
 /// Chiude il claim (`cache_busy`, `heavy_inflight`) e, se c'è, installa `pix`.
@@ -703,8 +1048,22 @@ fn growJobs(h: *const Host, gen: u32) void {
             // (misurato: 17× la CPU su una cartella di WebP).
             const use_cache = h.cache != .none;
             var remaining: usize = 0;
-            for (fx.entries) |*e| {
-                if (claimable(fx, e, .decode) or (use_cache and claimable(fx, e, .cache))) remaining += 1;
+            if (fx.visible_managed) {
+                for (fx.visible.items) |ei| {
+                    if (ei >= fx.entries.len) continue;
+                    const e = &fx.entries[ei];
+                    if (claimable(fx, e, .decode) or (use_cache and claimable(fx, e, .cache))) {
+                        remaining += 1;
+                        if (remaining > fx.thumb_jobs) break;
+                    }
+                }
+            } else {
+                for (fx.entries) |*e| {
+                    if (claimable(fx, e, .decode) or (use_cache and claimable(fx, e, .cache))) {
+                        remaining += 1;
+                        if (remaining > fx.thumb_jobs) break;
+                    }
+                }
             }
             if (remaining <= fx.thumb_jobs) return;
             fx.thumb_jobs += 1;
@@ -745,20 +1104,40 @@ fn thumbPass(h: *const Host, gen: u32, phase: Phase, dir_copy: []const u8, real_
                 if (tryRetire(h, gen, batch)) return;
             } else growJobs(h, gen);
         }
-        const claim = switch (claimNext(h, gen, phase, batch)) {
+        var claim = switch (claimNext(h, gen, phase, batch)) {
             .claim => |c| c,
             .stale, .empty, .oom => return,
         };
         batch.done_this_run += 1;
         defer h.gpa.free(claim.name);
+        // Su cartelle grandi (> 512 voci) la singola voce `thumbable` potrebbe
+        // non avere ancora `size`/`mtime_ns`: stat on-demand fuori dal lock.
+        if (!claim.meta_loaded) {
+            if (std.Io.Dir.cwd().openDir(h.io, dir_copy, .{})) |d_in| {
+                var d = d_in;
+                defer d.close(h.io);
+                if (d.statFile(h.io, claim.name, .{})) |st| {
+                    claim.size = st.size;
+                    claim.mtime_ns = @as(i128, st.mtime.nanoseconds);
+                    claim.meta_loaded = true;
+                    h.mutex.lockUncancelable(h.io);
+                    if (gen == h.fx.gen and claim.idx < h.fx.entries.len) {
+                        h.fx.entries[claim.idx].size = claim.size;
+                        h.fx.entries[claim.idx].mtime_ns = claim.mtime_ns;
+                        h.fx.entries[claim.idx].meta_loaded = true;
+                    }
+                    h.mutex.unlock(h.io);
+                } else |_| {}
+            } else |_| {}
+        }
         // Chiave di cache: hash(realpath cartella + nome) + mtime + size.
-        const key: ?[]u8 = if (cdir != null)
+        const key: ?[]u8 = if (cdir != null and claim.size <= max_thumb_bytes)
             thumbCacheName(h.gpa, real_dir, claim.name, claim.mtime_ns, claim.size)
         else
             null;
         defer if (key) |k| h.gpa.free(k);
         var known_failed = false;
-        const pix: ?ThumbPix = switch (phase) {
+        const pix: ?ThumbPix = if (claim.size > max_thumb_bytes) null else switch (phase) {
             .cache => blk: {
                 const r: CacheRead = if (key) |k| thumbCacheRead(h, cdir.?, k) else .miss;
                 if (h.stats) |s| _ = (if (r == .miss) &s.cache_misses else &s.cache_hits).fetchAdd(1, .monotonic);
@@ -1054,6 +1433,8 @@ const TestEnv = struct {
     fn deinit(env: *TestEnv) void {
         const gpa = testing.allocator;
         decoder_mod.closePluginCache(gpa);
+        env.fx.visible.deinit(gpa);
+        env.fx.visible = .empty;
         freeEntries(gpa, env.fx.entries);
         gpa.free(env.fx.dir);
         gpa.free(env.cache);
@@ -1347,4 +1728,102 @@ test "decode interattivo in corso: i job in più si ritirano, l'ultimo resta" {
     _ = env.fx.bumpGeneration(); // i job creati escono appena partono
     env.mutex.unlock(io);
     for (&blocks) |*b| b.open.store(true, .release);
+}
+
+test "rebuildVisible e initialSelectionIndex: filtro smart-case, ordinamenti, selezione e miniature (#74)" {
+    const gpa = testing.allocator;
+    const mkThumb = struct {
+        fn f(a: std.mem.Allocator, tag: u8) ![]align(4) u8 {
+            const p = try a.alignedAlloc(u8, .@"4", 4);
+            p[0] = tag;
+            p[1] = 0;
+            p[2] = 0;
+            p[3] = 255;
+            return p;
+        }
+    }.f;
+
+    const entries = try gpa.alloc(Entry, 5);
+    defer freeEntries(gpa, entries);
+    entries[0] = .{ .name = try gpa.dupe(u8, "sottodir"), .is_dir = true, .mtime_ns = 100 };
+    entries[1] = .{ .name = try gpa.dupe(u8, "archivio.zip"), .is_dir = false, .size = 500, .mtime_ns = 300, .thumb_rgba = try mkThumb(gpa, 11), .thumb_w = 1, .thumb_h = 1 };
+    entries[2] = .{ .name = try gpa.dupe(u8, "caffè.png"), .is_dir = false, .size = 100, .mtime_ns = 500, .thumb_rgba = try mkThumb(gpa, 22), .thumb_w = 1, .thumb_h = 1 };
+    entries[3] = .{ .name = try gpa.dupe(u8, "CAFFÈ_grande.jpg"), .is_dir = false, .size = 9000, .mtime_ns = 200, .thumb_rgba = try mkThumb(gpa, 33), .thumb_w = 1, .thumb_h = 1 };
+    entries[4] = .{ .name = try gpa.dupe(u8, "note.txt"), .is_dir = false, .size = 20, .mtime_ns = 400 };
+
+    var vis: std.ArrayList(usize) = .empty;
+    defer vis.deinit(gpa);
+
+    // 1) Ordine per nome (cartelle prima): sottodir, archivio.zip, caffè.png, CAFFÈ_grande.jpg, note.txt
+    _ = try rebuildVisible(gpa, entries, .name, "", &vis, null);
+    try testing.expectEqual(@as(usize, 5), vis.items.len);
+    try testing.expectEqualStrings("sottodir", entries[vis.items[0]].name);
+    try testing.expectEqualStrings("archivio.zip", entries[vis.items[1]].name);
+
+    // 2) Selezione iniziale: file normale, voce d'archivio (seleziona archivio.zip), nascosto/stream (-> 0)
+    try testing.expectEqual(@as(i32, 4), initialSelectionIndex(entries, vis.items, "/tmp/demo/note.txt", "/tmp/demo"));
+    try testing.expectEqual(@as(i32, 1), initialSelectionIndex(entries, vis.items, "/tmp/demo/archivio.zip#dentro/foo.txt", "/tmp/demo"));
+    try testing.expectEqual(@as(i32, 0), initialSelectionIndex(entries, vis.items, "/tmp/demo/.nascosto", "/tmp/demo"));
+    try testing.expectEqual(@as(i32, 0), initialSelectionIndex(entries, vis.items, "", "/tmp/demo"));
+
+    // 3) Ordinamento per dimensione (decrescente) conservando la selezione su caffè.png (idx 2):
+    //    sottodir (dir prima), CAFFÈ_grande.jpg (9000), archivio.zip (500), caffè.png (100), note.txt (20)
+    const sel_size = try rebuildVisible(gpa, entries, .size, "", &vis, 2);
+    try testing.expectEqual(@as(i32, 3), sel_size);
+    try testing.expectEqualStrings("caffè.png", entries[vis.items[@intCast(sel_size)]].name);
+    // Miniature restano legate al file giusto dopo ordinamento!
+    try testing.expectEqual(@as(u8, 33), entries[vis.items[1]].thumb_rgba[0]);
+    try testing.expectEqual(@as(u8, 11), entries[vis.items[2]].thumb_rgba[0]);
+    try testing.expectEqual(@as(u8, 22), entries[vis.items[3]].thumb_rgba[0]);
+
+    // 4) Ordinamento per data (decrescente) + filtro smart-case con accenti ("caffè" trova entrambi):
+    //    caffè.png (mtime 500) prima di CAFFÈ_grande.jpg (mtime 200); selezione conservata su idx 3!
+    const sel_flt = try rebuildVisible(gpa, entries, .date, "caffè", &vis, 3);
+    try testing.expectEqual(@as(usize, 2), vis.items.len);
+    try testing.expectEqualStrings("caffè.png", entries[vis.items[0]].name);
+    try testing.expectEqualStrings("CAFFÈ_grande.jpg", entries[vis.items[1]].name);
+    try testing.expectEqual(@as(i32, 1), sel_flt);
+    try testing.expectEqual(@as(u8, 22), entries[vis.items[0]].thumb_rgba[0]);
+    try testing.expectEqual(@as(u8, 33), entries[vis.items[1]].thumb_rgba[0]);
+
+    // 5) Filtro smart-case con maiuscola ("CAFFÈ" è esatto -> solo CAFFÈ_grande.jpg)
+    const sel_exact = try rebuildVisible(gpa, entries, .name, "CAFFÈ", &vis, null);
+    try testing.expectEqual(@as(usize, 1), vis.items.len);
+    try testing.expectEqual(@as(i32, 0), sel_exact);
+    try testing.expectEqualStrings("CAFFÈ_grande.jpg", entries[vis.items[0]].name);
+}
+
+test "startStatAll: stat asincrono per ordinamento e cancellazione su cambio generazione (#74)" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const env = try TestEnv.init(io, &.{ "a_piccolo.txt", "b_grande.txt" }, false);
+    defer env.deinit();
+
+    try env.tmp.dir.writeFile(io, .{ .sub_path = "src/a_piccolo.txt", .data = "12" });
+    try env.tmp.dir.writeFile(io, .{ .sub_path = "src/b_grande.txt", .data = "0123456789abcdef0123456789abcdef" });
+
+    env.fx.visible_managed = true;
+    env.fx.sort_mode = .size;
+    env.fx.sorting = true;
+    _ = try rebuildVisible(gpa, env.fx.entries, .name, "", &env.fx.visible, null);
+    env.fx.sel = 0; // a_piccolo.txt
+
+    const gen = env.fx.gen;
+    const h = env.host(io, 1);
+    // Carica size/mtime e riordina mantenendo la selezione su a_piccolo.txt (ora in posizione 1).
+    runStatAll(&h, gen);
+    try testing.expect(env.fx.meta_all_loaded);
+    try testing.expect(!env.fx.sorting);
+    try testing.expectEqual(@as(usize, 2), env.fx.visible.items.len);
+    try testing.expectEqualStrings("b_grande.txt", env.fx.entries[env.fx.visible.items[0]].name);
+    try testing.expectEqualStrings("a_piccolo.txt", env.fx.entries[env.fx.visible.items[1]].name);
+    try testing.expectEqual(@as(i32, 1), env.fx.sel);
+
+    // Generazione superata: runStatAll non modifica nulla.
+    env.fx.meta_all_loaded = false;
+    env.fx.sorting = true;
+    const stale_gen = env.fx.gen;
+    _ = env.fx.bumpGeneration();
+    runStatAll(&h, stale_gen);
+    try testing.expect(!env.fx.meta_all_loaded);
 }
