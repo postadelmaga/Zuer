@@ -65,6 +65,11 @@ pub const YtState = struct {
     sel: i32 = -1,
     /// Scroll della griglia in pixel, col passo e l'easing di zicro.
     scroll: card_grid.GridScroll = .{},
+    /// Colonne correnti della griglia (`card_grid.colsForFrame`, 2..8): condivise
+    /// tra disegno, mouse e tastiera.
+    grid_cols: i32 = 3,
+    last_grid_w: u32 = 0,
+    last_grid_cols: i32 = 0,
     /// Ricerca yt-dlp in corso (spinner nel campo).
     searching: bool = false,
     /// Risoluzione/apertura dello stream in corso.
@@ -1081,8 +1086,87 @@ fn hasStatus(yt: *YtState) bool {
     return yt.err != null or yt.opening or (yt.show_queue and yt.queue.items.len == 0);
 }
 
-fn statusHit(lay: anytype, mx: f32, my: f32) bool {
-    const sy = lay.yp + pad + input_h + qual_h;
+/// Popola dati dimostrativi in memoria (zero rete, zero yt-dlp, zero file coda)
+/// quando è impostata `ZUER_YT_DEMO=1`, per le prove di layout offline (#87).
+/// Con `shared.mutex` acquisito.
+pub fn populateDemoIfEnabledLocked(state: *GuiAppState) void {
+    if (std.c.getenv("ZUER_YT_DEMO") == null) return;
+    const yt = &state.shared.yt;
+    if (yt.results.len > 0) return;
+    const demo_items = [_][4][]const u8{
+        .{ "demo0000001", "Architettura dei compositori Wayland in Zig", "18:42", "Canale Sistemi" },
+        .{ "demo0000002", "Ottimizzare il compositing CPU con vettori SIMD", "24:15", "Dev Lab" },
+        .{ "demo0000003", "Rendering di font proporzionali e hint subpixel", "12:08", "Grafica 2D" },
+        .{ "demo0000004", "Introduzione a Vulkan senza dipendenze pesanti", "31:50", "GPU Notes" },
+        .{ "demo0000005", "Come funziona la cache LRU per le miniature", "09:33", "Storage IT" },
+        .{ "demo0000006", "Decodifica PDF veloce con Poppler e PDFium", "15:20", "Doc Engine" },
+        .{ "demo0000007", "Gestione del colore ICC, PQ e HLG in sRGB", "27:04", "Colore Digitale" },
+        .{ "demo0000008", "Test deterministico delle race condition", "14:11", "Sistemi Concorrenti" },
+        .{ "demo0000009", "Cross-compilazione Linux verso Windows e macOS", "19:45", "Build Systems" },
+        .{ "demo0000010", "Progettare interfacce responsive su 4K e HiDPI", "11:29", "UI Craft" },
+        .{ "demo0000011", "Parser Markdown leggero con link e ancore", "16:02", "Testo & Web" },
+        .{ "demo0000012", "Streaming DASH e sincronizzazione audio/video", "22:37", "Media Stack" },
+    };
+    var list: std.ArrayList(Result) = .empty;
+    for (demo_items, 0..) |it, idx| {
+        const rid = state.gpa.dupe(u8, it[0]) catch break;
+        const rtitle = state.gpa.dupe(u8, it[1]) catch {
+            state.gpa.free(rid);
+            break;
+        };
+        const rdur = state.gpa.dupe(u8, it[2]) catch {
+            state.gpa.free(rid);
+            state.gpa.free(rtitle);
+            break;
+        };
+        const rchan = state.gpa.dupe(u8, it[3]) catch {
+            state.gpa.free(rid);
+            state.gpa.free(rtitle);
+            state.gpa.free(rdur);
+            break;
+        };
+        const tw: u32 = 32;
+        const th: u32 = 18;
+        const px: []align(4) u8 = state.gpa.alignedAlloc(u8, .@"4", tw * th * 4) catch &.{};
+        if (px.len == tw * th * 4) {
+            const base_r: u8 = @intCast(45 + ((idx * 37) % 140));
+            const base_g: u8 = @intCast(55 + ((idx * 61) % 130));
+            const base_b: u8 = @intCast(75 + ((idx * 89) % 130));
+            for (0..th) |y| {
+                for (0..tw) |x| {
+                    const o = (y * tw + x) * 4;
+                    px[o + 0] = @intCast(@min(255, @as(u32, base_r) + @as(u32, @intCast(x)) * 2));
+                    px[o + 1] = @intCast(@min(255, @as(u32, base_g) + @as(u32, @intCast(y)) * 3));
+                    px[o + 2] = base_b;
+                    px[o + 3] = 255;
+                }
+            }
+        }
+        list.append(state.gpa, .{
+            .id = rid,
+            .title = rtitle,
+            .duration = rdur,
+            .channel = rchan,
+            .thumb_rgba = px,
+            .thumb_w = if (px.len > 0) tw else 0,
+            .thumb_h = if (px.len > 0) th else 0,
+            .claimed = true,
+        }) catch {
+            state.gpa.free(rid);
+            state.gpa.free(rtitle);
+            state.gpa.free(rdur);
+            state.gpa.free(rchan);
+            state.gpa.free(px);
+            break;
+        };
+    }
+    yt.results = list.toOwnedSlice(state.gpa) catch &.{};
+    yt.sel = if (yt.results.len > 0) 0 else -1;
+    yt.queue_loaded = true;
+}
+
+fn statusHit(lay: Layout, mx: f32, my: f32) bool {
+    const sy = lay.yp + pad + input_h + lay.ctrl.band_h;
     return mx >= @as(f32, @floatFromInt(lay.xp)) and mx < @as(f32, @floatFromInt(lay.xp + lay.wp)) and
         my >= @as(f32, @floatFromInt(sy)) and my < @as(f32, @floatFromInt(sy + status_h));
 }
@@ -1615,30 +1699,24 @@ pub fn currentSubText(state: *GuiAppState, pos_s: f64) ?[]const u8 {
 
 // ── Geometria della griglia (condivisa da draw e hit-test) ───────────────────
 
-pub const grid_cols: i32 = 3;
-// Il pannello copre la finestra (fondo pieno, `overlay_ui`): niente cornice, il
-// contenuto sta in una colonna centrata larga al più `max_w`.
+// Il pannello copre la finestra (fondo pieno, `overlay_ui`): colonne responsive
+// calcolate da `card_grid.colsForFrame` sulla larghezza logica (2..8 colonne).
 const pad: i32 = 0;
 const gap: i32 = 16;
-const side: i32 = 28;
-const col_max_w: i32 = 980;
 const input_h: i32 = 44;
 /// Sotto la miniatura: due righe di titolo e il canale.
 const title_strip_h: i32 = 66;
 const status_h: i32 = 28;
 const panel_top: i32 = 24;
-// Riga sotto il campo: "Coda" a sinistra, qualità (controllo segmentato) a destra.
-// Larghezze FISSE (niente metriche font): la stessa geometria serve anche
-// all'hit-test del mouse, che non ha raster.
-const qual_h: i32 = 48;
-const chip_w: i32 = 54;
-const chip_h: i32 = 28;
 
 pub const Layout = struct {
     xp: i32,
     yp: i32,
     wp: i32,
     hp: i32,
+    side: i32,
+    cols: i32,
+    ctrl: card_grid.YtControlsGeom,
     grid_x: i32,
     grid_y: i32,
     card_w: i32,
@@ -1648,31 +1726,38 @@ pub const Layout = struct {
     vis_rows: i32,
 };
 
-/// Geometria del pannello per la finestra `W`×`H` con `n` risultati e una riga
-/// di stato opzionale (errore/apertura). Le card scorrono in pixel (`YtState.scroll`)
-/// dentro una banda alta `vis_rows` righe.
-fn layoutFor(W: u32, H: u32, n: usize, status: bool) Layout {
+/// Geometria del pannello per la finestra `W`×`H` con scala `scale`, `n` risultati
+/// e una riga di stato opzionale (errore/apertura). Le card scorrono in pixel
+/// (`YtState.scroll`) dentro una banda alta `vis_rows` righe.
+fn layoutFor(W: u32, H: u32, scale: f32, n: usize, status: bool) Layout {
     const wi: i32 = @intCast(W);
     const hi: i32 = @intCast(H);
-    const wp: i32 = @min(wi - 2 * side, col_max_w);
+    const side = card_grid.sideMarginPx(W, scale);
+    const cols = card_grid.colsForFrame(W, scale);
+    const wp: i32 = @max(wi - 2 * side, 120);
     const xp = @divTrunc(wi - wp, 2);
-    const card_w = @divTrunc(wp - pad * 2 - gap * (grid_cols - 1), grid_cols);
+    const ctrl = card_grid.YtControlsGeom.compute(wp - pad * 2, @intCast(quality_heights.len));
+    const card_w = @max(48, @divTrunc(wp - pad * 2 - gap * (cols - 1), cols));
     const thumb_h = @divTrunc(card_w * 9, 16);
     const card_h = thumb_h + title_strip_h;
     const st: i32 = if (status) status_h else 0;
-    const total_rows: i32 = @intCast((n + @as(usize, @intCast(grid_cols)) - 1) / @as(usize, @intCast(grid_cols)));
-    const avail = hi - panel_top - pad * 2 - input_h - qual_h - st - gap;
+    const cols_u: usize = @intCast(cols);
+    const total_rows: i32 = @intCast((n + cols_u - 1) / cols_u);
+    const avail = hi - panel_top - pad * 2 - input_h - ctrl.band_h - st - gap;
     var vis = @max(@as(i32, 1), @divTrunc(avail, card_h + gap));
     vis = @min(vis, @max(total_rows, 1));
     const rows_shown = if (total_rows == 0) 0 else vis;
-    const hp = pad * 2 + input_h + qual_h + st + (if (rows_shown > 0) gap + rows_shown * (card_h + gap) - gap else 0);
+    const hp = pad * 2 + input_h + ctrl.band_h + st + (if (rows_shown > 0) gap + rows_shown * (card_h + gap) - gap else 0);
     return .{
         .xp = xp,
         .yp = panel_top,
         .wp = wp,
         .hp = hp,
+        .side = side,
+        .cols = cols,
+        .ctrl = ctrl,
         .grid_x = xp + pad,
-        .grid_y = panel_top + pad + input_h + qual_h + st + gap,
+        .grid_y = panel_top + pad + input_h + ctrl.band_h + st + gap,
         .card_w = card_w,
         .thumb_h = thumb_h,
         .card_h = card_h,
@@ -1681,21 +1766,15 @@ fn layoutFor(W: u32, H: u32, n: usize, status: bool) Layout {
     };
 }
 
-/// Rettangolo del chip qualità `i` (riga sotto il campo query).
-/// I segmenti sono contigui e allineati a destra della colonna.
+/// Rettangolo del chip qualità `i` (sotto il campo query: sulla stessa riga
+/// della Coda se c'è spazio, su una seconda riga sotto su finestre strette).
 fn chipRect(lay: Layout, i: usize) [4]i32 {
-    const n: i32 = @intCast(quality_heights.len);
-    const x0 = lay.xp + lay.wp - pad - n * chip_w - 3;
-    const x = x0 + @as(i32, @intCast(i)) * chip_w;
-    const y = lay.yp + pad + input_h + @divTrunc(qual_h - chip_h, 2);
-    return .{ x, y, chip_w, chip_h };
+    return lay.ctrl.qualRect(lay.xp + pad, lay.wp - pad * 2, lay.yp + pad + input_h, @intCast(quality_heights.len), @intCast(i));
 }
 
 /// Rettangolo del pulsante "Coda", a sinistra sotto il campo.
-const queue_chip_w: i32 = 96;
 fn queueChipRect(lay: Layout) [4]i32 {
-    const rc = chipRect(lay, 0);
-    return .{ lay.xp + pad, rc[1], queue_chip_w, rc[3] };
+    return lay.ctrl.queueRect(lay.xp + pad, lay.wp - pad * 2, lay.yp + pad + input_h);
 }
 
 fn rectHit(rc: [4]i32, x: f32, y: f32) bool {
@@ -1708,7 +1787,7 @@ fn geom(lay: Layout) card_grid.Geom {
     return .{
         .grid_x = lay.grid_x,
         .grid_y = lay.grid_y,
-        .right = lay.xp + lay.wp + @divTrunc(side, 2) + 3, // la scrollbar flottante sta nel margine laterale
+        .right = lay.xp + lay.wp + @divTrunc(lay.side, 2) + 3, // la scrollbar flottante sta nel margine laterale
         .card_h = lay.card_h,
         .gap = gap,
         .total_rows = lay.total_rows,
@@ -1721,8 +1800,8 @@ fn geom(lay: Layout) card_grid.Geom {
 /// banda: chi disegna taglia alla banda, chi fa hit-test usa `cardHit`.
 fn cardRect(lay: Layout, scroll: f32, i: usize) ?[4]i32 {
     const idx: i32 = @intCast(i);
-    const row = @divTrunc(idx, grid_cols);
-    const col = @mod(idx, grid_cols);
+    const row = @divTrunc(idx, lay.cols);
+    const col = @mod(idx, lay.cols);
     const y = geom(lay).rowY(scroll, row) orelse return null;
     return .{ lay.grid_x + col * (lay.card_w + gap), y, lay.card_w, lay.card_h };
 }
@@ -1776,7 +1855,8 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
     if (!yt.isActive()) return false;
 
     const dims = overlayDims(state, win);
-    const lay = layoutFor(dims[0], dims[1], shown(yt).len, hasStatus(yt));
+    const lay = layoutFor(dims[0], dims[1], win.scaleFactor(), shown(yt).len, hasStatus(yt));
+    yt.grid_cols = lay.cols;
 
     switch (event.kind) {
         .motion => {
@@ -1988,18 +2068,21 @@ pub fn blitThumbClip(buf: []u8, W: u32, H: u32, dx: i32, dy: i32, dw: i32, dh: i
 /// Disegna l'overlay di ricerca sul frame corrente (`W`×`H`). Da chiamare con
 /// `shared.mutex` acquisito e solo se `yt.active`. `spin_phase` in secondi
 /// anima lo spinner mentre ricerca/apertura sono in corso.
-pub fn drawOverlay(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fonts, spin_phase: f32) void {
+pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, fonts: ui.Fonts, spin_phase: f32) void {
     if (W < 160 or H < 160) return;
     const yt = &state.shared.yt;
     tickPrefetch(state);
 
     const status = hasStatus(yt);
-    const lay = layoutFor(W, H, shown(yt).len, status);
+    const lay = layoutFor(W, H, scale, shown(yt).len, status);
+    const resized = yt.last_grid_w != 0 and (yt.last_grid_w != W or yt.last_grid_cols != lay.cols);
+    yt.last_grid_w = W;
+    yt.last_grid_cols = lay.cols;
+    yt.grid_cols = lay.cols;
 
-    // Scroll a inseguimento della selezione SOLO quando è cambiata da tastiera:
-    // rotella e drag della scrollbar sfogliano liberamente (l'hover non c'entra,
-    // il mouse è già su una card visibile). La card selezionata entra intera.
-    if (yt.follow_sel and yt.sel >= 0) yt.scroll.revealRow(geom(lay), @divTrunc(yt.sel, grid_cols));
+    // Scroll a inseguimento della selezione (da tastiera o al ridimensionamento:
+    // la card selezionata resta visibile anche se cambia il numero di colonne).
+    if ((yt.follow_sel or resized) and yt.sel >= 0) yt.scroll.revealRow(geom(lay), @divTrunc(yt.sel, lay.cols));
     yt.follow_sel = false;
     if (yt.scroll.tick(geom(lay), zicro.widget.nowMs())) state.shared.file_changed = true; // easing o dissolvenza in corso: un altro frame
 
@@ -2046,13 +2129,13 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fon
         canvas.drawSpinner(scx, scy, @as(f32, @floatFromInt(input_h)) * 0.22, 2.2, spin_phase, paint.Color.rgba(205, 210, 230, 1.0));
     }
 
-    // ── Riga sotto il campo: Coda a sinistra, qualità a destra ─────────────
+    // ── Riga sotto il campo: Coda a sinistra, qualità a destra (o su due righe strette) ──
     {
         const q0 = chipRect(lay, 0);
-        const tb = q0[1] + @divTrunc(chip_h - small_lh, 2) + small.ascent;
+        const tb = q0[1] + @divTrunc(lay.ctrl.chip_h - small_lh, 2) + small.ascent;
         // Controllo segmentato: binario comune, il segmento attivo in rilievo.
         const n: i32 = @intCast(quality_labels.len);
-        canvas.fillRoundedRect(@floatFromInt(q0[0] - 3), @floatFromInt(q0[1] - 3), @floatFromInt(n * chip_w + 6), @floatFromInt(chip_h + 6), 9.0, ui.surface);
+        canvas.fillRoundedRect(@floatFromInt(q0[0] - 3), @floatFromInt(q0[1] - 3), @floatFromInt(n * lay.ctrl.chip_w + 6), @floatFromInt(lay.ctrl.chip_h + 6), 9.0, ui.surface);
         for (quality_labels, 0..) |lab, qi| {
             const rc = chipRect(lay, qi);
             const selq = yt.quality == @as(u8, @intCast(qi));
@@ -2060,23 +2143,24 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fon
             ui.textCentered(buf, W, H, small, rc[0] + @divTrunc(rc[2], 2), tb, lab, if (selq) ui.fg else ui.dim, .{ .max_w = rc[2] - 4 });
         }
         const rc = queueChipRect(lay);
+        const qtb = rc[1] + @divTrunc(lay.ctrl.chip_h - small_lh, 2) + small.ascent;
         canvas.fillRoundedRect(@floatFromInt(rc[0] - 3), @floatFromInt(rc[1] - 3), @floatFromInt(rc[2] + 6), @floatFromInt(rc[3] + 6), 9.0, if (yt.show_queue) ui.surface_hi else ui.surface);
         const lab_rgb = if (yt.show_queue) ui.fg else ui.dim;
-        const lw = ui.text(buf, W, H, small, rc[0] + 12, tb, "Coda", lab_rgb, .{});
+        const lw = ui.text(buf, W, H, small, rc[0] + 12, qtb, "Coda", lab_rgb, .{});
         if (yt.queue.items.len > 0) {
             var nb: [12]u8 = undefined;
             const ns = std.fmt.bufPrint(&nb, "{d}", .{yt.queue.items.len}) catch "";
             const nw = ui.measure(small, .regular, ns);
-            const bw = @max(nw + 12, chip_h - 8);
+            const bw = @max(nw + 12, lay.ctrl.chip_h - 8);
             const bx = rc[0] + 12 + lw + 8;
-            canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(rc[1] + 4), @floatFromInt(bw), @floatFromInt(chip_h - 8), @as(f32, @floatFromInt(chip_h - 8)) / 2.0, ui.accent);
-            ui.textCentered(buf, W, H, small, bx + @divTrunc(bw, 2), tb, ns, ui.on_accent, .{});
+            canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(rc[1] + 4), @floatFromInt(bw), @floatFromInt(lay.ctrl.chip_h - 8), @as(f32, @floatFromInt(lay.ctrl.chip_h - 8)) / 2.0, ui.accent);
+            ui.textCentered(buf, W, H, small, bx + @divTrunc(bw, 2), qtb, ns, ui.on_accent, .{});
         }
     }
 
     // ── Riga di stato (errore, apertura in corso, coda vuota) ─────────────
     if (status) {
-        const sy = lay.yp + pad + input_h + qual_h;
+        const sy = lay.yp + pad + input_h + lay.ctrl.band_h;
         const sbase = sy + @divTrunc(status_h - small_lh, 2) + small.ascent;
         const sx = lay.xp + pad + 4;
         const smax = lay.wp - pad * 2 - 8;
@@ -2098,7 +2182,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fon
 
     // ── Stato vuoto: nessun risultato da mostrare ──────────────────────────
     if (shown(yt).len == 0 and !status and !yt.searching) {
-        const top = lay.yp + pad + input_h + qual_h;
+        const top = lay.yp + pad + input_h + lay.ctrl.band_h;
         const cy = top + @divTrunc(@as(i32, @intCast(H)) - top, 3);
         const cx = lay.xp + @divTrunc(lay.wp, 2);
         ui.textCentered(buf, W, H, body, cx, cy, if (yt.query.len == 0) "Cerca un video e premi Invio" else "Premi Invio per cercare", ui.dim, .{ .max_w = lay.wp });

@@ -47,7 +47,6 @@ pub const FxState = thumbs.FxState;
 const freeEntries = thumbs.freeEntries;
 const extEqCi = thumbs.extEqCi;
 const max_entries = thumbs.max_entries;
-pub const grid_cols = thumbs.grid_cols;
 
 /// La pipeline delle miniature vista dalla GUI: stato e mutex condivisi.
 fn thumbHost(state: *GuiAppState) thumbs.Host {
@@ -99,6 +98,8 @@ fn closeOverlay(state: *GuiAppState) void {
     fx.sel = -1;
     fx.scroll.reset();
     fx.top_row = 0;
+    fx.last_grid_w = 0;
+    fx.last_grid_cols = 0;
     if (fx.err) |e| {
         state.gpa.free(e);
         fx.err = null;
@@ -384,11 +385,12 @@ pub fn handleKey(state: *GuiAppState, key: u32) bool {
             KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT => {
                 const n: i32 = @intCast(fx.entries.len);
                 if (n > 0) {
+                    const cols: i32 = @max(fx.grid_cols, card_grid.min_cols);
                     const step: i32 = switch (key) {
                         KEY_LEFT => -1,
                         KEY_RIGHT => 1,
-                        KEY_UP => -grid_cols,
-                        else => grid_cols,
+                        KEY_UP => -cols,
+                        else => cols,
                     };
                     fx.sel = std.math.clamp(fx.sel + step, 0, n - 1);
                     fx.follow_sel = true;
@@ -398,7 +400,8 @@ pub fn handleKey(state: *GuiAppState, key: u32) bool {
             KEY_PGUP, KEY_PGDOWN => {
                 const n: i32 = @intCast(fx.entries.len);
                 if (n > 0) {
-                    const step: i32 = 3 * grid_cols;
+                    const cols: i32 = @max(fx.grid_cols, card_grid.min_cols);
+                    const step: i32 = 3 * cols;
                     fx.sel = std.math.clamp(fx.sel + (if (key == KEY_PGDOWN) step else -step), 0, n - 1);
                     fx.follow_sel = true;
                     state.shared.file_changed = true;
@@ -426,12 +429,10 @@ pub fn handleKey(state: *GuiAppState, key: u32) bool {
 
 // ── Geometria della griglia (stessa impostazione dell'overlay YouTube) ───────
 
-// Il pannello copre la finestra (fondo pieno, `overlay_ui`): niente cornice, il
-// contenuto sta in una colonna centrata larga al più `max_w`.
+// Il pannello copre la finestra (fondo pieno, `overlay_ui`): colonne responsive
+// calcolate da `card_grid.colsForFrame` sulla larghezza logica (2..8 colonne).
 const pad: i32 = 0;
 const gap: i32 = 16;
-const side: i32 = 28;
-const col_max_w: i32 = 1120;
 const header_h: i32 = 48;
 /// Sotto la miniatura: nome e riga "TIPO · dimensione".
 const title_strip_h: i32 = 50;
@@ -443,6 +444,8 @@ const Layout = struct {
     yp: i32,
     wp: i32,
     hp: i32,
+    side: i32,
+    cols: i32,
     grid_x: i32,
     grid_y: i32,
     card_w: i32,
@@ -452,16 +455,19 @@ const Layout = struct {
     vis_rows: i32,
 };
 
-fn layoutFor(W: u32, H: u32, n: usize, status: bool) Layout {
+fn layoutFor(W: u32, H: u32, scale: f32, n: usize, status: bool) Layout {
     const wi: i32 = @intCast(W);
     const hi: i32 = @intCast(H);
-    const wp: i32 = @min(wi - 2 * side, col_max_w);
+    const side = card_grid.sideMarginPx(W, scale);
+    const cols = card_grid.colsForFrame(W, scale);
+    const wp: i32 = @max(wi - 2 * side, 120);
     const xp = @divTrunc(wi - wp, 2);
-    const card_w = @divTrunc(wp - pad * 2 - gap * (grid_cols - 1), grid_cols);
+    const card_w = @max(48, @divTrunc(wp - pad * 2 - gap * (cols - 1), cols));
     const thumb_h = @divTrunc(card_w * 9, 16);
     const card_h = thumb_h + title_strip_h;
     const st: i32 = if (status) status_h else 0;
-    const total_rows: i32 = @intCast((n + @as(usize, @intCast(grid_cols)) - 1) / @as(usize, @intCast(grid_cols)));
+    const cols_u: usize = @intCast(cols);
+    const total_rows: i32 = @intCast((n + cols_u - 1) / cols_u);
     const avail = hi - panel_top - pad * 2 - header_h - st - gap;
     var vis = @max(@as(i32, 1), @divTrunc(avail, card_h + gap));
     vis = @min(vis, @max(total_rows, 1));
@@ -472,6 +478,8 @@ fn layoutFor(W: u32, H: u32, n: usize, status: bool) Layout {
         .yp = panel_top,
         .wp = wp,
         .hp = hp,
+        .side = side,
+        .cols = cols,
         .grid_x = xp + pad,
         .grid_y = panel_top + pad + header_h + st + gap,
         .card_w = card_w,
@@ -487,7 +495,7 @@ fn geom(lay: Layout) card_grid.Geom {
     return .{
         .grid_x = lay.grid_x,
         .grid_y = lay.grid_y,
-        .right = lay.xp + lay.wp + @divTrunc(side, 2) + 3, // la scrollbar flottante sta nel margine laterale
+        .right = lay.xp + lay.wp + @divTrunc(lay.side, 2) + 3, // la scrollbar flottante sta nel margine laterale
         .card_h = lay.card_h,
         .gap = gap,
         .total_rows = lay.total_rows,
@@ -500,8 +508,8 @@ fn geom(lay: Layout) card_grid.Geom {
 /// disegna taglia alla banda, chi fa hit-test usa `cardHit`.
 fn cardRect(lay: Layout, scroll: f32, i: usize) ?[4]i32 {
     const idx: i32 = @intCast(i);
-    const row = @divTrunc(idx, grid_cols);
-    const col = @mod(idx, grid_cols);
+    const row = @divTrunc(idx, lay.cols);
+    const col = @mod(idx, lay.cols);
     const y = geom(lay).rowY(scroll, row) orelse return null;
     return .{ lay.grid_x + col * (lay.card_w + gap), y, lay.card_w, lay.card_h };
 }
@@ -556,7 +564,8 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
         if (!fx.isActive()) return false;
 
         const dims = overlayDims(state, win);
-        const lay = layoutFor(dims[0], dims[1], fx.entries.len, fx.err != null);
+        const lay = layoutFor(dims[0], dims[1], win.scaleFactor(), fx.entries.len, fx.err != null);
+        fx.grid_cols = lay.cols;
 
         switch (event.kind) {
             .motion => {
@@ -663,16 +672,20 @@ fn parentLabel(dir: []const u8) []const u8 {
 
 /// Disegna l'overlay dell'esploratore sul frame corrente (`W`×`H`). Da chiamare
 /// con `shared.mutex` acquisito e solo se `fx.active`.
-pub fn drawOverlay(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fonts) void {
+pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, fonts: ui.Fonts) void {
     if (W < 160 or H < 160) return;
     const fx = &state.shared.fx;
 
     const status = fx.err != null;
-    const lay = layoutFor(W, H, fx.entries.len, status);
+    const lay = layoutFor(W, H, scale, fx.entries.len, status);
+    const resized = fx.last_grid_w != 0 and (fx.last_grid_w != W or fx.last_grid_cols != lay.cols);
+    fx.last_grid_w = W;
+    fx.last_grid_cols = lay.cols;
+    fx.grid_cols = lay.cols;
 
-    // Scroll a inseguimento della selezione (solo da tastiera, come YouTube):
-    // la card selezionata entra intera nella banda.
-    if (fx.follow_sel and fx.sel >= 0) fx.scroll.revealRow(geom(lay), @divTrunc(fx.sel, grid_cols));
+    // Scroll a inseguimento della selezione (da tastiera o al ridimensionamento:
+    // la card selezionata resta visibile anche se cambia il numero di colonne).
+    if ((fx.follow_sel or resized) and fx.sel >= 0) fx.scroll.revealRow(geom(lay), @divTrunc(fx.sel, lay.cols));
     fx.follow_sel = false;
     if (fx.scroll.tick(geom(lay), zicro.widget.nowMs())) state.shared.file_changed = true; // easing o dissolvenza in corso: un altro frame
     fx.top_row = fx.scroll.topRow(geom(lay));

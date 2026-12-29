@@ -648,6 +648,7 @@ fn drawOverlaysLocked(
     spin_frame: *u32,
     draw_popups: bool,
     win_fullscreen: bool,
+    scale: f32,
 ) void {
     if (state.shared.search.open or state.shared.fx.isActive() or state.shared.yt.isActive() or
         (draw_popups and (state.shared.help or state.shared.info or state.shared.print.phase != .none)))
@@ -666,10 +667,10 @@ fn drawOverlaysLocked(
         if (state.shared.search.searching) spin_frame.* +%= 1;
     }
     if (state.shared.fx.isActive()) {
-        if (uiFonts(ui_body, ui_small)) |f| file_explorer.drawOverlay(buf, W, H, state, f);
+        if (uiFonts(ui_body, ui_small)) |f| file_explorer.drawOverlay(buf, W, H, scale, state, f);
     }
     if (state.shared.yt.isActive()) {
-        if (uiFonts(ui_body, ui_small)) |f| yt_search.drawOverlay(buf, W, H, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
+        if (uiFonts(ui_body, ui_small)) |f| yt_search.drawOverlay(buf, W, H, scale, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
         spin_frame.* +%= 1;
     }
     if (draw_popups) {
@@ -866,7 +867,7 @@ fn renderWorker(
                 loader_clean_w = 0;
                 full_frame_w = 0;
                 var ov_spin = spin_frame;
-                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &ov_spin, false, win.fullscreen);
+                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &ov_spin, false, win.fullscreen, win.scaleFactor());
                 state.shared.mutex.unlock(state.io);
             } else {
                 loader_clean_w = cur_w;
@@ -1027,7 +1028,7 @@ fn renderWorker(
                         vid_full_w = fr.w;
                         vid_full_h = fr.h;
                     }
-                    drawOverlaysLocked(state, composited_rgba.*, fr.w, fr.h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen);
+                    drawOverlaysLocked(state, composited_rgba.*, fr.w, fr.h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor());
                 }
                 vid_pw = cur_w;
                 vid_ph = cur_h;
@@ -1455,7 +1456,7 @@ fn renderWorker(
                 } else {
                     print_mod.button.store(0, .monotonic);
                 }
-                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen);
+                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor());
                 did_compose = true;
             }
         }
@@ -1553,7 +1554,7 @@ fn renderWorker(
                 // Overlay (esploratore file + YouTube) anche sulle mesh: qui il frame
                 // è composto fuori dal lock, quindi lo stato va riletto sotto mutex.
                 state.shared.mutex.lockUncancelable(state.io);
-                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen);
+                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor());
                 state.shared.mutex.unlock(state.io);
                 did_compose = true;
             } else if (mesh_reuse) {

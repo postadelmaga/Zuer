@@ -32,8 +32,9 @@ const diskcache = @import("diskcache.zig");
 // Copia host dell'helper di manutenzione cache (LRU per mtime + sweep dei tmp).
 const card_grid = @import("card_grid.zig");
 
-/// Colonne della griglia: `claimNext` parte dalla prima card visibile.
-pub const grid_cols: i32 = 4;
+/// Colonne di default finché il primo layout non aggiorna `FxState.grid_cols`
+/// tramite `card_grid.colsForFrame`.
+pub const default_grid_cols: i32 = 4;
 
 /// Tetto alle voci mostrate (cartelle sterminate) e alle miniature TENUTE IN RAM
 /// per generazione: `max_thumb_files` × `thumb_max`² × 4 B ≈ 24 MB nel caso
@@ -89,6 +90,12 @@ pub const FxState = struct {
     /// Prima riga di card visibile, aggiornata dal disegno: i job delle
     /// miniature partono da lì.
     top_row: i32 = 0,
+    /// Numero corrente di colonne della griglia (calcolato da `card_grid.colsForFrame`):
+    /// condiviso da disegno, mouse, tastiera e priorità delle miniature (`claimNext`).
+    grid_cols: i32 = default_grid_cols,
+    /// Ultima larghezza/colonne viste nel disegno: su resize mantiene visibile `sel`.
+    last_grid_w: u32 = 0,
+    last_grid_cols: i32 = 0,
     /// Generazione delle voci: i job installano solo se è ancora la loro.
     gen: u32 = 0,
     /// Miniature installate nella generazione corrente e decode già tentati:
@@ -602,7 +609,8 @@ fn claimNext(h: *const Host, gen: u32, phase: Phase, batch: *Batch) ClaimResult 
         const n = fx.entries.len;
         if (n == 0) break :blk null;
         const off: usize = @intCast(@max(fx.top_row, 0));
-        const first = @min(off *| @as(usize, @intCast(grid_cols)), n - 1);
+        const cols: usize = @intCast(@max(fx.grid_cols, card_grid.min_cols));
+        const first = @min(off *| cols, n - 1);
         for (0..n) |k| {
             const i = (first + k) % n;
             if (claimable(fx, &fx.entries[i], phase)) break :blk i;

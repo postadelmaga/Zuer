@@ -18,6 +18,7 @@ const videomod = @import("video.zig");
 const nav = @import("nav.zig");
 const yt_search = @import("yt_search.zig");
 const file_explorer = @import("file_explorer.zig");
+const card_grid = @import("card_grid.zig");
 const search_bar = @import("search_bar.zig");
 const doc_search = @import("doc_search.zig");
 const print_mod = @import("print.zig");
@@ -599,6 +600,7 @@ fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
         if (key == KEY_Y and !app_state.ctrl_down) {
             yt.setActive(true);
             yt.prewarm_sel = -2; // overlay appena aperto: il motore si preavvia di nuovo
+            yt_search.populateDemoIfEnabledLocked(app_state);
             yt_search.ensureQueueLoaded(app_state);
             // Il 'y' di apertura genera anche un evento testo (on_text è
             // additivo a on_key): non deve finire nella query.
@@ -644,10 +646,13 @@ fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
             const m: yt_search.Move = .{ .word = false, .extend = shift };
             yt_search.editQuery(app_state, if (key == KEY_LEFT) .{ .left = m } else .{ .right = m });
         } else gridStep(app_state, key),
-        KEY_UP => if (yt.sel >= 0 and yt.sel < yt_search.grid_cols) {
-            yt.sel = -1; // dalla prima riga si torna al campo
-            app_state.shared.file_changed = true;
-        } else if (yt.sel >= 0) gridStep(app_state, key),
+        KEY_UP => {
+            const cols = @max(yt.grid_cols, card_grid.min_cols);
+            if (yt.sel >= 0 and yt.sel < cols) {
+                yt.sel = -1; // dalla prima riga si torna al campo
+                app_state.shared.file_changed = true;
+            } else if (yt.sel >= 0) gridStep(app_state, key);
+        },
         KEY_DOWN => if (yt.sel < 0) {
             if (yt_search.shown(yt).len > 0) {
                 yt.sel = 0;
@@ -661,7 +666,8 @@ fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
         KEY_PGUP, KEY_PGDOWN => {
             const n: i32 = @intCast(yt_search.shown(yt).len);
             if (n > 0) {
-                const step: i32 = 3 * yt_search.grid_cols;
+                const cols = @max(yt.grid_cols, card_grid.min_cols);
+                const step: i32 = 3 * cols;
                 yt.sel = std.math.clamp(yt.sel + (if (key == KEY_PGDOWN) step else -step), 0, n - 1);
                 yt.follow_sel = true;
                 app_state.shared.file_changed = true;
@@ -692,11 +698,12 @@ fn gridStep(app_state: *GuiAppState, key: u32) void {
     const yt = &app_state.shared.yt;
     const n: i32 = @intCast(yt_search.shown(yt).len);
     if (n == 0) return;
+    const cols: i32 = @max(yt.grid_cols, card_grid.min_cols);
     const step: i32 = switch (key) {
         KEY_LEFT => -1,
         KEY_RIGHT => 1,
-        KEY_UP => -yt_search.grid_cols,
-        else => yt_search.grid_cols,
+        KEY_UP => -cols,
+        else => cols,
     };
     yt.sel = std.math.clamp(yt.sel + step, 0, n - 1);
     yt.follow_sel = true;
