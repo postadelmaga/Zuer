@@ -138,13 +138,19 @@ pub fn openRead(path: [:0]const u8) ?Handle {
 
 /// Crea/tronca in scrittura; null in errore.
 pub fn openWrite(path: [:0]const u8) ?Handle {
+    return openWriteMode(path, 0o644);
+}
+
+/// Come `openWrite`, con permessi POSIX espliciti (es. `0o600` per file utente
+/// come l'elenco dei recenti o le preferenze). Su Windows `mode` è ignorato.
+pub fn openWriteMode(path: [:0]const u8, mode: c_uint) ?Handle {
     if (is_win) {
         var wbuf: [520]u16 = undefined;
         const w = toW(path, &wbuf) orelse return null;
         const h = win.CreateFileW(w, win.GENERIC_WRITE, 0, null, win.CREATE_ALWAYS, win.FILE_ATTRIBUTE_NORMAL, null);
         return if (h == win.INVALID) null else h;
     } else {
-        const fd = open(path.ptr, O_WRONLY | O_CREAT | O_TRUNC, @as(c_uint, 0o644));
+        const fd = open(path.ptr, O_WRONLY | O_CREAT | O_TRUNC, mode);
         return if (fd < 0) null else fd;
     }
 }
@@ -255,6 +261,24 @@ pub fn getEnvAlloc(gpa: std.mem.Allocator, name: [:0]const u8) ?[]u8 {
     }
 }
 
+/// Directory radice della cache per-OS (`…/zuer`), creando la catena di directory
+/// sotto `$HOME` (Unix) o `%LOCALAPPDATA%` (Windows). Usata dai file fuori dalle
+/// sottocartelle LRU (es. `recenti`, `tema`).
+pub fn baseCacheDir(gpa: std.mem.Allocator) ?[]u8 {
+    const base = getEnvAlloc(gpa, if (is_win) "LOCALAPPDATA" else "HOME") orelse return null;
+    defer gpa.free(base);
+    const root = if (is_win) "zuer" else ".cache/zuer";
+    const out = std.fmt.allocPrint(gpa, "{s}{c}{s}", .{
+        base, std.fs.path.sep, root,
+    }) catch return null;
+    var i: usize = base.len + 1;
+    while (i < out.len) : (i += 1) {
+        if (out[i] == '/' or out[i] == '\\') mkdirOne(out[0..i]);
+    }
+    mkdirOne(out);
+    return out;
+}
+
 /// Directory cache per-OS (`…/zuer/<sub>`), creando la catena di directory.
 /// `%LOCALAPPDATA%\zuer\<sub>` su Windows, `$HOME/.cache/zuer/<sub>` altrove.
 /// null se la variabile d'ambiente di base non è definita (o OOM).
@@ -312,9 +336,14 @@ pub const AtomicWriter = struct {
     /// null se il temporaneo non si può creare. `path` deve restare valido fino a
     /// `commit`.
     pub fn begin(gpa: std.mem.Allocator, path: [:0]const u8) ?AtomicWriter {
+        return beginMode(gpa, path, 0o644);
+    }
+
+    /// Come `begin`, con permessi POSIX espliciti (es. `0o600`).
+    pub fn beginMode(gpa: std.mem.Allocator, path: [:0]const u8, mode: c_uint) ?AtomicWriter {
         const n = seq.fetchAdd(1, .monotonic);
         const tmp = std.fmt.allocPrintSentinel(gpa, "{s}.tmp{d}_{d}", .{ path, processId(), n }, 0) catch return null;
-        const h = openWrite(tmp) orelse {
+        const h = openWriteMode(tmp, mode) orelse {
             gpa.free(tmp);
             return null;
         };
