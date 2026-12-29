@@ -11,7 +11,6 @@ verificare sulla macchina Linux di sviluppo.
 
 | Tema | Issue | Prova |
 |---|---|---|
-| **Contenuti** | #72 immagini animate · #73 nitidezza allo zoom profondo · #75 voci di 7z, rar, tar.xz, tar.zst | sì |
 | **Interfaccia** | #88 schermata iniziale · #86 palette unica e tema chiaro | sì |
 | **Prestazioni** | #82 `-f` su log grandi · #81 composizione parallela | sì |
 | **Riordino** | #85 dividere `yt_search.zig` e `text_render.zig`, insieme a #69 (un solo motore di testo) · #65 `renderWorker` · #66 motore media | #65 e #66 vogliono GPU e audio veri |

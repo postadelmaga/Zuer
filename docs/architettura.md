@@ -48,6 +48,8 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
 | `input.zig` | tastiera, rotella, mouse, selezione, comandi di vista |
 | `layout.zig` | dal tipo di contenuto a forma, zoom e misura iniziale della finestra |
 | `compose.zig` | immagini (zoom, rotazione senza copie, quattro sfondi per la trasparenza) e blit del testo |
+| `anim_image.zig`, `anim_ctrl.zig` | immagini animate (GIF, WebP, APNG) in streaming con pausa `Spazio` e tetto 64 MiB |
+| `hires.zig` | nitidezza allo zoom profondo (PDF e immagini > 4096 px, tetto 128 MiB) |
 | `text_render.zig` | impagina testo, codice e tabelle; dipinge solo la parte visibile |
 | `md_parse.zig`, `md_layout.zig`, `highlight.zig` | Markdown: blocchi, impaginazione (schermo e stampa), ruoli del codice |
 | `md_link.zig` | link: quali si aprono e dove, percorsi relativi, ancore in stile GitHub |
@@ -84,7 +86,7 @@ dallo stesso `decoder.decode`.
   caricano). Le immagini sono RGBA a 8 bit non premoltiplicato, allineato a 4. `truncated`
   dice perché un contenuto è incompleto: la GUI mostra il badge «incompleto».
 - **`decoder.zig`** — l'host: registro, scelta per estensione e per contenuto
-  (`detect.zig`), estrazione dagli archivi (`extract_cache.zig`). Ogni decode ha un tetto
+  (`detect.zig`), estrazione dagli archivi (`extract_cache.zig`, `bsdtar_extract.zig`). Ogni decode ha un tetto
   di memoria (`capped_allocator.zig`: 12 volte il file, almeno 1 GiB; meno su Android).
 
 **Aggiungere un decoder**: un file in `src/decoders/` con `plugin_name`, `pluginDecode` e
@@ -94,6 +96,7 @@ dallo stesso `decoder.decode`.
 | Export | A cosa serve |
 |---|---|
 | `pluginDecodeCoarse` | prima versione veloce |
+| `pluginDecodeHiRes` | ri-render ad alta risoluzione (DPI PDF / lato immagini > 4096 px, #73) |
 | `plugin_content_prefix` | quanti byte del file servono (0 = solo il percorso) |
 | `pluginSetHost` | servizi dell'host: scheduler, registro dei processi |
 | `pluginReleaseCache` | liberare la RAM quando si cambia tipo di file, o prima del `dlclose` |
