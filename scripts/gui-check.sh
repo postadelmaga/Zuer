@@ -9,7 +9,7 @@
 # primo argomento usa il binario di default (`zig-out/bin/zuer-gui`).
 #
 # Requisiti: sway, wayland-scanner, cc, pkg-config (wayland-client, xkbcommon),
-# python3, dbus-daemon; grim (facoltativo, solo per screenshot in caso di errore).
+# python3, dbus-daemon, bsdtar; grim (facoltativo, solo per screenshot in caso di errore).
 # Nessuna finestra sul desktop dell'utente, nessun audio, nessuna modifica agli
 # appunti o al file manager reali (xdg-open, wl-copy e D-Bus sono isolati).
 set -euo pipefail
@@ -26,7 +26,7 @@ if [[ ! -x "$BIN" ]]; then
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
-for tool in sway wayland-scanner cc pkg-config python3 dbus-daemon; do
+for tool in sway wayland-scanner cc pkg-config python3 dbus-daemon bsdtar; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "gui-check: strumento mancante: $tool" >&2
         exit 1

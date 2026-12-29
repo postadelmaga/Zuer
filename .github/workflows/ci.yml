@@ -74,7 +74,7 @@ jobs:
             libharfbuzz-dev libfreetype-dev libvulkan-dev libegl-dev libgl-dev libgbm-dev \
             libsystemd-dev wayland-protocols libpoppler-glib-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libmpv-dev \
-            sway dbus python3
+            sway dbus python3 libarchive-tools
       # Dipendenze Zig (libwebp da GitHub): a volte 503/504, si riprova prima della build.
       - name: Dipendenze Zig
         shell: bash
