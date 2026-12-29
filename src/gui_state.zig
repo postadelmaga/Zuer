@@ -504,6 +504,10 @@ pub const GuiAppState = struct {
     // tiene nascoste le scrollbar flottanti finché il puntatore non entra
     // davvero (0,0 sarebbe già "dentro" e le mostrerebbe subito).
     dragging: bool = false,
+    /// La pressione in corso è di un pulsante a schermo (stampa, nome del file, pagina
+    /// PDF): solo in quel caso il rilascio è suo. Un trascinamento finito lì sopra deve
+    /// invece arrivare a chi lo ha cominciato, o resta attaccato al puntatore.
+    chrome_press: bool = false,
     last_x: f32 = -1,
     last_y: f32 = -1,
     // Stato pressione/trascinamento su un link Markdown (solo thread finestra).

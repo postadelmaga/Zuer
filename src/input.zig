@@ -1284,6 +1284,41 @@ fn handleScroll(app_state: *GuiAppState, win: *zrame.Window, axis: u32, value: f
     }
 }
 
+/// Pressione del sinistro sui pulsanti a schermo. true se ne ha preso uno.
+fn pressChrome(app_state: *GuiAppState) bool {
+    const x = app_state.last_x;
+    const y = app_state.last_y;
+    // Stampa (in alto a destra): apre la conferma, come Ctrl+P.
+    if (print_mod.buttonHit(x, y)) {
+        print_mod.request(app_state);
+        return true;
+    }
+    // Nome del file (in alto a destra): «Mostra nella cartella» (#76).
+    if (gui_state_mod.labelRectHit(x, y)) {
+        startRevealCurrentFile(app_state);
+        return true;
+    }
+    // Indicatore di pagina PDF «N / Tot» (in basso a sinistra): apre il salto a
+    // pagina; una pressione altrove lo chiude (#89).
+    app_state.shared.mutex.lockUncancelable(app_state.io);
+    defer app_state.shared.mutex.unlock(app_state.io);
+    const sh = &app_state.shared;
+    if (gui_state_mod.pdf_hud_rect.hit(x, y)) {
+        if (sh.decoded == .image and sh.decoded.image.total_pages > 1 and isPdfPath(sh.current_file_path)) {
+            sh.page_jump_open = true;
+            sh.page_jump_len = 0;
+            sh.pdf_hud_hover = false;
+            sh.file_changed = true;
+        }
+        return true;
+    }
+    if (sh.page_jump_open) {
+        gui_state_mod.closePageJumpLocked(app_state);
+        gui_state_mod.showPdfPageHudLocked(app_state);
+    }
+    return false;
+}
+
 /// Ritorna true se zuer ha "consumato" l'evento: zrame allora salta le sue azioni
 /// di default (spostamento/ridimensionamento finestra dal bordo, senza titlebar).
 /// Così un click sulla scrollbar afferra il thumb invece di spostare la finestra.
@@ -1322,42 +1357,15 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                 if (down) win.beginMove();
                 return true;
             }
-            // Pulsante della stampa (in alto a destra): il click apre la conferma,
-            // come Ctrl+P; anche il rilascio è suo (niente selezione o pan).
-            if (event.button == 0x110 and print_mod.buttonHit(app_state.last_x, app_state.last_y)) {
-                if (down) print_mod.request(app_state);
+            // Pulsanti a schermo (stampa, nome del file, pagina PDF): agiscono alla
+            // pressione e si prendono anche il rilascio, ma solo il proprio
+            // (`chrome_press`): niente selezione o pan sotto un clic.
+            if (down) {
+                app_state.chrome_press = pressChrome(app_state);
+                if (app_state.chrome_press) return true;
+            } else if (app_state.chrome_press) {
+                app_state.chrome_press = false;
                 return true;
-            }
-            // Etichetta nome file (in alto a destra): clic mostra il file nel
-            // file manager di sistema («Mostra nella cartella», #76).
-            if (event.button == 0x110 and gui_state_mod.labelRectHit(app_state.last_x, app_state.last_y)) {
-                if (down) startRevealCurrentFile(app_state);
-                return true;
-            }
-            // Indicatore pagina PDF «N / Tot» (in basso a sinistra): clic apre
-            // il salto a pagina; clic altrove lo chiude (#89).
-            if (event.button == 0x110) {
-                const on_pdf_hud = gui_state_mod.pdf_hud_rect.hit(app_state.last_x, app_state.last_y);
-                if (on_pdf_hud) {
-                    if (down) {
-                        app_state.shared.mutex.lockUncancelable(app_state.io);
-                        if (app_state.shared.decoded == .image and app_state.shared.decoded.image.total_pages > 1 and isPdfPath(app_state.shared.current_file_path)) {
-                            app_state.shared.page_jump_open = true;
-                            app_state.shared.page_jump_len = 0;
-                            app_state.shared.pdf_hud_hover = false;
-                            app_state.shared.file_changed = true;
-                        }
-                        app_state.shared.mutex.unlock(app_state.io);
-                    }
-                    return true;
-                } else if (down) {
-                    app_state.shared.mutex.lockUncancelable(app_state.io);
-                    if (app_state.shared.page_jump_open) {
-                        gui_state_mod.closePageJumpLocked(app_state);
-                        gui_state_mod.showPdfPageHudLocked(app_state);
-                    }
-                    app_state.shared.mutex.unlock(app_state.io);
-                }
             }
             // Snapshot dei flag di tipo e stato video sotto lock.
             app_state.shared.mutex.lockUncancelable(app_state.io);
@@ -1756,7 +1764,9 @@ fn startCopyImage(state: *GuiAppState) void {
         };
         gui_state_mod.setStatusMsgLocked(state, "Attesa immagine completa…", false, 3.0);
         state.shared.mutex.unlock(state.io);
+        clipboard.beginCopy();
         const t = std.Thread.spawn(.{}, copyCoarseImageWorker, .{ state, path, rot }) catch {
+            clipboard.endCopy();
             state.gpa.free(path);
             return;
         };
@@ -1787,7 +1797,9 @@ fn startCopyImage(state: *GuiAppState) void {
     };
     state.shared.mutex.unlock(state.io);
 
+    clipboard.beginCopy();
     const t = std.Thread.spawn(.{}, copyImageSnapWorker, .{ state, snap, w, h, rot, has_alpha }) catch {
+        clipboard.endCopy();
         state.gpa.free(snap);
         return;
     };
@@ -1830,11 +1842,13 @@ fn encodeAndCopyRgba(state: *GuiAppState, rgba: []const u8, w: usize, h: usize, 
 }
 
 fn copyImageSnapWorker(state: *GuiAppState, snap: []u8, w: usize, h: usize, rot: u2, has_alpha: bool) void {
+    defer clipboard.endCopy();
     defer state.gpa.free(snap);
     encodeAndCopyRgba(state, snap, w, h, rot, has_alpha);
 }
 
 fn copyCoarseImageWorker(state: *GuiAppState, req_path: []u8, rot: u2) void {
+    defer clipboard.endCopy();
     defer state.gpa.free(req_path);
     const gpa = state.gpa;
 

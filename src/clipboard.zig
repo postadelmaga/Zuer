@@ -29,7 +29,9 @@ pub fn copyAsync(text: []const u8) void {
     if (comptime builtin.os.tag == .windows) return impl.copy(text); // API call, no subprocess
     const gpa = std.heap.page_allocator;
     const dup = gpa.dupe(u8, text) catch return;
+    beginCopy();
     const t = std.Thread.spawn(.{}, copyThread, .{dup}) catch {
+        endCopy();
         gpa.free(dup);
         return;
     };
@@ -37,8 +39,33 @@ pub fn copyAsync(text: []const u8) void {
 }
 
 fn copyThread(text: []u8) void {
+    defer endCopy();
     impl.copy(text);
     std.heap.page_allocator.free(text);
+}
+
+/// Copies still running on their own threads. Ctrl+C then Esc is common in a viewer:
+/// the process must not exit before the data has reached the clipboard.
+var in_flight: std.atomic.Value(u32) = .init(0);
+
+/// Longest an exit waits for copies in progress.
+pub const exit_wait_ms: u32 = 3000;
+
+pub fn beginCopy() void {
+    _ = in_flight.fetchAdd(1, .acq_rel);
+}
+
+pub fn endCopy() void {
+    _ = in_flight.fetchSub(1, .acq_rel);
+}
+
+/// Wait until no copy is in progress, at most `exit_wait_ms`. Returns at once when
+/// there is none. Call it right before leaving the process.
+pub fn waitCopies(io: std.Io) void {
+    var waited: u32 = 0;
+    while (in_flight.load(.acquire) != 0 and waited < exit_wait_ms) : (waited += 5) {
+        io.sleep(.fromMilliseconds(5), .awake) catch return;
+    }
 }
 
 /// Program whose stdout is the clipboard text, for callers that paste through a

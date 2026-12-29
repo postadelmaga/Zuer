@@ -38,6 +38,7 @@ const input = @import("input.zig");
 const yt_search = @import("yt_search.zig");
 const help_popup = @import("help_popup.zig");
 const info_popup = @import("info_popup.zig");
+const clipboard = @import("clipboard.zig");
 const print_mod = @import("print.zig");
 const file_explorer = @import("file_explorer.zig");
 const search_bar = @import("search_bar.zig");
@@ -2294,6 +2295,8 @@ pub fn main(init: std.process.Init) !void {
     // mentre i loro thread stanno ancora lavorando, e chiudendo con un video in
     // riproduzione uno di quei thread andava in segfault. Non c'è nulla da salvare,
     // quindi niente distruttori.
+    // Unica attesa: una copia negli appunti appena chiesta (Ctrl+C e subito Esc).
+    clipboard.waitCopies(io);
     // Un decode ancora in corso può avere un processo esterno vivo: non deve
     // sopravvivere alla finestra.
     decoder_mod.proc.killAll();
