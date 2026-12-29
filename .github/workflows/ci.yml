@@ -72,8 +72,9 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends glslc pkg-config \
             libwayland-dev libxkbcommon-dev libpipewire-0.3-dev libasound2-dev \
             libharfbuzz-dev libfreetype-dev libvulkan-dev libegl-dev libgl-dev libgbm-dev \
-            libsystemd-dev wayland-protocols \
-            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libmpv-dev
+            libsystemd-dev wayland-protocols libpoppler-glib-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libmpv-dev \
+            sway dbus python3
       # Dipendenze Zig (libwebp da GitHub): a volte 503/504, si riprova prima della build.
       - name: Dipendenze Zig
         shell: bash
@@ -95,3 +96,63 @@ jobs:
       - name: File limite (scripts/edge-check.sh)
         working-directory: Zuer
         run: scripts/edge-check.sh
+      # Prove della finestra in sway headless (pixman, zero GPU, D-Bus e appunti isolati).
+      - name: Finestra headless (scripts/gui-check.sh)
+        working-directory: Zuer
+        run: scripts/gui-check.sh
+
+  cross:
+    name: Compilazione Windows e macOS (da Linux)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: Zuer
+          persist-credentials: false
+      - id: zicro
+        name: Commit di Zicro
+        run: |
+          set -euo pipefail
+          ZICRO="$(tr -d '[:space:]' < Zuer/.github/zicro.ref)"
+          [[ "$ZICRO" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::.github/zicro.ref non è uno SHA completo"; exit 1; }
+          echo "ref=$ZICRO" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: postadelmaga/zicro
+          ref: ${{ steps.zicro.outputs.ref }}
+          path: Zicro
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/zig.tar.xz
+          key: zig-x86_64-linux-${{ env.ZIG_VERSION }}
+      - name: Zig
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          [ -f zig.tar.xz ] || curl -fsSL --retry 6 --retry-delay 20 --retry-all-errors -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  zig.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - name: Dipendenze
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends glslc
+      - name: Dipendenze Zig
+        shell: bash
+        run: |
+          for i in 1 2 3 4 5 6; do (cd Zuer && zig build --fetch=all) && break
+            [ $i = 6 ] && exit 1; echo "fetch: tentativo $i fallito, riprovo"; sleep $((20 * i)); done
+      - name: Cross-build Windows (x86_64-windows)
+        working-directory: Zuer
+        run: |
+          zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast --prefix zig-out/win
+          test -f zig-out/win/bin/zuer-gui.exe
+      - name: Cross-build macOS (aarch64-macos.13.0)
+        working-directory: Zuer
+        run: |
+          zig build -Dtarget=aarch64-macos.13.0 -Doptimize=ReleaseFast --prefix zig-out/mac
+          test -f zig-out/mac/bin/zuer-gui
