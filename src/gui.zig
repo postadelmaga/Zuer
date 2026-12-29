@@ -909,7 +909,7 @@ fn emitTestStateLocked(state: *const GuiAppState, prev: *[1024]u8, prev_len: *us
         },
     ) catch return;
     w.print(
-        "srch={d}:{d}:{d}:{d}:{d} fx={d}:{d}:{d}:{d}:{s}:{s} print={s} pjump={d} trunc={d} hov={d} anim={d}:{d} static={d}x{d} hit={s}\n",
+        "srch={d}:{d}:{d}:{d}:{d} fx={d}:{d}:{d}:{d}:{s}:{s} print={s} pjump={d} trunc={d} hov={d} anim={d}:{d} static={d}x{d}{s} hit={s}\n",
         .{
             @intFromBool(srch.open),
             @intFromBool(srch.searching or srch.pending_restart),
@@ -930,6 +930,8 @@ fn emitTestStateLocked(state: *const GuiAppState, prev: *[1024]u8, prev_len: *us
             @intFromBool(sh.anim_paused),
             sh.static_w,
             sh.static_h,
+            // «!»: il buffer dell'immagine non ha le misure dichiarate.
+            if (sh.decoded == .image and sh.static_rgba.len != @as(usize, sh.static_w) * sh.static_h * 4) "!" else "",
             hit_str,
         },
     ) catch return;
@@ -967,6 +969,9 @@ fn renderWorker(
     const test_state_on = getenv("ZUER_TEST_STATE") != null;
     var last_state_buf: [1024]u8 = undefined;
     var last_state_len: usize = 0;
+    // Presentazioni di fila senza conferma del compositor (vedi le animazioni sotto).
+    const anim_hidden_after = 4;
+    var anim_misses: u32 = 0;
     var tr_acc: f32 = 0;
     var tr: [8]u32 = @splat(0); // ticks, renders, size, file_changed, mesh, pulse, sc_tick, mesh_gpu
     var last_seq: u32 = 0;
@@ -1777,27 +1782,14 @@ fn renderWorker(
             });
             switch (dec) {
                 .release_to_base => {
-                    sh.hires_gen +%= 1;
-                    sh.hires_debounce_s = 0;
-                    if (sh.hires_active and sh.base_rgba.len > 0) {
-                        hires_free_buf = sh.static_rgba;
-                        sh.static_serial +%= 1;
-                        sh.static_rgba = sh.base_rgba;
-                        sh.static_w = sh.base_w;
-                        sh.static_h = sh.base_h;
-                        sh.base_rgba = &.{};
-                        sh.base_w = 0;
-                        sh.base_h = 0;
-                        sh.hires_active = false;
-                        sh.hires_level = 0;
-                        sh.file_changed = true;
-                    }
+                    hires_free_buf = nav.dropHiresLocked(state);
+                    sh.file_changed = true;
                 },
                 .keep => {
                     sh.hires_debounce_s = 0;
                 },
                 .upgrade => |target_param| {
-                    if (!sh.hires_inflight) {
+                    if (!sh.hires_inflight and target_param != sh.hires_failed) {
                         if (sh.zoom != sh.hires_last_zoom or sh.hires_debounce_s <= 0) {
                             if (sh.zoom != sh.hires_last_zoom) {
                                 sh.hires_last_zoom = sh.zoom;
@@ -1954,10 +1946,19 @@ fn renderWorker(
         if (did_compose) {
             win.presentRgbaRegion(cur_w, cur_h, composited_rgba.*, frame_dirty);
             if (anim_running) {
-                // Hand-off al worker animazioni solo quando il compositor conferma
-                // il frame: a finestra nascosta/occlusa waitFrame ritorna false e
-                // il decoder non avanza (CPU a riposo).
-                if (win.waitFrame(250)) state.anim.notePresented(state.io);
+                // Il worker prepara il fotogramma seguente solo dopo che questo è
+                // passato alla finestra. Su Wayland una finestra nascosta non riceve
+                // conferme dal compositor: dopo qualche mancanza di fila si scende a
+                // un fotogramma al secondo, e la prima conferma riporta al passo
+                // normale. Gli altri sistemi non danno conferme: niente attesa.
+                if (comptime builtin.os.tag == .linux and builtin.abi != .android) {
+                    if (win.waitFrame(if (anim_misses < anim_hidden_after) 50 else 1000)) {
+                        anim_misses = 0;
+                    } else if (anim_misses < anim_hidden_after) {
+                        anim_misses += 1;
+                    }
+                }
+                state.anim.notePresented(state.io);
             }
             if (last_mesh_dmabuf) {
                 full_frame_w = 0;
@@ -2024,6 +2025,7 @@ fn hiResWorkerMain(state: *GuiAppState, req: HiResReq) void {
     const sh = &state.shared;
     if (sh.hires_gen == req.hires_gen) sh.hires_inflight = false;
     if (sh.load_seq != req.seq or sh.hires_gen != req.hires_gen or sh.decoded != .image) return;
+    sh.hires_failed = req.target_param; // azzerato sotto se il buffer è migliore
     if (res_opt) |*dec| {
         if (dec.* == .image) {
             const img = &dec.image;
@@ -2045,6 +2047,7 @@ fn hiResWorkerMain(state: *GuiAppState, req: HiResReq) void {
                 sh.static_h = nh;
                 sh.hires_active = true;
                 sh.hires_level = req.target_param;
+                sh.hires_failed = 0;
                 sh.file_changed = true;
             }
         }

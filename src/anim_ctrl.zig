@@ -7,9 +7,10 @@
 //!   `shared.mutex`, poi aggiorna solo `static_rgba` / `static_serial` sotto
 //!   lock così zoom, pan, rotazione (`r`), sfondi trasparenza (`v`) e `Ctrl+C`
 //!   continuano a funzionare sul fotogramma correntemente visibile.
-//! - In pausa (`Spazio`), a fine ripetizioni, oppure quando la finestra è
-//!   nascosta/occlusa (nessun `notePresented` dal render worker), dorme su
-//!   `Wake` senza polling (0% CPU).
+//! - In pausa (`Spazio`) e a fine ripetizioni dorme su `Wake` senza polling (0% CPU).
+//! - Prepara un fotogramma solo dopo che il precedente è passato alla finestra
+//!   (`notePresented`): su Wayland, a finestra nascosta, il render worker rallenta la
+//!   conferma a una al secondo.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -34,8 +35,7 @@ pub const Controller = struct {
     req_gen: u64 = 0,
     paused: bool = false,
     /// Numero dell'ultimo fotogramma pubblicato e dell'ultimo presentato a schermo.
-    /// Se `published > presented`, la finestra non ha ancora mostrato il frame
-    /// (es. finestra minimizzata/nascosta) e il worker aspetta a 0% CPU.
+    /// Con `published > presented` il worker aspetta il render worker a 0% CPU.
     published: u64 = 0,
     presented: u64 = 0,
 
@@ -70,8 +70,7 @@ pub const Controller = struct {
     }
 
     /// Notifica che il render worker ha presentato l'ultimo fotogramma: sblocca
-    /// il timer per il fotogramma successivo (a finestra nascosta non viene
-    /// chiamata, tenendo la CPU del worker animazioni a riposo).
+    /// il timer per il fotogramma successivo.
     pub fn notePresented(self: *Controller, io: std.Io) void {
         self.mutex.lockUncancelable(io);
         if (self.presented < self.published) {
@@ -190,9 +189,10 @@ fn playFile(state: *GuiAppState, path: []const u8, seq: u32, my_gen: u64) void {
     state.shared.mutex.unlock(state.io);
 
     var frame_idx: u32 = 1;
+    var due_ns: i64 = nowMonoNs();
     while (true) {
         // 1. Attendi che il fotogramma precedente sia presentato e non in pausa.
-        if (!waitDelay(state, my_gen, wait_ms)) return;
+        if (!waitDelay(state, my_gen, &due_ns, wait_ms)) return;
 
         // 2. Decodifica il prossimo fotogramma FUORI da shared.mutex.
         var fr = (dec.nextFrame(state.gpa) catch return) orelse {
@@ -236,12 +236,15 @@ fn playFile(state: *GuiAppState, path: []const u8, seq: u32, my_gen: u64) void {
     }
 }
 
-/// Attende `delay_ms` rispettando pausa, finestra nascosta e cancellazione (`gen`).
-/// Ritorna `false` se l'animazione è stata fermata o sostituita.
-fn waitDelay(state: *GuiAppState, my_gen: u64, delay_ms: u32) bool {
+/// Attende la fine del fotogramma corrente rispettando pausa, finestra nascosta e
+/// cancellazione (`gen`). `due_ns` è la scadenza del fotogramma, spostata qui di
+/// `delay_ms`: contando da scadenza a scadenza, il tempo speso a decodificare e
+/// presentare non rallenta l'animazione. Ritorna `false` se l'animazione è stata
+/// fermata o sostituita.
+fn waitDelay(state: *GuiAppState, my_gen: u64, due_ns: *i64, delay_ms: u32) bool {
     const c = &state.anim;
-    var rem_ns: i64 = @as(i64, delay_ms) * std.time.ns_per_ms;
-    var last_ns: i64 = nowMonoNs();
+    const delay_ns: i64 = @as(i64, delay_ms) * std.time.ns_per_ms;
+    due_ns.* = anim.nextDue(due_ns.*, delay_ns, nowMonoNs());
 
     while (true) {
         const snap = c.wake.prepare();
@@ -255,16 +258,13 @@ fn waitDelay(state: *GuiAppState, my_gen: u64, delay_ms: u32) bool {
         c.mutex.unlock(state.io);
 
         if (paused or waiting_present) {
-            // In pausa o finestra nascosta/occlusa: dormi a 0% CPU senza timer.
+            // In pausa o fotogramma non ancora presentato: dormi a 0% CPU senza timer.
             c.wake.wait(snap, null);
-            last_ns = nowMonoNs();
+            // Dopo una pausa il fotogramma visibile riparte con la sua durata intera.
+            if (paused) due_ns.* = nowMonoNs() + delay_ns;
             continue;
         }
-
-        const now = nowMonoNs();
-        const elapsed = now - last_ns;
-        last_ns = now;
-        if (elapsed > 0) rem_ns -= elapsed;
+        const rem_ns = due_ns.* - nowMonoNs();
         if (rem_ns <= 0) return true;
         c.wake.wait(snap, @intCast(rem_ns));
     }

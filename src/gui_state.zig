@@ -246,6 +246,9 @@ pub const GuiAppState = struct {
         hires_level: u32 = 0,
         hires_gen: u64 = 0,
         hires_inflight: bool = false,
+        /// Livello che non è riuscito (file sparito, decode fallito): non si richiede
+        /// più finché il contenuto è questo, o si riproverebbe senza fine.
+        hires_failed: u32 = 0,
         hires_debounce_s: f32 = 0,
         hires_last_zoom: f32 = 1.0,
         /// Immagine animata attiva (GIF/WebP/APNG, #72): `Spazio` mette in pausa,

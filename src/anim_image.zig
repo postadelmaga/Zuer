@@ -55,6 +55,17 @@ pub fn normalizeDelayMs(raw_ms: u32, format: Format) u32 {
     return std.math.clamp(raw_ms, min_delay_ms, max_delay_ms);
 }
 
+/// Oltre questo ritardo (decoder lento, finestra nascosta) non si rincorre il tempo
+/// perso: si riparte da adesso, senza raffiche di fotogrammi.
+const max_lag_ns: i64 = 250 * std.time.ns_per_ms;
+
+/// Scadenza del fotogramma seguente: dalla precedente, o da adesso se si è rimasti
+/// troppo indietro.
+pub fn nextDue(prev_due_ns: i64, delay_ns: i64, now_ns: i64) i64 {
+    const base = if (now_ns - prev_due_ns > max_lag_ns) now_ns else prev_due_ns;
+    return base + delay_ns;
+}
+
 /// Solo le estensioni che possono contenere immagini animate: JPEG, TIFF, SVG,
 /// BMP, PDF e altri formati non aprono nemmeno il file (costo zero).
 pub fn isCandidatePath(path: []const u8) bool {
@@ -1438,4 +1449,14 @@ test "APNG: acTL, fcTL, IDAT + fdAT, blend OVER, dispose e num_plays=1" {
 
     // num_plays=1 -> finisce subito!
     try std.testing.expect((try dec.nextFrame(gpa)) == null);
+}
+
+test "nextDue: il ritardo di decodifica non si accumula, ma una sosta lunga non si rincorre" {
+    const ms = std.time.ns_per_ms;
+    // Fotogrammi da 40 ms presentati con 15 ms di ritardo: scadenze esatte.
+    var due: i64 = 1000 * ms;
+    for (0..25) |_| due = nextDue(due, 40 * ms, due + 15 * ms);
+    try std.testing.expectEqual(@as(i64, 2000 * ms), due);
+    // Finestra rimasta nascosta 10 s: si riparte da adesso.
+    try std.testing.expectEqual(@as(i64, 11_040 * ms), nextDue(1000 * ms, 40 * ms, 11_000 * ms));
 }

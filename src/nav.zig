@@ -761,6 +761,31 @@ fn coarseAcceptable(coarse: *const decoder_mod.Decoded, path: []const u8) bool {
 /// (`commitInstallLocked`).
 const SearchKeep = enum { close, reset_and_restart, preserve };
 
+/// Toglie il buffer ad alta risoluzione e rimette quello base (#73): da qui
+/// `static_w/h` coincidono di nuovo con `decoded.image`. Annulla anche l'eventuale
+/// ri-render in corso. Ritorna il buffer da liberare fuori dal lock (vuoto se non
+/// c'era). Con `shared.mutex` acquisito.
+pub fn dropHiresLocked(state: *GuiAppState) []align(4) u8 {
+    const sh = &state.shared;
+    sh.hires_gen +%= 1;
+    sh.hires_inflight = false;
+    sh.hires_debounce_s = 0;
+    if (!sh.hires_active) return &.{};
+    const hires = sh.static_rgba;
+    sh.static_serial +%= 1;
+    sh.static_rgba = sh.base_rgba;
+    sh.static_w = sh.base_w;
+    sh.static_h = sh.base_h;
+    sh.base_rgba = &.{};
+    sh.base_w = 0;
+    sh.base_h = 0;
+    sh.hires_active = false;
+    sh.hires_level = 0;
+    // Le mip sono del buffer tolto: chi parcheggia la pagina non deve portarsele via.
+    sh.mips.release(state.gpa);
+    return hires;
+}
+
 fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_park: bool, keep_search: SearchKeep) void {
     if (has_video and state.video.isActive()) state.video.deinit();
     switch (keep_search) {
@@ -788,6 +813,7 @@ fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_p
     state.shared.hires_level = 0;
     state.shared.hires_debounce_s = 0;
     state.shared.hires_last_zoom = 1.0;
+    state.shared.hires_failed = 0;
     state.shared.orig_w = 0;
     state.shared.orig_h = 0;
     state.gpa.free(state.shared.base_rgba);
@@ -1579,6 +1605,11 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
     }
     if (layout.winKindFromExt(old_path) == .video or layout.isMidiPath(old_path)) return false; // il player è già fermato
     if (d.* == .text and d.text.len == 0) return false;
+    // Di un'animazione resterebbe in cache il fotogramma a metà, non il primo.
+    if (state.shared.anim_active) return false;
+    // In cache va il buffer base: quello ad alta risoluzione ha altre misure, e la
+    // pagina tornerebbe deformata.
+    state.gpa.free(dropHiresLocked(state));
     // `static_rgba` e `mips` restano sempre nell'orientamento nativo (anche se
     // `shared.rotation != 0`), quindi possiamo parcheggiarli nella cache in ogni caso.
     const img_ready = d.* == .image and state.shared.static_w != 0 and state.shared.static_rgba.len != 0;

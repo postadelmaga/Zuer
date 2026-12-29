@@ -852,8 +852,15 @@ click_md_link() {
     # che il motion sia già arrivato a zuer-gui prima di inviare la pressione.
     ptr "m 500 400"
     wait_state 'hov=-1 ' 2000 || return 1
-    ptr "m $x $y"
-    wait_state "hov=${id} " 3000 || return 1
+    # Sotto carico è capitato (1 giro su 7, causa non trovata) che l'hover non si
+    # accendesse: si muove di un pixel, come un mouse vero, e lo si segnala.
+    local i ok=0
+    for i in 0 1 2 3; do
+        ptr "m $((x + i)) $y"
+        if wait_state "hov=${id} " 1500; then ok=1; break; fi
+        echo "    avviso: hover sul link $id non acceso al movimento $((i + 1))" >&2
+    done
+    (( ok == 1 )) || return 1
     ptr "d"; sleep 0.04; ptr "u"
 }
 
@@ -1000,6 +1007,17 @@ case_animated_image() {
         echo "    l'animazione GIF non sta avanzando" >&2
         return 1
     }
+    # Deve avanzare anche a finestra ferma, quando più nient'altro la ridisegna
+    # (nome del file già svanito).
+    sleep 4
+    local f_a f_b
+    f_a="$(sed -nE 's/.*anim=([0-9]+):0.*/\1/p' <<<"$(last_state_line)")"
+    sleep 1.5
+    f_b="$(sed -nE 's/.*anim=([0-9]+):0.*/\1/p' <<<"$(last_state_line)")"
+    if (( f_b < f_a + 3 )); then
+        echo "    a finestra ferma l'animazione si è bloccata: $f_a -> $f_b in 1,5 s" >&2
+        return 1
+    fi
     # Spazio mette in pausa
     kb "k 57"
     wait_state 'anim=[0-9]+:1 ' 2000 || { echo "    Spazio non ha messo in pausa l'animazione" >&2; return 1; }
@@ -1061,6 +1079,19 @@ case_hires_zoom_and_copy() {
     kb "k 11"
     wait_state 'zoom=1\.00 .*static=1700x2200 ' 4000 || {
         echo "    allo zoom-out il PDF non è tornato alla risoluzione base 1700x2200" >&2
+        return 1
+    }
+    # Cambio pagina con l'alta risoluzione attiva e ritorno: la pagina in cache deve
+    # avere le misure giuste («!» = buffer e misure non corrispondono: si vede deformata).
+    for i in $(seq 1 18); do
+        kb "k 13"
+    done
+    wait_state 'static=(3[0-9]{3}|[4-9][0-9]{3})x[0-9]+ ' 8000 || return 1
+    kb "k 109" # PagGiù
+    wait_state 'load=0 file=pdf60\.pdf .*page=2/60 .*static=1700x2200 ' 5000 || return 1
+    kb "k 104" # PagSu
+    wait_state 'load=0 file=pdf60\.pdf .*page=1/60 .*static=1700x2200 ' 5000 || {
+        echo "    tornando sulla pagina ingrandita il buffer non ha le misure giuste" >&2
         return 1
     }
     finish_app 2 || return 1
