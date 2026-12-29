@@ -1466,7 +1466,9 @@ fn renderWorker(
             }
         }
 
+        const fx_need_kick = state.shared.fx.need_kick;
         state.shared.mutex.unlock(state.io);
+        if (fx_need_kick) file_explorer.kickWorkers(state);
         if (retired_to_free.items.len > 0) gui_state_mod.freeRetiredDecoded(state.gpa, &retired_to_free);
 
         // Render mesh FUORI da `shared.mutex` (input reattivo durante il drag),
@@ -1560,7 +1562,9 @@ fn renderWorker(
                 // è composto fuori dal lock, quindi lo stato va riletto sotto mutex.
                 state.shared.mutex.lockUncancelable(state.io);
                 drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor());
+                const mesh_fx_kick = state.shared.fx.need_kick;
                 state.shared.mutex.unlock(state.io);
+                if (mesh_fx_kick) file_explorer.kickWorkers(state);
                 did_compose = true;
             } else if (mesh_reuse) {
                 // Readback non più valido: al prossimo giro un render vero (che

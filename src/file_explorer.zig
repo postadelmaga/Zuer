@@ -81,6 +81,13 @@ fn thumbHost(state: *GuiAppState) thumbs.Host {
     };
 }
 
+/// Riavvia in modo atomico (fuori da `shared.mutex`) la pipeline di metadati e
+/// miniature dell'esploratore quando `drawOverlay` ha visto voci visibili da
+/// completare e nessun job attivo.
+pub fn kickWorkers(state: *GuiAppState) void {
+    thumbs.kick(thumbHost(state));
+}
+
 /// Libera tutto lo stato posseduto (a fine processo). Sotto lock e con un
 /// cambio di generazione: un job ancora in corso su un worker (lo scheduler si
 /// ferma dopo) vede la generazione superata e non tocca più le voci liberate.
@@ -1102,6 +1109,9 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
     fx.follow_sel = false;
     if (fx.scroll.tick(geom(lay), zicro.widget.nowMs())) state.shared.file_changed = true;
     fx.top_row = fx.scroll.topRow(geom(lay));
+    if (fx.thumb_jobs == 0 and !fx.scanning and thumbs.hasVisibleWorkLocked(fx, true)) {
+        fx.need_kick = true;
+    }
 
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);

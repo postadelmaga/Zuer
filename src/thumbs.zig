@@ -42,7 +42,18 @@ pub const default_grid_cols: i32 = 4;
 /// limite rigido a 512; oltre questa soglia compare un avviso visibile).
 /// Restano invariati `max_thumb_files` (96) e il budget RAM delle miniature (~24 MB).
 pub const max_entries: usize = 100_000;
+/// Tetto alle miniature tenute contemporaneamente in RAM (~24 MB): scorrendo
+/// oltre 96 voci le miniature più lontane dal viewport vengono liberate per
+/// lasciare posto a quelle visibili (e rilette dalla cache su disco al ritorno).
 pub const max_thumb_files: usize = 96;
+/// Finestra massima di voci attorno al viewport lavorate per le miniature:
+/// strettamente minore di `max_thumb_files` (margine di isteresi di 24 slot)
+/// così stando fermi non si evince mai una voce della finestra corrente e non
+/// c'è alcun ciclo ripetuto di decode.
+pub const thumb_window_max: usize = 72;
+/// Finestra di voci attorno al viewport per il caricamento pigro di `size`/`mtime`
+/// su cartelle con più di 512 voci.
+pub const size_window_max: usize = 128;
 /// Oltre questa dimensione niente miniatura (decode lento/pesante in RAM).
 pub const max_thumb_bytes: u64 = 256 * 1024 * 1024;
 /// Decode pesanti (PDF, video) in corso insieme per generazione.
@@ -156,6 +167,10 @@ pub const FxState = struct {
     heavy_inflight: u32 = 0,
     /// La selezione è appena cambiata da tastiera: lo scroll la insegue.
     follow_sel: bool = false,
+    /// Segnalato da `drawOverlay` quando non ci sono job attivi ma la finestra
+    /// visibile ha ancora metadati o miniature da caricare (dopo filtro,
+    /// ordinamento, scorrimento o ridimensionamento).
+    need_kick: bool = false,
     /// Messaggio di stato (posseduto), sotto l'header. null = nessuno.
     err: ?[]u8 = null,
 
@@ -173,6 +188,7 @@ pub const FxState = struct {
         fx.thumb_jobs = 0;
         fx.heavy_inflight = 0;
         fx.sorting = false;
+        fx.need_kick = false;
         return fx.gen;
     }
 
@@ -617,13 +633,114 @@ fn genAlive(h: *const Host, gen: u32) bool {
     return gen == h.fx.gen;
 }
 
+const VisWindow = struct {
+    lo: usize,
+    hi: usize,
+    first: usize,
+    center: usize,
+};
+
+inline fn visCount(fx: *const FxState) usize {
+    return if (fx.visible_managed) fx.visible.items.len else fx.entries.len;
+}
+
+inline fn visEntryIdx(fx: *const FxState, pos: usize) usize {
+    return if (fx.visible_managed) fx.visible.items[pos] else pos;
+}
+
+/// Calcola una finestra di al più `max_len` posizioni nella lista visibile
+/// centrata sul viewport corrente (`top_row * grid_cols`, iniziando una riga
+/// prima per coprire lo scroll all'indietro).
+fn computeVisWindow(fx: *const FxState, max_len: usize) VisWindow {
+    const vn = visCount(fx);
+    if (vn == 0) return .{ .lo = 0, .hi = 0, .first = 0, .center = 0 };
+    const cols: usize = @intCast(@max(fx.grid_cols, card_grid.min_cols));
+    const off: usize = @intCast(@max(fx.top_row, 0));
+    const first = @min(off *| cols, vn - 1);
+    if (vn <= max_len) {
+        return .{ .lo = 0, .hi = vn, .first = first, .center = @min(first +| cols, vn - 1) };
+    }
+    var lo = first -| cols;
+    const hi = @min(lo + max_len, vn);
+    if (hi - lo < max_len) lo = hi - max_len;
+    const center = @min(first +| cols, hi - 1);
+    return .{ .lo = lo, .hi = hi, .first = first, .center = center };
+}
+
+/// Trova la miniatura in RAM più lontana dal viewport (e FUORI dalla finestra
+/// di lavoro `win`, così non si evince mai una card attualmente visibile o
+/// appena adiacente). Le voci nascoste da un filtro attivo hanno priorità
+/// massima di eviction. Ritorna l'indice in `fx.entries` della vittima o `null`.
+fn findEvictVictimLocked(fx: *const FxState, win: VisWindow, keep_idx: ?usize) ?usize {
+    const vn = visCount(fx);
+    var best_idx: ?usize = null;
+    var best_dist: usize = 0;
+    var seen_in_vis: usize = 0;
+
+    // 1) Se un filtro nasconde voci che hanno ancora una miniatura in RAM,
+    //    evince prima quelle nascoste.
+    if (fx.visible_managed and fx.visible.items.len < fx.entries.len) {
+        for (fx.visible.items) |ei| {
+            if (ei < fx.entries.len and fx.entries[ei].thumb_w != 0) seen_in_vis += 1;
+        }
+        if (seen_in_vis < fx.thumb_installed) {
+            for (fx.entries, 0..) |e, ei| {
+                if (e.thumb_w == 0) continue;
+                if (keep_idx != null and keep_idx.? == ei) continue;
+                var in_vis = false;
+                for (fx.visible.items) |vei| {
+                    if (vei == ei) {
+                        in_vis = true;
+                        break;
+                    }
+                }
+                if (!in_vis) return ei;
+            }
+        }
+    }
+
+    // 2) Altrimenti cerca in `visible` la miniatura fuori da `[win.lo, win.hi)`
+    //    più lontana da `win.center`.
+    for (0..vn) |pos| {
+        if (pos >= win.lo and pos < win.hi) continue;
+        const ei = visEntryIdx(fx, pos);
+        if (ei >= fx.entries.len) continue;
+        if (keep_idx != null and keep_idx.? == ei) continue;
+        if (fx.entries[ei].thumb_w == 0) continue;
+        const dist = if (pos >= win.center) pos - win.center else win.center - pos;
+        if (best_idx == null or dist > best_dist) {
+            best_idx = ei;
+            best_dist = dist;
+        }
+    }
+    return best_idx;
+}
+
+/// Evince la miniatura più lontana dal viewport per far posto a una nuova
+/// miniatura mantenendo `fx.thumb_installed <= max_thumb_files`. Resetta
+/// `cache_tried` e `thumb_tried` SOLO sulla voce evinta (che aveva una
+/// miniatura valida: al ritorno sarà riletta dalla cache su disco).
+fn evictFarthestLocked(gpa: std.mem.Allocator, fx: *FxState, keep_idx: ?usize) bool {
+    const win = computeVisWindow(fx, thumb_window_max);
+    const victim_idx = findEvictVictimLocked(fx, win, keep_idx) orelse return false;
+    const v = &fx.entries[victim_idx];
+    gpa.free(v.thumb_rgba);
+    v.thumb_rgba = &.{};
+    v.thumb_w = 0;
+    v.thumb_h = 0;
+    v.cache_tried = false;
+    v.thumb_tried = false;
+    if (fx.thumb_installed > 0) fx.thumb_installed -= 1;
+    return true;
+}
+
 /// Fase dimensioni del thumb worker: le `statFile` avvengono qui, fuori dal
 /// thread finestra, e i risultati sono installati per indice sotto lock (le
 /// voci non cambiano entro la stessa generazione).
-/// Su cartelle piccole (≤ 512 voci) statta tutte le voci come storicamente;
-/// su cartelle grandi (> 512 voci, es. 20.000 file) statta SOLO le voci
-/// attorno al viewport visibile e le prime `thumbable` non ancora stattate,
-/// evitando migliaia di `statFile` inutili finché non si ordina per Data/Dim. (#74).
+/// Su cartelle piccole (≤ 512 voci) statta tutte le voci (incluse le cartelle,
+/// così l'ordinamento per Data ha il loro mtime reale); su cartelle grandi
+/// (> 512 voci) statta la finestra visibile attorno a `top_row`, ripetibile a
+/// ogni scorrimento.
 fn fillSizes(h: *const Host, gen: u32) void {
     const Pending = struct { idx: usize, name: []u8 };
     var dir_copy: []u8 = &.{};
@@ -644,7 +761,7 @@ fn fillSizes(h: *const Host, gen: u32) void {
         if (fx.entries.len <= 512) {
             covered_all = true;
             for (fx.entries, 0..) |e, i| {
-                if (e.is_dir or e.meta_loaded) continue;
+                if (e.meta_loaded) continue;
                 const nm = h.gpa.dupe(u8, e.name) catch return;
                 names.append(h.gpa, .{ .idx = i, .name = nm }) catch {
                     h.gpa.free(nm);
@@ -652,19 +769,13 @@ fn fillSizes(h: *const Host, gen: u32) void {
                 };
             }
         } else {
-            // Cartella grande: solo una finestra di 96 voci attorno al viewport
-            // visibile (più le prime `thumbable` fino a 128 voci) — stat solo dove serve.
-            const cols: usize = @intCast(@max(fx.grid_cols, card_grid.min_cols));
-            const off: usize = @intCast(@max(fx.top_row, 0));
-            const vis_len = if (fx.visible_managed) fx.visible.items.len else fx.entries.len;
-            const win_start = @min(off *| cols, vis_len);
-            const win_end = @min(win_start + 128, vis_len);
-            var k = win_start;
-            while (k < win_end) : (k += 1) {
-                const idx = if (fx.visible_managed) fx.visible.items[k] else k;
+            const win = computeVisWindow(fx, size_window_max);
+            var pos = win.lo;
+            while (pos < win.hi) : (pos += 1) {
+                const idx = visEntryIdx(fx, pos);
                 if (idx >= fx.entries.len) continue;
                 const e = fx.entries[idx];
-                if (e.is_dir or e.meta_loaded) continue;
+                if (e.meta_loaded) continue;
                 const nm = h.gpa.dupe(u8, e.name) catch return;
                 names.append(h.gpa, .{ .idx = idx, .name = nm }) catch {
                     h.gpa.free(nm);
@@ -703,9 +814,10 @@ fn fillSizes(h: *const Host, gen: u32) void {
     for (names.items, metas) |n, m| {
         if (n.idx >= fx.entries.len) continue;
         const e = &fx.entries[n.idx];
+        const eff_size: u64 = if (e.is_dir) 0 else m.size;
         // Il file è cambiato dall'ultima apertura: la miniatura ereditata da
         // `adoptThumbs` non lo rappresenta più → si butta e si ritenta.
-        if (e.thumb_w != 0 and (e.size != m.size or e.mtime_ns != m.mtime_ns)) {
+        if (e.thumb_w != 0 and (e.size != eff_size or e.mtime_ns != m.mtime_ns)) {
             h.gpa.free(e.thumb_rgba);
             e.thumb_rgba = &.{};
             e.thumb_w = 0;
@@ -714,7 +826,7 @@ fn fillSizes(h: *const Host, gen: u32) void {
             e.cache_tried = false;
             if (fx.thumb_installed > 0) fx.thumb_installed -= 1;
         }
-        e.size = m.size;
+        e.size = eff_size;
         e.mtime_ns = m.mtime_ns;
         e.meta_loaded = true;
     }
@@ -809,7 +921,7 @@ fn runStatAll(h: *const Host, gen: u32) void {
         for (pending.items, metas) |p, m| {
             if (p.idx >= fx.entries.len) continue;
             const e = &fx.entries[p.idx];
-            e.size = m.size;
+            e.size = if (e.is_dir) 0 else m.size;
             e.mtime_ns = m.mtime_ns;
             e.meta_loaded = true;
         }
@@ -923,12 +1035,40 @@ fn leaveLocked(h: *const Host, batch: *Batch) void {
     if (h.fx.thumb_jobs == 0) if (h.idle_cond) |c| c.broadcast(h.io);
 }
 
-/// Reclama sotto lock la prossima voce da lavorare, PARTENDO DALLA PRIMA CARD
-/// VISIBILE (`top_row * grid_cols`) e proseguendo circolarmente fino a chiudere
-/// il giro: `top_row` è riletto ad OGNI chiamata, quindi lo scroll dell'utente
-/// ridirige subito i job sulle card che sta guardando.
-/// La marcatura (`cache_tried`/`thumb_tried`) fa da claim: più job sulla stessa
-/// generazione non si pestano i piedi.
+/// Vero se nella finestra visibile corrente c'è almeno una voce che richiede
+/// lavoro (dimensioni/mtime mancanti o miniatura ancora da leggere/decodificare
+/// con spazio disponibile o una miniatura lontana evincibile). Con mutex preso.
+pub fn hasVisibleWorkLocked(fx: *const FxState, use_cache: bool) bool {
+    if (!fx.isActive() or fx.scanning) return false;
+    const vn = visCount(fx);
+    if (vn == 0) return false;
+
+    const swin = computeVisWindow(fx, size_window_max);
+    var sp = swin.lo;
+    while (sp < swin.hi) : (sp += 1) {
+        const ei = visEntryIdx(fx, sp);
+        if (ei < fx.entries.len and !fx.entries[ei].meta_loaded) return true;
+    }
+
+    const twin = computeVisWindow(fx, thumb_window_max);
+    const full_ram = @as(usize, fx.thumb_installed) >= max_thumb_files;
+    if (full_ram and findEvictVictimLocked(fx, twin, null) == null) return false;
+
+    var tp = twin.lo;
+    while (tp < twin.hi) : (tp += 1) {
+        const ei = visEntryIdx(fx, tp);
+        if (ei >= fx.entries.len) continue;
+        const e = &fx.entries[ei];
+        if (claimable(fx, e, .decode) or (use_cache and claimable(fx, e, .cache))) return true;
+    }
+    return false;
+}
+
+/// Reclama sotto lock la prossima voce da lavorare dentro la finestra attorno
+/// al viewport (`thumb_window_max = 72`), partendo dalla prima card visibile
+/// (`top_row * grid_cols`). Quando `thumb_installed >= max_thumb_files` (96),
+/// continua a reclamare solo se esiste una miniatura fuori finestra evincibile,
+/// mantenendo invariato il tetto RAM e impedendo cicli di decode da fermi.
 fn claimNext(h: *const Host, gen: u32, phase: Phase, batch: *Batch) ClaimResult {
     h.mutex.lockUncancelable(h.io);
     defer h.mutex.unlock(h.io);
@@ -937,33 +1077,32 @@ fn claimNext(h: *const Host, gen: u32, phase: Phase, batch: *Batch) ClaimResult 
     // dopo — un `enterDir` concorrente ferma il job entro un decode.
     if (gen != fx.gen) return .stale;
     const found: ?usize = blk: {
-        if (@as(usize, fx.thumb_installed) >= max_thumb_files) break :blk null; // tetto RAM
-        if (phase == .decode and @as(usize, fx.thumb_attempts) >= max_thumb_files) break :blk null; // tetto CPU
-        if (fx.visible_managed) {
-            const vn = fx.visible.items.len;
-            if (vn == 0) break :blk null;
-            const off: usize = @intCast(@max(fx.top_row, 0));
-            const cols: usize = @intCast(@max(fx.grid_cols, card_grid.min_cols));
-            const first = @min(off *| cols, vn - 1);
-            for (0..vn) |k| {
-                const ei = fx.visible.items[(first + k) % vn];
-                if (ei < fx.entries.len and claimable(fx, &fx.entries[ei], phase)) break :blk ei;
-            }
+        const win = computeVisWindow(fx, thumb_window_max);
+        const wlen = win.hi - win.lo;
+        if (wlen == 0) break :blk null;
+        if (@as(usize, fx.thumb_installed) >= max_thumb_files and
+            findEvictVictimLocked(fx, win, null) == null)
+        {
             break :blk null;
         }
-        const n = fx.entries.len;
-        if (n == 0) break :blk null;
-        const off: usize = @intCast(@max(fx.top_row, 0));
-        const cols: usize = @intCast(@max(fx.grid_cols, card_grid.min_cols));
-        const first = @min(off *| cols, n - 1);
-        for (0..n) |k| {
-            const i = (first + k) % n;
-            if (claimable(fx, &fx.entries[i], phase)) break :blk i;
+        const start_rel = if (win.first >= win.lo and win.first < win.hi) win.first - win.lo else 0;
+        for (0..wlen) |k| {
+            const pos = win.lo + ((start_rel + k) % wlen);
+            const ei = visEntryIdx(fx, pos);
+            if (ei < fx.entries.len and claimable(fx, &fx.entries[ei], phase)) break :blk ei;
         }
         break :blk null;
     };
     const i = found orelse {
-        if (phase == .decode) leaveLocked(h, batch);
+        if (phase == .decode) {
+            leaveLocked(h, batch);
+            // Se nel frattempo l'utente ha scorso o cambiato filtro mentre il
+            // job lavorava, segnala un ridisegno così `drawOverlay` (ora con
+            // `thumb_jobs == 0`) riavvia subito `kick` per la nuova finestra.
+            if (fx.thumb_jobs == 0 and hasVisibleWorkLocked(fx, h.cache != .none)) {
+                h.changed.* = true;
+            }
+        }
         return .empty;
     };
     const e = &fx.entries[i];
@@ -984,8 +1123,9 @@ fn claimNext(h: *const Host, gen: u32, phase: Phase, batch: *Batch) ClaimResult 
 }
 
 /// Chiude il claim (`cache_busy`, `heavy_inflight`) e, se c'è, installa `pix`.
-/// Prende in carico `pix.rgba` (lo libera se non lo installa). Ritorna false se
-/// il job deve uscire (generazione superata).
+/// Se il tetto RAM (`max_thumb_files`) è raggiunto, evince la miniatura più
+/// lontana dal viewport (fuori finestra) per fargli posto; se non c'è nessuna
+/// vittima evincibile libera `pix` senza superare il tetto.
 fn finishClaim(h: *const Host, gen: u32, c: Claim, phase: Phase, pix: ?ThumbPix, known_failed: bool) bool {
     h.mutex.lockUncancelable(h.io);
     const fx = h.fx;
@@ -1001,15 +1141,18 @@ fn finishClaim(h: *const Host, gen: u32, c: Claim, phase: Phase, pix: ?ThumbPix,
     if (c.heavy) fx.heavy_inflight -= 1;
     var installed = false;
     if (pix) |p| {
-        // Con più job il tetto può essere superato di qualche unità fra il
-        // claim e qui: si ricontrolla.
-        if (e.thumb_w == 0 and @as(usize, fx.thumb_installed) < max_thumb_files) {
-            e.thumb_rgba = p.rgba;
-            e.thumb_w = p.w;
-            e.thumb_h = p.h;
-            fx.thumb_installed += 1;
-            installed = true;
-            h.changed.* = true;
+        if (e.thumb_w == 0) {
+            if (@as(usize, fx.thumb_installed) >= max_thumb_files) {
+                _ = evictFarthestLocked(h.gpa, fx, c.idx);
+            }
+            if (@as(usize, fx.thumb_installed) < max_thumb_files) {
+                e.thumb_rgba = p.rgba;
+                e.thumb_w = p.w;
+                e.thumb_h = p.h;
+                fx.thumb_installed += 1;
+                installed = true;
+                h.changed.* = true;
+            }
         }
     }
     h.mutex.unlock(h.io);
@@ -1047,22 +1190,18 @@ fn growJobs(h: *const Host, gen: u32) void {
             // job che nascevano, non trovavano nulla e ne creavano un altro
             // (misurato: 17× la CPU su una cartella di WebP).
             const use_cache = h.cache != .none;
+            const win = computeVisWindow(fx, thumb_window_max);
+            const full_ram = @as(usize, fx.thumb_installed) >= max_thumb_files;
+            if (full_ram and findEvictVictimLocked(fx, win, null) == null) return;
             var remaining: usize = 0;
-            if (fx.visible_managed) {
-                for (fx.visible.items) |ei| {
-                    if (ei >= fx.entries.len) continue;
-                    const e = &fx.entries[ei];
-                    if (claimable(fx, e, .decode) or (use_cache and claimable(fx, e, .cache))) {
-                        remaining += 1;
-                        if (remaining > fx.thumb_jobs) break;
-                    }
-                }
-            } else {
-                for (fx.entries) |*e| {
-                    if (claimable(fx, e, .decode) or (use_cache and claimable(fx, e, .cache))) {
-                        remaining += 1;
-                        if (remaining > fx.thumb_jobs) break;
-                    }
+            var pos = win.lo;
+            while (pos < win.hi) : (pos += 1) {
+                const ei = visEntryIdx(fx, pos);
+                if (ei >= fx.entries.len) continue;
+                const e = &fx.entries[ei];
+                if (claimable(fx, e, .decode) or (use_cache and claimable(fx, e, .cache))) {
+                    remaining += 1;
+                    if (remaining > fx.thumb_jobs) break;
                 }
             }
             if (remaining <= fx.thumb_jobs) return;
@@ -1295,6 +1434,32 @@ const Job = struct {
         h.gpa.destroy(j);
     }
 };
+
+/// Riavvia in modo atomico un singolo job per la generazione corrente se
+/// nessun job è attivo (`thumb_jobs == 0`) e la finestra visibile ha ancora
+/// metadati o miniature da caricare (dopo filtro, ordinamento, scorrimento o
+/// ridimensionamento). Nessun job doppio, nessun consumo a riposo.
+pub fn kick(host: Host) void {
+    const s = scheduler.get() orelse return;
+    const gen: u32 = blk: {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        const fx = host.fx;
+        fx.need_kick = false;
+        if (!fx.isActive() or fx.scanning or fx.thumb_jobs > 0) return;
+        if (!hasVisibleWorkLocked(fx, host.cache != .none)) return;
+        fx.thumb_jobs += 1;
+        if (host.stats) |st| _ = st.max_jobs.fetchMax(fx.thumb_jobs, .monotonic);
+        break :blk fx.gen;
+    };
+    const j = host.gpa.create(Job) catch return undoJoin(&host, gen);
+    j.* = .{ .task = Job.task_init, .host = host, .gen = gen, .batch = .{ .cooperative = true } };
+    s.submit(&j.task) catch {
+        host.gpa.destroy(j);
+        return undoJoin(&host, gen);
+    };
+    if (host.stats) |st| _ = st.jobs_created.fetchAdd(1, .monotonic);
+}
 
 /// Avvia la pipeline per la generazione `gen` (appena creata con
 /// `bumpGeneration`). Non blocca: tutto il lavoro gira sui worker. Senza
@@ -1826,4 +1991,83 @@ test "startStatAll: stat asincrono per ordinamento e cancellazione su cambio gen
     _ = env.fx.bumpGeneration();
     runStatAll(&h, stale_gen);
     try testing.expect(!env.fx.meta_all_loaded);
+}
+
+test "fillSizes: carica mtime anche delle cartelle con <= 512 voci (ordine per data)" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const env = try TestEnv.init(io, &.{}, false);
+    defer env.deinit();
+
+    try env.tmp.dir.createDir(io, "src/dir_a", .default_dir);
+    try env.tmp.dir.createDir(io, "src/dir_b", .default_dir);
+    const entries = try gpa.alloc(Entry, 2);
+    entries[0] = .{ .name = try gpa.dupe(u8, "dir_a"), .is_dir = true };
+    entries[1] = .{ .name = try gpa.dupe(u8, "dir_b"), .is_dir = true };
+    freeEntries(gpa, env.fx.entries);
+    env.fx.entries = entries;
+
+    const h = env.host(io, 1);
+    fillSizes(&h, env.fx.gen);
+    try testing.expect(env.fx.meta_all_loaded);
+    try testing.expect(env.fx.entries[0].meta_loaded);
+    try testing.expect(env.fx.entries[1].meta_loaded);
+    try testing.expect(env.fx.entries[0].mtime_ns > 0);
+    try testing.expect(env.fx.entries[1].mtime_ns > 0);
+    try testing.expectEqual(@as(u64, 0), env.fx.entries[0].size);
+}
+
+test "eviction miniature oltre 96: scorrendo libera le più lontane, zero thrashing da fermi" {
+    var th: std.Io.Threaded = .init(testing.allocator, .{});
+    defer th.deinit();
+    const io = th.io();
+    const gpa = testing.allocator;
+
+    const total = 140;
+    var names: [total][]const u8 = undefined;
+    var name_buf: [total][12]u8 = undefined;
+    for (&names, &name_buf, 0..) |*n, *b, i| n.* = std.fmt.bufPrint(b, "p{d:0>3}.png", .{i}) catch unreachable;
+
+    const env = try TestEnv.init(io, &names, true);
+    defer env.deinit();
+    var all_idx: [total]usize = undefined;
+    for (&all_idx, 0..) |*x, i| x.* = i;
+    try env.seedCache(io, &all_idx);
+    for (env.fx.entries) |*e| e.* = .{ .name = e.name, .is_dir = false };
+    env.fx.setActive(true);
+    env.fx.grid_cols = 4;
+    env.fx.visible_managed = true;
+    _ = try rebuildVisible(gpa, env.fx.entries, .name, "", &env.fx.visible, null);
+
+    const h = env.host(io, 1);
+    const gen = env.fx.bumpGeneration();
+
+    // 1) In cima (top_row = 0): riempie la finestra [0..72), RAM <= 96.
+    env.fx.top_row = 0;
+    runInline(&h, gen);
+    try testing.expect(env.fx.entries[0].thumb_w != 0);
+    try testing.expect(env.fx.entries[60].thumb_w != 0);
+    try testing.expect(env.fx.thumb_installed <= max_thumb_files);
+    // Stando fermi: nessun altro lavoro visibile -> 0 thrashing!
+    try testing.expect(!hasVisibleWorkLocked(&env.fx, true));
+
+    // 2) Scorre in fondo (top_row = 30 -> card 120..139): carica quelle in fondo
+    //    evincendo le più lontane (es. card 0) e tenendo RAM <= 96.
+    env.fx.top_row = 30;
+    try testing.expect(hasVisibleWorkLocked(&env.fx, true));
+    runInline(&h, gen);
+    try testing.expect(env.fx.entries[139].thumb_w != 0);
+    try testing.expect(env.fx.entries[120].thumb_w != 0);
+    try testing.expectEqual(@as(u32, 0), env.fx.entries[0].thumb_w); // evinta perché la più lontana
+    try testing.expect(env.fx.thumb_installed <= max_thumb_files);
+    try testing.expect(!hasVisibleWorkLocked(&env.fx, true));
+
+    // 3) Torna in cima (top_row = 0): rilegge card 0 dalla cache su disco (0 decode!).
+    env.fx.top_row = 0;
+    try testing.expect(hasVisibleWorkLocked(&env.fx, true));
+    const dec_before = env.stats.decoded.load(.monotonic);
+    runInline(&h, gen);
+    try testing.expect(env.fx.entries[0].thumb_w != 0);
+    try testing.expect(env.fx.thumb_installed <= max_thumb_files);
+    try testing.expectEqual(dec_before, env.stats.decoded.load(.monotonic));
 }
