@@ -158,3 +158,53 @@ def pptx_alias(name, n, size):
     open(name,'wb').write(out.getvalue())
 pptx_alias('alias.pptx', 200, 400*1024*1024)
 pptx_alias('sano.pptx', 2, 4096)
+
+# #75 — archivi estratti via bsdtar: corrotti, cifrati, traversal, link e bomba
+import lzma, tarfile
+
+open('corrotto.7z', 'wb').write(b"7z\xbc\xaf\x27\x1c\x00\x04" + b"\xff" * 64)
+open('corrotto.rar', 'wb').write(b"Rar!\x1a\x07\x01\x00" + b"\xff" * 64)
+open('corrotto.tar.xz', 'wb').write(b"\xfd7zXZ\x00" + b"\xde\xad\xbe\xef" * 16)
+
+# 7z con header cifrato AES-256 (06 f1 07 01): bsdtar rifiuta l'estrazione senza password.
+open('cifrato.7z', 'wb').write(
+    b"7z\xbc\xaf\x27\x1c\x00\x04"
+    + struct.pack('<IQQI', 0, 16, 20, 0)
+    + b"\x00" * 16
+    + b"\x17\x06\x00\x01\x09\x00\x07\x0b\x01\x00\x01\x23\x03\x01\x01\x05\x5d\x00\x00\x00"
+)
+
+# tar.xz con voce valida, jolly, symlink, hardlink e path traversal
+with lzma.open('trappola.tar.xz', 'wb') as xzf:
+    with tarfile.open(fileobj=xzf, mode='w') as tf:
+        def add_bytes(name, data):
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(data))
+        add_bytes('a[1]*.txt', b'SOLO_JOLLY\n')
+        add_bytes('a1x.txt', b'ALTRO_FILE\n')
+        add_bytes('../evasione.txt', b'FUORI\n')
+        sym = tarfile.TarInfo('sym.txt')
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = '/etc/passwd'
+        tf.addfile(sym)
+        hl = tarfile.TarInfo('hard.txt')
+        hl.type = tarfile.LNKTYPE
+        hl.linkname = 'a1x.txt'
+        tf.addfile(hl)
+
+# Bomba di decompressione in tar.xz: una sola voce da 600 MiB di zeri (~90 KB su disco)
+with lzma.open('bomba.tar.xz', 'wb', preset=1) as xzf:
+    with tarfile.open(fileobj=xzf, mode='w') as tf:
+        ti = tarfile.TarInfo('enorme.txt')
+        ti.size = 600 * 1024 * 1024
+        ti.mode = 0o644
+        class ZeroStream:
+            def __init__(self, n): self.rem = n
+            def read(self, k=-1):
+                if self.rem <= 0: return b''
+                n = self.rem if k < 0 else min(k, self.rem)
+                self.rem -= n
+                return b'\x00' * n
+        tf.addfile(ti, ZeroStream(ti.size))

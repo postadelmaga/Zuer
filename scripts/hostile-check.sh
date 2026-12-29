@@ -46,4 +46,12 @@ caso condivisa.xlsx csv; caso riempimento.xlsx csv; caso ripetute.ods csv; caso 
 # #32 — UTF-8 non valido in un documento: il testo esce sanificato (una stringa
 # JSON, non l'elenco dei byte che --json stampa per il testo non valido).
 caso rotto.docx text '"content":\['; caso sano.docx text '"content":\['
+# #75 — archivi estratti via bsdtar: corrotti, cifrati, jolly, traversal, link e bomba.
+caso corrotto.7z error; caso corrotto.rar error; caso corrotto.tar.xz error
+caso 'corrotto.7z#a.txt' error; caso 'cifrato.7z#a.txt' error
+caso 'trappola.tar.xz#a[1]*.txt' text 'ALTRO_FILE'
+caso 'trappola.tar.xz#sym.txt' error
+caso 'trappola.tar.xz#hard.txt' error
+caso 'trappola.tar.xz#../evasione.txt' error
+caso 'bomba.tar.xz#enorme.txt' error
 exit $fail

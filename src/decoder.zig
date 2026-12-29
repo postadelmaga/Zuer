@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const dynlib = @import("dynlib.zig");
 const meshcache = @import("meshcache.zig");
 const extract_cache = @import("extract_cache.zig");
+const bsdtar_extract = @import("bsdtar_extract.zig");
 /// Rilevamento del formato dai byte magici: pubblico, lo usano anche i plugin.
 pub const detect = @import("detect.zig");
 const pathfrag = @import("fragment.zig");
@@ -664,14 +665,33 @@ fn isTarExt(ext: []const u8) bool {
         asciiEqualIgnoreCase(ext, "tar.gz");
 }
 
-/// Apre un file DENTRO un archivio (`archivio.zip#voce`): estrae la voce in
-/// `<cache>/extract/<chiave>/<voce>` in streaming (memoria costante, cap =
-/// `max_size` sulla dimensione decompressa) e la ridecodifica col decoder giusto
-/// per la sua estensione, riusando l'intera pipeline. Riaperture della stessa
-/// voce riusano il file già estratto (chiave = path archivio + mtime).
+fn isZipArchiveExt(ext: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, comptime formats.extensionsOf("archive"), ',');
+    while (it.next()) |e| if (asciiEqualIgnoreCase(ext, e)) return true;
+    return false;
+}
+
+/// Apre un file DENTRO un archivio (`archivio.zip#voce`, `archivio.7z#voce`,
+/// `archivio.tar.xz#voce`…): estrae la voce in `<cache>/extract/<chiave>/<voce>`
+/// con tetto `max_size` sulla dimensione decompressa e la ridecodifica col
+/// decoder giusto per la sua estensione, riusando l'intera pipeline. Riaperture
+/// della stessa voce riusano il file già estratto (chiave = path archivio + mtime).
 fn decodeArchiveEntry(base_path: []const u8, entry: []const u8, io: std.Io, allocator: std.mem.Allocator, max_size: usize) ?Decoded {
     const extracted = extractArchiveEntry(base_path, entry, io, allocator, max_size) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "Impossibile aprire '{s}' dentro l'archivio: {s}", .{ entry, @errorName(err) }) catch "";
+        const msg = switch (err) {
+            error.BsdtarNotFound => allocator.dupe(u8, if (builtin.abi == .android)
+                "Impossibile estrarre da questo archivio: bsdtar non è disponibile su Android"
+            else if (builtin.os.tag == .linux)
+                "Impossibile estrarre da questo archivio: serve bsdtar (pacchetto libarchive-tools o libarchive)"
+            else
+                "Impossibile estrarre da questo archivio: tar di sistema (bsdtar) non trovato") catch "",
+            error.UnsupportedEntryType => std.fmt.allocPrint(allocator, "Impossibile aprire '{s}': è un link o un file speciale, non un file regolare", .{entry}) catch "",
+            error.UnsafeEntryName => std.fmt.allocPrint(allocator, "Impossibile aprire '{s}': percorso non sicuro nell'archivio", .{entry}) catch "",
+            error.EntryTooLarge, error.OutputTooLarge => std.fmt.allocPrint(allocator, "Impossibile aprire '{s}': voce troppo grande per il limite di memoria", .{entry}) catch "",
+            error.Timeout => std.fmt.allocPrint(allocator, "Impossibile aprire '{s}': estrazione scaduta (timeout)", .{entry}) catch "",
+            error.BsdtarExtractFailed => std.fmt.allocPrint(allocator, "Impossibile estrarre '{s}' (archivio cifrato, danneggiato o formato non supportato)", .{entry}) catch "",
+            else => std.fmt.allocPrint(allocator, "Impossibile aprire '{s}' dentro l'archivio: {s}", .{ entry, @errorName(err) }) catch "",
+        };
         return .{ .err = msg };
     };
     defer allocator.free(extracted);
@@ -725,8 +745,10 @@ fn extractArchiveEntry(base_path: []const u8, entry: []const u8, io: std.Io, all
     const ext = getExtension(base_path);
     (if (isTarExt(ext))
         extractTarEntry(base_path, entry, tmp_name, io, dest, max_size)
+    else if (isZipArchiveExt(ext))
+        extractZipEntry(base_path, entry, tmp_name, io, dest, allocator, max_size)
     else
-        extractZipEntry(base_path, entry, tmp_name, io, dest, allocator, max_size)) catch |err| {
+        bsdtar_extract.extractEntry(base_path, entry, tmp_name, io, dest, allocator, max_size)) catch |err| {
         // Estrazione fallita a metà (disco pieno, archivio corrotto…): rimuovi il
         // parziale così non resta a sporcare la cache.
         dest.deleteFile(io, tmp_name) catch {};

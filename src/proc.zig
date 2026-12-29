@@ -55,7 +55,7 @@ pub const max_capture_bytes: usize = 512 * 1024 * 1024;
 /// complessiva di `default_run_timeout_ms`: un tool appeso non può bloccare il
 /// worker per sempre (vedi `runCaptureTimeout` per un valore esplicito).
 pub fn runCapture(allocator: std.mem.Allocator, argv: []const []const u8) !RunResult {
-    return capture(allocator, argv, default_run_timeout_ms, default_capture_capacity, null);
+    return capture(allocator, argv, default_run_timeout_ms, default_capture_capacity, max_capture_bytes, null);
 }
 
 /// Come `runCapture`, con deadline complessiva esplicita: alla scadenza il
@@ -63,21 +63,30 @@ pub fn runCapture(allocator: std.mem.Allocator, argv: []const []const u8) !RunRe
 /// Su Unix il figlio ha un suo gruppo di processi e si termina il gruppo intero,
 /// nipoti compresi; su Windows solo il processo lanciato.
 pub fn runCaptureTimeout(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32) !RunResult {
-    return capture(allocator, argv, timeout_ms, default_capture_capacity, null);
+    return capture(allocator, argv, timeout_ms, default_capture_capacity, max_capture_bytes, null);
 }
 
 /// Come `runCaptureTimeout`, interrompibile: quando `cancel` diventa vero (lo
 /// si controlla ogni ~50 ms) il processo viene terminato e ritorna
 /// `error.Canceled`.
 pub fn runCaptureCancel(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, cancel: *const std.atomic.Value(bool)) !RunResult {
-    return capture(allocator, argv, timeout_ms, default_capture_capacity, cancel);
+    return capture(allocator, argv, timeout_ms, default_capture_capacity, max_capture_bytes, cancel);
 }
 
 /// Come `runCaptureTimeout`, con un hint ESPLICITO di capacità iniziale per lo
 /// stdout: chi conosce già l'ordine di grandezza dell'output (es. larghezza ×
 /// altezza × 3 di un PPM) evita del tutto le riallocazioni intermedie.
 pub fn runCaptureCapacity(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, capacity_hint: usize) !RunResult {
-    return capture(allocator, argv, timeout_ms, capacity_hint, null);
+    return capture(allocator, argv, timeout_ms, capacity_hint, max_capture_bytes, null);
+}
+
+/// Come `runCaptureTimeout`, con un tetto ESPLICITO sui byte catturati (sempre
+/// limitato superiormente da `max_capture_bytes`): oltre, il processo viene
+/// terminato e ritorna `error.OutputTooLarge`.
+pub fn runCaptureLimit(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, max_bytes: usize) !RunResult {
+    const cap = @min(max_bytes, max_capture_bytes);
+    const hint = @min(default_capture_capacity, cap);
+    return capture(allocator, argv, timeout_ms, hint, cap, null);
 }
 
 /// Su Android non si lanciano processi: un telefono non ha gli strumenti che i decoder
@@ -88,11 +97,11 @@ pub fn runCaptureCapacity(allocator: std.mem.Allocator, argv: []const []const u8
 /// riceve `error.CommandNotFound` come per uno strumento che non c'è.
 pub const spawn_available = builtin.abi != .android;
 
-fn capture(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, capacity_hint: usize, cancel: ?*const std.atomic.Value(bool)) !RunResult {
+fn capture(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, capacity_hint: usize, max_bytes: usize, cancel: ?*const std.atomic.Value(bool)) !RunResult {
     // Stessi errori del backend vero per gli stessi casi: i chiamanti li smistano
     // con uno `switch` che deve compilare uguale su ogni piattaforma.
     if (comptime !spawn_available) return if (argv.len == 0) error.EmptyArgv else error.CommandNotFound;
-    return sub.runCapture(allocator, argv, timeout_ms, capacity_hint, cancel);
+    return sub.runCapture(allocator, argv, timeout_ms, capacity_hint, max_bytes, cancel);
 }
 
 /// Lancia un programma che deve solo PARTIRE (`xdg-open`): stdout e stderr su
@@ -289,7 +298,7 @@ const sub = switch (builtin.os.tag) {
         const WAIT_OBJECT_0: u32 = 0;
         const WAIT_TIMEOUT: u32 = 0x00000102;
 
-        fn runCapture(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, capacity_hint: usize, cancel: ?*const std.atomic.Value(bool)) !RunResult {
+        fn runCapture(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, capacity_hint: usize, max_bytes: usize, cancel: ?*const std.atomic.Value(bool)) !RunResult {
             if (argv.len == 0) return error.EmptyArgv;
             // Build a single, quoted command line (CreateProcess takes a string, not argv).
             // Quoting Win32 (regole di CommandLineToArgvW): le run di backslash che
@@ -385,7 +394,7 @@ const sub = switch (builtin.os.tag) {
                     killTree(job, pi.hProcess);
                     return error.Canceled;
                 };
-                if (out.items.len > max_capture_bytes) {
+                if (out.items.len > max_bytes) {
                     killTree(job, pi.hProcess);
                     return error.OutputTooLarge;
                 }
@@ -491,7 +500,7 @@ const sub = switch (builtin.os.tag) {
             }
         }
 
-        fn runCapture(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, capacity_hint: usize, cancel: ?*const std.atomic.Value(bool)) !RunResult {
+        fn runCapture(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, capacity_hint: usize, max_bytes: usize, cancel: ?*const std.atomic.Value(bool)) !RunResult {
             if (argv.len == 0) return error.EmptyArgv;
 
             // argv null-terminato costruito PRIMA della fork: nel figlio non si può
@@ -587,7 +596,7 @@ const sub = switch (builtin.os.tag) {
             while (true) {
                 if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
                 // L'errdefer sopra termina e reap-a il figlio.
-                if (out.items.len > max_capture_bytes) return error.OutputTooLarge;
+                if (out.items.len > max_bytes) return error.OutputTooLarge;
                 const remaining = deadline - nowMs();
                 if (remaining <= 0) return error.Timeout;
                 // Con un flag d'annullamento il poll dura al più 50 ms.

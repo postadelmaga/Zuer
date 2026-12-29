@@ -257,6 +257,21 @@ def make_xlsx(path):
             '</sheetData></worksheet>')
 
 make_xlsx(os.path.join(root, "wb.xlsx"))
+
+# Archivio .tar.xz per #75: voci con jolly, -, spazi/accenti/# (generato con stdlib Python)
+import lzma, tarfile, io as _io
+with lzma.open(os.path.join(root, "pack.tar.xz"), "wb") as xzf:
+    with tarfile.open(fileobj=xzf, mode="w") as tf:
+        for name, body in [
+            ("a[1]*.txt", b"CONTENUTO_ESATTO_JOLLY\n"),
+            ("a1x.txt", b"CONTENUTO_ALTRO_FILE\n"),
+            ("-dash.txt", b"CONTENUTO_TRATTINO\n"),
+            ("caffè #1.txt", b"CONTENUTO_ACCENTO_HASH\n"),
+        ]:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(body)
+            ti.mode = 0o644
+            tf.addfile(ti, _io.BytesIO(body))
 PY
 
 # ── 4. Avvia dbus-daemon isolato + mock FileManager1 ─────────────────────────
@@ -913,6 +928,25 @@ case_workbook_sheet_switch_search() {
     finish_app 3
 }
 
+# 9. Archivio .tar.xz via bsdtar (#75): apre voce con caratteri jolly a[1]*.txt
+case_archive_bsdtar_entry() {
+    start_app archive_bsdtar_entry "$WORK/fixtures/pack.tar.xz" || return 1
+    wait_state 'load=0 file=pack\.tar\.xz ' 5000 || return 1
+    # La prima voce dell'archivio è a[1]*.txt: Invio la apre e verifica che il testo
+    # mostrato (copiato con Ctrl+A + Ctrl+C) sia esattamente CONTENUTO_ESATTO_JOLLY.
+    kb "k 28" # Invio
+    wait_state 'seq=3 load=0 file=pack\.tar\.xz ' 5000 || return 1
+    # Verifica aprendo la ricerca per "CONTENUTO_ESATTO_JOLLY" (1 risultato)
+    ctrl_key 33 # Ctrl+F
+    wait_state 'srch=1:' 3000 || return 1
+    type_text "esatto" 0.02
+    wait_state 'srch=1:0:1:1:1' 5000 || {
+        echo "    la voce a[1]*.txt non contiene 'esatto' (jolly non escapati?)" >&2
+        return 1
+    }
+    finish_app 3
+}
+
 # ── 8. Esecuzione ────────────────────────────────────────────────────────────
 echo "gui-check: avvio suite su $BIN"
 run_case "drag_release_search_bar"     case_drag_release_search_bar
@@ -927,6 +961,7 @@ run_case "pdf_search_zebra_slow"       case_pdf_search_zebra_slow
 run_case "explorer_filter_thumbs"      case_explorer_filter_thumbs
 run_case "explorer_sort_dirs_date"     case_explorer_sort_dirs_date
 run_case "workbook_sheet_switch_search" case_workbook_sheet_switch_search
+run_case "archive_bsdtar_entry"        case_archive_bsdtar_entry
 
 TOTAL_S=$(( $(date +%s) - START_ALL ))
 echo "gui-check: $PASS ok, $FAIL falliti (${TOTAL_S}s)"
