@@ -690,9 +690,9 @@ fn drawCodepointRgba(raster: *glyph.Raster, buf: []u8, buf_w: i32, buf_h: i32, p
 fn buildRows(arena: std.mem.Allocator, rows: *std.ArrayList(Row), row_spans: ?*std.ArrayList(RowSpan), raster: *glyph.Raster, decoded: *const decoder_mod.Decoded, name: []const u8, opts: RenderOpts) !usize {
     switch (decoded.*) {
         .text => |t| {
-            const rich = t.len <= max_rich_bytes and isCodeLike(name);
+            const rich = t.content.len <= max_rich_bytes and isCodeLike(name);
             const lang: ?highlight.Lang = if (rich) highlight.langForExt(extOf(name)) else null;
-            return try layoutCode(arena, rows, row_spans, raster, t, opts, rich, lang);
+            return try layoutCode(arena, rows, row_spans, raster, t.content, opts, rich, lang);
         },
         .csv => |c| {
             try layoutTable(arena, rows, c);
@@ -2635,7 +2635,7 @@ test "traduzione match testo: riga spezzata, tab espansi e gutter escluso" {
 
     // Larghezza stretta così la riga lunga va a capo, più una riga con tab iniziale.
     const src = "0123456789abcdefghijKLMNOP\n\ttrovami qui\n";
-    const dec: decoder_mod.Decoded = .{ .text = src };
+    const dec: decoder_mod.Decoded = .{ .text = .{ .content = src } };
     var lines: std.ArrayList([]const u8) = .empty;
     defer {
         for (lines.items) |l| gpa.free(l);

@@ -135,7 +135,10 @@ fn listFromBsdtar(text: []const u8, allocator: std.mem.Allocator) !Decoded {
         try rows.append(allocator, try makeRow(allocator, name, e.size, e.kind));
     }
     if (count == 0) return .{ .err = try allocator.dupe(u8, "Archivio vuoto o non leggibile") };
+    var trunc_reason: []const u8 = &.{};
+    errdefer if (trunc_reason.len > 0) allocator.free(trunc_reason);
     if (truncated) {
+        trunc_reason = try std.fmt.allocPrint(allocator, "mostrate {d} di {d} voci", .{ max_entries, count });
         const note = try makeRawRow(allocator, try allocator.dupe(u8, "… elenco troncato"), "", "");
         try rows.append(allocator, note);
     }
@@ -152,7 +155,7 @@ fn listFromBsdtar(text: []const u8, allocator: std.mem.Allocator) !Decoded {
     headers[1] = try allocator.dupe(u8, "Dimensione");
     headers[2] = try allocator.dupe(u8, "Compressa");
     headers[3] = try allocator.dupe(u8, "Tipo");
-    return .{ .csv = .{ .headers = headers, .rows = try rows.toOwnedSlice(allocator) } };
+    return .{ .csv = .{ .headers = headers, .rows = try rows.toOwnedSlice(allocator), .truncated = trunc_reason } };
 }
 
 const BsdtarEntry = struct { name: []const u8, size: u64, kind: []const u8 };
@@ -237,6 +240,18 @@ test "bsdtar -tv: tipi, dimensioni, nomi con spazi, link, escape, date localizza
     try std.testing.expectEqualStrings("cartella", rows[2][3]);
     try std.testing.expectEqualStrings("sotto/caffè \\ x.bin", rows[3][0]);
     try std.testing.expectEqualStrings("2.0 KiB", rows[3][1]);
+    // Archivio intero: nessun motivo di troncamento.
+    try std.testing.expectEqualStrings("", d.truncationReason());
+
+    // Oltre max_entries: segnala troncamento strutturato.
+    var big: std.Io.Writer.Allocating = .init(a);
+    defer big.deinit();
+    for (0..max_entries + 5) |k| {
+        try big.writer.print("-rw-r--r--  0 0      0           1 Jan  1  2024 f{d}.txt\n", .{k});
+    }
+    var d2 = try listFromBsdtar(big.written(), a);
+    defer d2.deinit(a);
+    try std.testing.expect(d2.truncationReason().len > 0);
 }
 
 /// Itera gli header tar dallo stream `src` (file grezzo o output gzip) e produce
@@ -258,6 +273,7 @@ fn listFromTar(src: *std.Io.Reader, allocator: std.mem.Allocator) !Decoded {
     var total_size: u64 = 0;
     var count: u64 = 0;
     var truncated = false;
+    var hit_limit = false;
 
     while (true) {
         const entry = it.next() catch |err| {
@@ -277,12 +293,19 @@ fn listFromTar(src: *std.Io.Reader, allocator: std.mem.Allocator) !Decoded {
             // Superato il tetto: fermiamo la scansione per restare istantanei
             // (soprattutto su tar.gz, dove ogni entry costa decompressione).
             truncated = true;
+            hit_limit = true;
             break;
         }
         count += 1;
     }
 
+    var trunc_reason: []const u8 = &.{};
+    errdefer if (trunc_reason.len > 0) allocator.free(trunc_reason);
     if (truncated) {
+        trunc_reason = if (hit_limit)
+            try std.fmt.allocPrint(allocator, "mostrate le prime {d} voci", .{max_entries})
+        else
+            try allocator.dupe(u8, "archivio troncato");
         const note = try makeRawRow(allocator, try allocator.dupe(u8, "… elenco troncato"), "", "");
         try rows.append(allocator, note);
     }
@@ -309,6 +332,7 @@ fn listFromTar(src: *std.Io.Reader, allocator: std.mem.Allocator) !Decoded {
     return .{ .csv = .{
         .headers = headers,
         .rows = try rows.toOwnedSlice(allocator),
+        .truncated = trunc_reason,
     } };
 }
 

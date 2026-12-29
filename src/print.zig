@@ -239,7 +239,7 @@ fn prepareLocked(app_state: *GuiAppState) ?Job {
                 break :blk true;
             },
             .text => |t| {
-                job.content = .{ .text = gpa.dupe(u8, t) catch break :blk false };
+                job.content = .{ .text = .{ .content = gpa.dupe(u8, t.content) catch break :blk false } };
                 what = "testo";
                 break :blk true;
             },

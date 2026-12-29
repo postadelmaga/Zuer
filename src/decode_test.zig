@@ -56,7 +56,7 @@ pub fn main(init: std.process.Init) !void {
 
     switch (shared.result) {
         .image => |img| try w.print("OK IMAGE {d}x{d}\n", .{ img.width, img.height }),
-        .text => |txt| try w.print("OK TEXT ({d} byte)\n", .{txt.len}),
+        .text => |txt| try w.print("OK TEXT ({d} byte)\n", .{txt.content.len}),
         .csv => |tbl| {
             try w.print("OK CSV ({d} righe)\n", .{tbl.rows.len});
             for (tbl.headers, 0..) |h, i| {

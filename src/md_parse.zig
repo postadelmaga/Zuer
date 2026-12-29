@@ -50,12 +50,25 @@ pub const Block = union(enum) {
     table: struct { aligns: []const Align, header: []const []const Span, rows: []const []const []const Span },
 };
 
-pub fn parse(arena: std.mem.Allocator, src: []const u8) ![]const Block {
+pub const ParseInfo = struct {
+    blocks: []const Block,
+    /// Motivo del troncamento/declassamento se un tetto del parser è scattato
+    /// (tabella oltre `max_table_cols`/`max_table_cells` o annidamento oltre
+    /// `max_block_depth`); null se il documento è stato analizzato per intero.
+    truncated: ?[]const u8 = null,
+};
+
+pub fn parseWithInfo(arena: std.mem.Allocator, src: []const u8) !ParseInfo {
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, src, '\n');
     while (it.next()) |l| try lines.append(arena, try expandTabs(arena, std.mem.trimEnd(u8, l, "\r")));
     var doc: DocState = .{};
-    return parseBlocks(arena, lines.items, 0, &doc);
+    const blocks = try parseBlocks(arena, lines.items, 0, &doc);
+    return .{ .blocks = blocks, .truncated = doc.truncated };
+}
+
+pub fn parse(arena: std.mem.Allocator, src: []const u8) ![]const Block {
+    return (try parseWithInfo(arena, src)).blocks;
 }
 
 // --- Blocchi ---------------------------------------------------------------
@@ -267,6 +280,12 @@ const max_block_depth = 24;
 const DocState = struct {
     /// Celle di tabella già create (vedi `max_table_cells`).
     table_cells: usize = 0,
+    /// Primo motivo di taglio/declassamento incontrato; null se integro.
+    truncated: ?[]const u8 = null,
+
+    fn markTruncated(self: *DocState, reason: []const u8) void {
+        if (self.truncated == null) self.truncated = reason;
+    }
 };
 
 fn parseBlocks(arena: std.mem.Allocator, lines: []const []const u8, depth: usize, doc: *DocState) anyerror![]const Block {
@@ -318,29 +337,39 @@ fn parseBlocks(arena: std.mem.Allocator, lines: []const []const u8, depth: usize
             i += 1;
             continue;
         }
-        if (nest_ok and isQuote(l)) {
-            var inner: std.ArrayList([]const u8) = .empty;
-            while (i < lines.len and !isBlank(lines[i])) : (i += 1) {
-                const ql = lines[i];
-                if (isQuote(ql)) {
-                    try inner.append(arena, stripQuote(ql));
-                } else if (inner.items.len > 0 and !isBlank(inner.items[inner.items.len - 1]) and !interruptsParagraph(ql)) {
-                    try inner.append(arena, ql); // continuazione pigra del paragrafo
-                } else break;
+        if (isQuote(l)) {
+            if (!nest_ok) {
+                doc.markTruncated("annidamento Markdown oltre il limite");
+            } else {
+                var inner: std.ArrayList([]const u8) = .empty;
+                while (i < lines.len and !isBlank(lines[i])) : (i += 1) {
+                    const ql = lines[i];
+                    if (isQuote(ql)) {
+                        try inner.append(arena, stripQuote(ql));
+                    } else if (inner.items.len > 0 and !isBlank(inner.items[inner.items.len - 1]) and !interruptsParagraph(ql)) {
+                        try inner.append(arena, ql); // continuazione pigra del paragrafo
+                    } else break;
+                }
+                try blocks.append(arena, .{ .quote = try parseBlocks(arena, inner.items, depth + 1, doc) });
+                continue;
             }
-            try blocks.append(arena, .{ .quote = try parseBlocks(arena, inner.items, depth + 1, doc) });
-            continue;
         }
         if (listMarker(l)) |m0| {
-            if (nest_ok and m0.indent <= 3) {
-                i = try parseList(arena, lines, i, m0, &blocks, depth, doc);
-                continue;
+            if (m0.indent <= 3) {
+                if (!nest_ok) {
+                    doc.markTruncated("annidamento Markdown oltre il limite");
+                } else {
+                    i = try parseList(arena, lines, i, m0, &blocks, depth, doc);
+                    continue;
+                }
             }
         }
         if (std.mem.indexOfScalar(u8, l, '|') != null and i + 1 < lines.len) {
             if (try delimiterRow(arena, lines[i + 1])) |aligns| {
                 const head_cells = try tableCells(arena, l);
-                if (head_cells.len == aligns.len and aligns.len <= max_table_cols) {
+                if (head_cells.len == aligns.len and aligns.len > max_table_cols) {
+                    doc.markTruncated("tabella Markdown oltre 256 colonne");
+                } else if (head_cells.len == aligns.len and aligns.len <= max_table_cols) {
                     const header = try arena.alloc([]const Span, aligns.len);
                     for (header, head_cells) |*h, c| h.* = try parseInline(arena, c);
                     var rows: std.ArrayList([]const []const Span) = .empty;
@@ -348,7 +377,10 @@ fn parseBlocks(arena: std.mem.Allocator, lines: []const []const u8, depth: usize
                     while (i < lines.len and !isBlank(lines[i]) and !interruptsParagraph(lines[i])) : (i += 1) {
                         // Ogni riga costa `aligns.len` celle anche se ne scrive una,
                         // qui e (molto di più) nell'impaginazione.
-                        if (aligns.len > max_table_cells - doc.table_cells) break;
+                        if (aligns.len > max_table_cells - doc.table_cells) {
+                            doc.markTruncated("tabelle Markdown troncate a 262144 celle");
+                            break;
+                        }
                         doc.table_cells += aligns.len;
                         const cells = try tableCells(arena, lines[i]);
                         const row = try arena.alloc([]const Span, aligns.len);
@@ -1243,4 +1275,22 @@ test "badge, immagine singola, destinazioni <con spazi> e link_id condiviso" {
         if (std.mem.eql(u8, s.text, "altro")) lid_second = s.link_id;
     }
     try std.testing.expect(lid_first != 0 and lid_second != 0 and lid_first != lid_second);
+}
+
+test "parseWithInfo: segnala solo quando un tetto taglia davvero" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ok = try parseWithInfo(a, "# Titolo\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
+    try std.testing.expect(ok.truncated == null);
+
+    // Tabella oltre max_table_cols → declassata con motivo.
+    var wide: std.ArrayList(u8) = .empty;
+    for (0..max_table_cols + 1) |_| try wide.appendSlice(a, "a|");
+    try wide.append(a, '\n');
+    for (0..max_table_cols + 1) |_| try wide.appendSlice(a, "-|");
+    try wide.append(a, '\n');
+    const tw = try parseWithInfo(a, wide.items);
+    try std.testing.expect(tw.truncated != null);
 }

@@ -369,6 +369,8 @@ const TexJob = struct {
     deferred: []bool,
     /// Pixel ancora disponibili (vedi `max_tex_total_pixels`).
     pixels_left: std.atomic.Value(isize),
+    /// Almeno una texture è stata scartata per budget pixel esaurito.
+    tex_dropped: std.atomic.Value(bool),
 };
 
 fn decodeTex(job: *TexJob, i: usize, parallel: bool) void {
@@ -379,6 +381,7 @@ fn decodeTex(job: *TexJob, i: usize, parallel: bool) void {
         const n: isize = @intCast(w * h);
         if (job.pixels_left.fetchSub(n, .monotonic) < n) {
             std.heap.page_allocator.free(px); // budget finito: questa texture si perde
+            job.tex_dropped.store(true, .monotonic);
             return;
         }
         job.results[i] = .{ .pixels = px, .w = w, .h = h };
@@ -475,7 +478,7 @@ fn freeTexCache(cache: *TexCache, allocator: std.mem.Allocator) void {
 
 /// Decodifica in parallelo tutte le texture (baseColor/diffuse + normal) uniche
 /// referenziate dai materiali, indicizzate per immagine sorgente.
-fn buildTexCache(gltf: GltfStructure, buffers: []const []const u8, base_dir: []const u8, allocator: std.mem.Allocator, coarse: bool) !TexCache {
+fn buildTexCache(gltf: GltfStructure, buffers: []const []const u8, base_dir: []const u8, allocator: std.mem.Allocator, coarse: bool, tex_dropped_out: *bool) !TexCache {
     var cache: TexCache = .empty;
     errdefer freeTexCache(&cache, allocator);
 
@@ -514,7 +517,7 @@ fn buildTexCache(gltf: GltfStructure, buffers: []const []const u8, base_dir: []c
     defer allocator.free(deferred);
     @memset(deferred, false);
 
-    var job = TexJob{ .gltf = gltf, .buffers = buffers, .base_dir = base_dir, .srcs = srcs, .results = results, .next = .init(0), .coarse = coarse, .missed = .init(false), .deferred = deferred, .pixels_left = .init(max_tex_total_pixels) };
+    var job = TexJob{ .gltf = gltf, .buffers = buffers, .base_dir = base_dir, .srcs = srcs, .results = results, .next = .init(0), .coarse = coarse, .missed = .init(false), .deferred = deferred, .pixels_left = .init(max_tex_total_pixels), .tex_dropped = .init(false) };
 
     // Spawn fino a un budget condiviso da TUTTE le decode in volo (contro
     // (core−1) thread PER CHIAMATA: il decode in primo piano e il prefetch dei
@@ -548,6 +551,7 @@ fn buildTexCache(gltf: GltfStructure, buffers: []const []const u8, base_dir: []c
     }
 
     // Popola la mappa sorgente→texture (single-thread, ownership al chiamante).
+    tex_dropped_out.* = job.tex_dropped.load(.monotonic);
     for (srcs, results) |s, r| {
         if (r) |dt| try cache.put(allocator, s, dt);
     }
@@ -1006,7 +1010,8 @@ fn addNode(b: *Builder, node_idx: usize, parent: Mat4, depth: u32) !void {
 /// produce un submesh per primitiva (materiale + texture propri).
 fn decodeGltfScene(gltf: GltfStructure, buffers: []const []const u8, base_dir: []const u8, filename: []const u8, allocator: std.mem.Allocator, coarse: bool) !MeshData {
     // Texture decodificate in parallelo, una per immagine sorgente (vedi buildTexCache).
-    var tex_cache = try buildTexCache(gltf, buffers, base_dir, allocator, coarse);
+    var tex_dropped = false;
+    var tex_cache = try buildTexCache(gltf, buffers, base_dir, allocator, coarse, &tex_dropped);
     defer freeTexCache(&tex_cache, allocator);
 
     var total_bin_bytes: usize = 0;
@@ -1116,6 +1121,10 @@ fn decodeGltfScene(gltf: GltfStructure, buffers: []const []const u8, base_dir: [
     errdefer allocator.free(uvs_slice);
     // Ultima: dopo questa niente fallisce più (le texture restano dei submesh).
     const submeshes_slice = try b.submeshes.toOwnedSlice(allocator);
+    const trunc_owned: []const u8 = if (tex_dropped)
+        (allocator.dupe(u8, "alcune texture omesse per limite memoria") catch "")
+    else
+        &.{};
 
     return .{
         .num_vertices = vcount,
@@ -1131,6 +1140,7 @@ fn decodeGltfScene(gltf: GltfStructure, buffers: []const []const u8, base_dir: [
         .uvs = uvs_slice,
         .tangents = tangents_slice,
         .submeshes = submeshes_slice,
+        .truncated = trunc_owned,
     };
 }
 

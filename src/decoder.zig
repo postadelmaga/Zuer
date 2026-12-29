@@ -14,6 +14,7 @@ const scheduler = @import("scheduler.zig");
 /// Il contratto con i plugin (tipi, layout C, convertitori, colla): decoder_abi.zig.
 /// Riesportato qui nome per nome, così chi importa `decoder` non cambia.
 pub const abi = @import("decoder_abi.zig");
+pub const TextData = abi.TextData;
 pub const CsvData = abi.CsvData;
 pub const Sheet = abi.Sheet;
 pub const WorkbookData = abi.WorkbookData;
@@ -26,6 +27,7 @@ pub const ImageData = abi.ImageData;
 pub const Decoded = abi.Decoded;
 pub const SliceC = abi.SliceC;
 pub const RowC = abi.RowC;
+pub const TextDataC = abi.TextDataC;
 pub const CsvDataC = abi.CsvDataC;
 pub const SheetC = abi.SheetC;
 pub const WorkbookDataC = abi.WorkbookDataC;
@@ -906,7 +908,7 @@ fn createDestFile(dest: std.Io.Dir, io: std.Io, name: []const u8) !std.Io.File {
 /// iterano per codepoint usano comunque `utf8_lossy`.
 fn ensureValidText(d: *Decoded, allocator: std.mem.Allocator) void {
     const text: *[]const u8 = switch (d.*) {
-        .text => |*t| t,
+        .text => |*t| &t.content,
         .markdown => |*m| &m.content,
         else => return,
     };

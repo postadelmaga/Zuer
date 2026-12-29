@@ -11,6 +11,19 @@ const builtin = @import("builtin");
 const formats = @import("formats.zig");
 const proc = @import("proc.zig");
 
+pub const TextData = struct {
+    content: []const u8,
+    /// Motivo del troncamento se un tetto del decoder ha tagliato davvero il
+    /// contenuto (es. presentazioni oltre 200 slide); vuoto se il documento è
+    /// integro. Posseduto e liberato in `deinit` se non vuoto.
+    truncated: []const u8 = &.{},
+
+    pub fn deinit(self: *TextData, allocator: std.mem.Allocator) void {
+        allocator.free(self.content);
+        if (self.truncated.len > 0) allocator.free(self.truncated);
+    }
+};
+
 pub const CsvData = struct {
     headers: [][]const u8,
     rows: [][][]const u8,
@@ -24,6 +37,9 @@ pub const CsvData = struct {
     ///     solo `backing`, una volta sola.
     /// Restano allocati a sé, in entrambi i casi, i container `headers`/`rows`.
     backing: []const u8 = &.{},
+    /// Motivo del troncamento se un tetto (voci archivio, righe/colonne/budget
+    /// foglio di calcolo) ha tagliato davvero il contenuto; vuoto se integro.
+    truncated: []const u8 = &.{},
 
     pub fn deinit(self: *CsvData, allocator: std.mem.Allocator) void {
         if (self.backing.len == 0) {
@@ -36,6 +52,7 @@ pub const CsvData = struct {
         for (self.rows) |row| allocator.free(row);
         allocator.free(self.rows);
         if (self.backing.len > 0) allocator.free(self.backing);
+        if (self.truncated.len > 0) allocator.free(self.truncated);
     }
 };
 
@@ -56,23 +73,37 @@ pub const Sheet = struct {
 pub const WorkbookData = struct {
     sheets: []Sheet,
     active: usize = 0,
+    /// Motivo del troncamento a livello di workbook (es. più di 256 fogli);
+    /// vuoto se tutti i fogli sono presenti.
+    truncated: []const u8 = &.{},
 
     pub fn deinit(self: *WorkbookData, allocator: std.mem.Allocator) void {
         for (self.sheets) |*s| s.deinit(allocator);
         allocator.free(self.sheets);
+        if (self.truncated.len > 0) allocator.free(self.truncated);
     }
 
     /// Dati del foglio attivo (clampato: `active` è convalidato dalla GUI).
     pub fn activeCsv(self: *const WorkbookData) CsvData {
         return self.sheets[self.active].data;
     }
+
+    /// Motivo del troncamento del workbook o del foglio attivo ("" se integro).
+    pub fn truncationReason(self: *const WorkbookData) []const u8 {
+        if (self.truncated.len > 0) return self.truncated;
+        if (self.sheets.len == 0) return "";
+        return self.sheets[@min(self.active, self.sheets.len - 1)].data.truncated;
+    }
 };
 
 pub const MarkdownData = struct {
     content: []const u8,
+    /// Motivo del troncamento se un tetto ha tagliato il documento; vuoto se integro.
+    truncated: []const u8 = &.{},
 
     pub fn deinit(self: *MarkdownData, allocator: std.mem.Allocator) void {
         allocator.free(self.content);
+        if (self.truncated.len > 0) allocator.free(self.truncated);
     }
 };
 
@@ -158,6 +189,9 @@ pub const MeshData = struct {
     tex_pixels: []const u8 = &.{},
     // Sotto-mesh per-materiale (vuoto = si usa il materiale/texture di fallback).
     submeshes: []SubMesh = &.{},
+    /// Motivo del troncamento se un tetto (es. budget texture glTF) ha omesso
+    /// parti del modello; vuoto se integro.
+    truncated: []const u8 = &.{},
 
     pub fn deinit(self: *MeshData, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -169,6 +203,7 @@ pub const MeshData = struct {
         if (self.tex_pixels.len > 0) allocator.free(self.tex_pixels);
         freeSubmeshTextures(self.submeshes, allocator);
         if (self.submeshes.len > 0) allocator.free(self.submeshes);
+        if (self.truncated.len > 0) allocator.free(self.truncated);
     }
 };
 
@@ -197,7 +232,7 @@ pub const ImageData = struct {
 };
 
 pub const Decoded = union(enum) {
-    text: []const u8,
+    text: TextData,
     csv: CsvData,
     workbook: WorkbookData,
     markdown: MarkdownData,
@@ -205,9 +240,22 @@ pub const Decoded = union(enum) {
     image: ImageData,
     err: []const u8,
 
+    /// Motivo strutturato del troncamento se un tetto ha tagliato davvero il
+    /// contenuto; slice vuota se il documento è integro.
+    pub fn truncationReason(self: *const Decoded) []const u8 {
+        return switch (self.*) {
+            .text => |t| t.truncated,
+            .csv => |c| c.truncated,
+            .workbook => |*w| w.truncationReason(),
+            .markdown => |m| m.truncated,
+            .mesh => |m| m.truncated,
+            .image, .err => "",
+        };
+    }
+
     pub fn deinit(self: *Decoded, allocator: std.mem.Allocator) void {
         switch (self.*) {
-            .text => |t| allocator.free(t),
+            .text => |*t| t.deinit(allocator),
             .csv => |*c| c.deinit(allocator),
             .workbook => |*w| w.deinit(allocator),
             .markdown => |*m| m.deinit(allocator),
@@ -226,7 +274,10 @@ pub const Decoded = union(enum) {
             .text => |t| {
                 return .{
                     .tag = .text,
-                    .payload = .{ .text = SliceC.fromSlice(t) },
+                    .payload = .{ .text = .{
+                        .content = SliceC.fromSlice(t.content),
+                        .truncated = SliceC.fromSlice(t.truncated),
+                    } },
                 };
             },
             .csv => |c| {
@@ -256,14 +307,20 @@ pub const Decoded = union(enum) {
                 return .{
                     .tag = .workbook,
                     .payload = .{
-                        .workbook = .{ .sheets = .{ .ptr = sheets_c.ptr, .len = sheets_c.len } },
+                        .workbook = .{
+                            .sheets = .{ .ptr = sheets_c.ptr, .len = sheets_c.len },
+                            .truncated = SliceC.fromSlice(w.truncated),
+                        },
                     },
                 };
             },
             .markdown => |m| {
                 return .{
                     .tag = .markdown,
-                    .payload = .{ .markdown = .{ .content = SliceC.fromSlice(m.content) } },
+                    .payload = .{ .markdown = .{
+                        .content = SliceC.fromSlice(m.content),
+                        .truncated = SliceC.fromSlice(m.truncated),
+                    } },
                 };
             },
             .mesh => |m| {
@@ -310,6 +367,7 @@ pub const Decoded = union(enum) {
                             .tex_height = m.tex_height,
                             .tex_pixels = SliceC.fromSlice(m.tex_pixels),
                             .submeshes = .{ .ptr = subs_c.ptr, .len = subs_c.len },
+                            .truncated = SliceC.fromSlice(m.truncated),
                         },
                     },
                 };
@@ -409,6 +467,7 @@ fn csvMoveToC(allocator: std.mem.Allocator, c: CsvData) !CsvDataC {
             allocator.free(c.headers);
             allocator.free(headers_c);
             if (c.backing.len > 0) allocator.free(c.backing);
+            if (c.truncated.len > 0) allocator.free(c.truncated);
             return err;
         };
         for (row, 0..) |cell, c_idx| row_cells_c[c_idx] = SliceC.fromSlice(cell);
@@ -422,6 +481,7 @@ fn csvMoveToC(allocator: std.mem.Allocator, c: CsvData) !CsvDataC {
         .headers = .{ .ptr = headers_c.ptr, .len = headers_c.len },
         .rows = .{ .ptr = rows_c.ptr, .len = rows_c.len },
         .backing = SliceC.fromSlice(c.backing),
+        .truncated = SliceC.fromSlice(c.truncated),
     };
 }
 
@@ -448,13 +508,17 @@ fn workbookMoveToC(allocator: std.mem.Allocator, w: WorkbookData) !WorkbookDataC
                 rem_s.data.deinit(allocator);
             }
             allocator.free(w.sheets);
+            if (w.truncated.len > 0) allocator.free(w.truncated);
             return err;
         };
         sheets_c[i] = .{ .name = SliceC.fromSlice(s.name), .data = data_c };
         built = i + 1;
     }
     allocator.free(w.sheets);
-    return .{ .sheets = .{ .ptr = sheets_c.ptr, .len = sheets_c.len } };
+    return .{
+        .sheets = .{ .ptr = sheets_c.ptr, .len = sheets_c.len },
+        .truncated = SliceC.fromSlice(w.truncated),
+    };
 }
 
 /// Costruisce il layout C di una `CsvData`: alloca i container SliceC/RowC e non
@@ -484,6 +548,7 @@ fn csvBuildC(allocator: std.mem.Allocator, c: CsvData) !CsvDataC {
         // Il buffer di appoggio (se c'è) passa di proprietà al chiamante insieme
         // alle celle che ci puntano dentro: vedi `CsvData.backing`.
         .backing = SliceC.fromSlice(c.backing),
+        .truncated = SliceC.fromSlice(c.truncated),
     };
 }
 
@@ -515,7 +580,12 @@ fn csvBuildZig(allocator: std.mem.Allocator, c: CsvDataC) !CsvData {
         rows[r_idx] = row;
         built = r_idx + 1;
     }
-    return .{ .headers = headers, .rows = rows, .backing = c.backing.toSlice() };
+    return .{
+        .headers = headers,
+        .rows = rows,
+        .backing = c.backing.toSlice(),
+        .truncated = c.truncated.toSlice(),
+    };
 }
 
 /// Libera i soli container di una `CsvDataC` (le leaf restano vive).
@@ -536,6 +606,7 @@ fn csvDeinitC(allocator: std.mem.Allocator, c: CsvDataC) void {
     }
     csvFreeContainersC(allocator, c);
     if (c.backing.len > 0) allocator.free(c.backing.toSlice());
+    if (c.truncated.len > 0) allocator.free(c.truncated.toSlice());
 }
 
 // C-compatible Layouts for Plugins
@@ -572,6 +643,11 @@ pub const RowC = extern struct {
     len: usize,
 };
 
+pub const TextDataC = extern struct {
+    content: SliceC,
+    truncated: SliceC = SliceC.fromSlice(""),
+};
+
 pub const CsvDataC = extern struct {
     headers: extern struct { ptr: [*]const SliceC, len: usize },
     rows: extern struct { ptr: [*]const RowC, len: usize },
@@ -579,6 +655,7 @@ pub const CsvDataC = extern struct {
     // quando ogni cella è un'allocazione a sé. In CODA alla struct: gli offset
     // dei campi preesistenti non cambiano, ma la dimensione sì → abi_version bumpata.
     backing: SliceC = SliceC.fromSlice(""),
+    truncated: SliceC = SliceC.fromSlice(""),
 };
 
 pub const SheetC = extern struct {
@@ -588,10 +665,12 @@ pub const SheetC = extern struct {
 
 pub const WorkbookDataC = extern struct {
     sheets: extern struct { ptr: [*]const SheetC, len: usize },
+    truncated: SliceC = SliceC.fromSlice(""),
 };
 
 pub const MarkdownDataC = extern struct {
     content: SliceC,
+    truncated: SliceC = SliceC.fromSlice(""),
 };
 
 pub const SubMeshC = extern struct {
@@ -628,6 +707,7 @@ pub const MeshDataC = extern struct {
     tex_height: usize,
     tex_pixels: SliceC,
     submeshes: extern struct { ptr: [*]const SubMeshC, len: usize },
+    truncated: SliceC = SliceC.fromSlice(""),
 };
 
 pub const ImageDataC = extern struct {
@@ -654,7 +734,7 @@ pub const DecodedTag = enum(u32) {
 pub const DecodedC = extern struct {
     tag: DecodedTag,
     payload: extern union {
-        text: SliceC,
+        text: TextDataC,
         csv: CsvDataC,
         workbook: WorkbookDataC,
         markdown: MarkdownDataC,
@@ -670,7 +750,10 @@ pub const DecodedC = extern struct {
         switch (self.tag) {
             .text => {
                 const t = self.payload.text;
-                return .{ .text = t.toSlice() };
+                return .{ .text = .{
+                    .content = t.content.toSlice(),
+                    .truncated = t.truncated.toSlice(),
+                } };
             },
             .csv => {
                 const csv = try csvBuildZig(allocator, self.payload.csv);
@@ -693,12 +776,19 @@ pub const DecodedC = extern struct {
                 }
                 for (sheets_c) |s_c| csvFreeContainersC(allocator, s_c.data);
                 allocator.free(sheets_c);
-                return .{ .workbook = .{ .sheets = sheets, .active = 0 } };
+                return .{ .workbook = .{
+                    .sheets = sheets,
+                    .active = 0,
+                    .truncated = w.truncated.toSlice(),
+                } };
             },
             .markdown => {
                 const m = self.payload.markdown;
                 return .{
-                    .markdown = .{ .content = m.content.toSlice() },
+                    .markdown = .{
+                        .content = m.content.toSlice(),
+                        .truncated = m.truncated.toSlice(),
+                    },
                 };
             },
             .mesh => {
@@ -745,6 +835,7 @@ pub const DecodedC = extern struct {
                         .tex_height = m.tex_height,
                         .tex_pixels = m.tex_pixels.toSlice(),
                         .submeshes = subs,
+                        .truncated = m.truncated.toSlice(),
                     },
                 };
             },
@@ -775,8 +866,14 @@ pub const DecodedC = extern struct {
     /// è finita. Speculare a `Decoded.deinit`.
     pub fn deinit(self: DecodedC, allocator: std.mem.Allocator) void {
         switch (self.tag) {
-            .text => allocator.free(self.payload.text.toSlice()),
-            .markdown => allocator.free(self.payload.markdown.content.toSlice()),
+            .text => {
+                allocator.free(self.payload.text.content.toSlice());
+                if (self.payload.text.truncated.len > 0) allocator.free(self.payload.text.truncated.toSlice());
+            },
+            .markdown => {
+                allocator.free(self.payload.markdown.content.toSlice());
+                if (self.payload.markdown.truncated.len > 0) allocator.free(self.payload.markdown.truncated.toSlice());
+            },
             .err => allocator.free(self.payload.err.toSlice()),
             .csv => csvDeinitC(allocator, self.payload.csv),
             .workbook => {
@@ -787,6 +884,7 @@ pub const DecodedC = extern struct {
                     csvDeinitC(allocator, s_c.data);
                 }
                 allocator.free(sheets_c);
+                if (w.truncated.len > 0) allocator.free(w.truncated.toSlice());
             },
             .mesh => {
                 const m = self.payload.mesh;
@@ -800,6 +898,7 @@ pub const DecodedC = extern struct {
                 const subs = m.submeshes.ptr[0..m.submeshes.len];
                 freeSubmeshTexturesOf(SubMeshC, subs, allocator);
                 if (subs.len > 0) allocator.free(subs);
+                if (m.truncated.len > 0) allocator.free(m.truncated.toSlice());
             },
             .image => {
                 const i = self.payload.image;
@@ -847,7 +946,7 @@ pub fn pluginError(allocator: std.mem.Allocator, comptime fmt: []const u8, args:
 ///     `PdfSearchRect`, `PdfSearchResultC`) per la ricerca testuale nei PDF (#70).
 /// v10: aggiunto `match_id: u32` in `PdfSearchRect` per raggruppare i rettangoli
 ///      di una stessa occorrenza multi-riga (PDFium) in un solo risultato logico.
-pub const abi_contract: u32 = 10;
+pub const abi_contract: u32 = 11;
 
 /// Versione effettiva confrontata al caricamento: `abi_contract` + versione di
 /// Zig + layout dei tipi std che attraversano il confine (`io_ptr` e
@@ -1209,10 +1308,14 @@ fn sampleDecodedForTest(a: std.mem.Allocator, kind: u8) !Decoded {
         }
     };
     switch (kind) {
-        0 => return .{ .text = try a.dupe(u8, "testo") },
-        1 => return .{ .markdown = .{ .content = try a.dupe(u8, "# titolo") } },
+        0 => return .{ .text = .{ .content = try a.dupe(u8, "testo"), .truncated = try a.dupe(u8, "troncato a 200 slide") } },
+        1 => return .{ .markdown = .{ .content = try a.dupe(u8, "# titolo"), .truncated = try a.dupe(u8, "tabella oltre limite") } },
         2 => return .{ .err = try a.dupe(u8, "errore") },
-        3 => return .{ .csv = try S.csv(a, 3, 4) },
+        3 => {
+            var c = try S.csv(a, 3, 4);
+            c.truncated = try a.dupe(u8, "mostrate 10000 di 15000 voci");
+            return .{ .csv = c };
+        },
         4 => {
             // Celle zero-copy: slice dentro `backing`, mai liberate una per una.
             const backing = try a.dupe(u8, "a,b\n1,2\n");
@@ -1231,7 +1334,7 @@ fn sampleDecodedForTest(a: std.mem.Allocator, kind: u8) !Decoded {
                 .name = try std.fmt.allocPrint(a, "Foglio {d}", .{i + 1}),
                 .data = try S.csv(a, 2, i + 1),
             };
-            return .{ .workbook = .{ .sheets = sheets } };
+            return .{ .workbook = .{ .sheets = sheets, .truncated = try a.dupe(u8, "troncato a 256 fogli") } };
         },
         6 => {
             // Due submesh sullo stesso atlas (un solo buffer) più una normal map.

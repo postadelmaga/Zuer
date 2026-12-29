@@ -121,7 +121,10 @@ fn listFromCd(cd: []const u8, entry_count: u64, allocator: std.mem.Allocator) !D
     // Voci non mostrate = totale reale (EOCD) meno quelle elencate. Conta sia le
     // saltate per il tetto `max_entries`, sia quelle oltre il prefisso di CD letto
     // (`i` si ferma al buffer): `i - listed` da solo le ometterebbe.
+    var trunc_reason: []const u8 = &.{};
+    errdefer if (trunc_reason.len > 0) allocator.free(trunc_reason);
     if (entry_count > listed) {
+        trunc_reason = try std.fmt.allocPrint(allocator, "mostrate {d} di {d} voci", .{ listed, entry_count });
         const note = try std.fmt.allocPrint(allocator, "… altre {d} voci", .{entry_count - listed});
         errdefer allocator.free(note);
         const row = try makeRawRow(allocator, note, "", "", "");
@@ -149,6 +152,7 @@ fn listFromCd(cd: []const u8, entry_count: u64, allocator: std.mem.Allocator) !D
     return .{ .csv = .{
         .headers = headers,
         .rows = try rows.toOwnedSlice(allocator),
+        .truncated = trunc_reason,
     } };
 }
 

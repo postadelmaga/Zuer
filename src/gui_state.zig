@@ -176,7 +176,7 @@ pub const GuiAppState = struct {
         current_file_path: []const u8 = &.{},
 
         // Variabili Zicro/Loader
-        decoded: decoder_mod.Decoded = .{ .text = "" },
+        decoded: decoder_mod.Decoded = .{ .text = .{ .content = "" } },
         /// `decoded` è l'anteprima a bassa risoluzione (tier coarse) di un file il
         /// cui decode pieno deve ancora arrivare: non va messa nella cache di prefetch.
         decoded_is_coarse: bool = false,

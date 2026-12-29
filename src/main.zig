@@ -139,12 +139,20 @@ fn dumpJson(decoded: Decoded, writer: *std.Io.Writer) !void {
     switch (decoded) {
         .text => |t| {
             try writer.writeAll("{\"type\":\"text\",\"content\":");
-            try std.json.fmt(t, .{}).format(writer);
+            try std.json.fmt(t.content, .{}).format(writer);
+            if (t.truncated.len > 0) {
+                try writer.writeAll(",\"truncated\":");
+                try std.json.fmt(t.truncated, .{}).format(writer);
+            }
             try writer.writeAll("}");
         },
         .markdown => |m| {
             try writer.writeAll("{\"type\":\"markdown\",\"content\":");
             try std.json.fmt(m.content, .{}).format(writer);
+            if (m.truncated.len > 0) {
+                try writer.writeAll(",\"truncated\":");
+                try std.json.fmt(m.truncated, .{}).format(writer);
+            }
             try writer.writeAll("}");
         },
         .csv => |c| {
@@ -152,6 +160,10 @@ fn dumpJson(decoded: Decoded, writer: *std.Io.Writer) !void {
             try std.json.fmt(c.headers, .{}).format(writer);
             try writer.writeAll(",\"rows\":");
             try std.json.fmt(c.rows, .{}).format(writer);
+            if (c.truncated.len > 0) {
+                try writer.writeAll(",\"truncated\":");
+                try std.json.fmt(c.truncated, .{}).format(writer);
+            }
             try writer.writeAll("}");
         },
         .workbook => |wb| {
@@ -164,9 +176,18 @@ fn dumpJson(decoded: Decoded, writer: *std.Io.Writer) !void {
                 try std.json.fmt(s.data.headers, .{}).format(writer);
                 try writer.writeAll(",\"rows\":");
                 try std.json.fmt(s.data.rows, .{}).format(writer);
+                if (s.data.truncated.len > 0) {
+                    try writer.writeAll(",\"truncated\":");
+                    try std.json.fmt(s.data.truncated, .{}).format(writer);
+                }
                 try writer.writeAll("}");
             }
-            try writer.writeAll("]}");
+            try writer.writeAll("]");
+            if (wb.truncated.len > 0) {
+                try writer.writeAll(",\"truncated\":");
+                try std.json.fmt(wb.truncated, .{}).format(writer);
+            }
+            try writer.writeAll("}");
         },
         .mesh => |m| {
             try writer.writeAll("{\"type\":\"mesh\",\"name\":");

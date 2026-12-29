@@ -176,7 +176,7 @@ pub fn build(state: *GuiAppState) void {
             } else {
                 card.add("Tipo", "Testo", .{});
             }
-            addLines(card, t);
+            addLines(card, t.content);
         },
         .err => card.add("Tipo", "Non leggibile", .{}),
     }

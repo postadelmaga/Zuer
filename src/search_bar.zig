@@ -1000,7 +1000,7 @@ pub fn startSearchLocked(state: *GuiAppState, policy: ActivePolicy) void {
     }
 
     const src: JobSource = switch (state.shared.decoded) {
-        .text => |t| .{ .text_full = t },
+        .text => |t| .{ .text_full = t.content },
         .markdown => |m| .{ .markdown = m.content },
         .csv => |c| .{ .table = c },
         .workbook => |w| .{ .table = w.activeCsv() },
@@ -1021,7 +1021,7 @@ fn startTailSearchLocked(state: *GuiAppState) void {
     const prev_last_end: u32 = if (existing.len > 0) existing[existing.len - 1].end else 0;
     const src: JobSource = .{
         .text_tail = .{
-            .text = state.shared.decoded.text,
+            .text = state.shared.decoded.text.content,
             .old_len = s.scanned_len,
             .prev_last_end = prev_last_end,
             .existing_count = existing.len,
@@ -1191,7 +1191,7 @@ pub fn activeMatchRectLocked(state: *const GuiAppState) ?text_render.MatchRect {
         .none => return null,
         .text => |ms| {
             if (s.active >= ms.len or state.shared.decoded != .text) return null;
-            return text_render.textMatchRect(dl, state.shared.decoded.text, ms[s.active]);
+            return text_render.textMatchRect(dl, state.shared.decoded.text.content, ms[s.active]);
         },
         .markdown => |ms| {
             if (s.active >= ms.len) return null;

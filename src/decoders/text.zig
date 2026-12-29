@@ -163,7 +163,7 @@ pub fn decode(bytes: []const u8, allocator: std.mem.Allocator) Decoded {
 
     // Se è già pulito (senza ANSI, senza controlli non stampabili, UTF-8 valido), ritorna senza allocare
     if (!needsSanitization(bytes)) {
-        return .{ .text = bytes };
+        return .{ .text = .{ .content = bytes } };
     }
 
     // Altrimenti sanifica in UTF-8 (rimuove ANSI/controlli, converte ISO-8859-1/non-UTF8 in UTF-8)
@@ -173,7 +173,7 @@ pub fn decode(bytes: []const u8, allocator: std.mem.Allocator) Decoded {
     };
 
     allocator.free(bytes);
-    return .{ .text = sanitized };
+    return .{ .text = .{ .content = sanitized } };
 }
 
 pub const plugin_name = "text";

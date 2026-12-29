@@ -39,7 +39,7 @@ fn decodeTextutil(path: []const u8, allocator: std.mem.Allocator) Decoded {
         run.deinit(allocator);
         return errMsg(allocator, "Documento non convertibile da textutil (danneggiato, cifrato o formato non riconosciuto)", .{});
     }
-    return .{ .text = run.stdout };
+    return .{ .text = .{ .content = run.stdout } };
 }
 
 /// Foglio richiesto dal frammento `#sheet=N` del percorso (N 1-based), via `DocTarget`.
@@ -77,25 +77,30 @@ pub fn decode(bytes: []const u8, filename: []const u8, want_sheet: ?usize, alloc
     defer out.deinit();
     const w = &out.writer;
 
-    const result = extract(bytes, entries, filename, allocator, w);
+    var trunc_reason: []const u8 = &.{};
+    errdefer if (trunc_reason.len > 0) allocator.free(trunc_reason);
+    const result = extract(bytes, entries, filename, allocator, w, &trunc_reason);
     if (result) {
         const text = out.toOwnedSlice() catch {
+            if (trunc_reason.len > 0) allocator.free(trunc_reason);
             const msg = allocator.dupe(u8, "Memoria esaurita durante l'estrazione.") catch "";
             return .{ .err = msg };
         };
         if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
             allocator.free(text);
+            if (trunc_reason.len > 0) allocator.free(trunc_reason);
             const msg = allocator.dupe(u8, "Il documento non contiene testo estraibile.") catch "";
             return .{ .err = msg };
         }
-        return .{ .text = text };
+        return .{ .text = .{ .content = text, .truncated = trunc_reason } };
     } else |err| {
+        if (trunc_reason.len > 0) allocator.free(trunc_reason);
         const msg = std.fmt.allocPrint(allocator, "Impossibile estrarre il documento: {s}", .{@errorName(err)}) catch "";
         return .{ .err = msg };
     }
 }
 
-fn extract(bytes: []const u8, entries: []const ZipEntry, filename: []const u8, allocator: std.mem.Allocator, w: *std.Io.Writer) !void {
+fn extract(bytes: []const u8, entries: []const ZipEntry, filename: []const u8, allocator: std.mem.Allocator, w: *std.Io.Writer, trunc_out: *[]const u8) !void {
     if (hasExtension(filename, ".docx")) {
         const xml = try readZipEntry(bytes, entries, "word/document.xml", allocator);
         defer allocator.free(xml);
@@ -124,8 +129,10 @@ fn extract(bytes: []const u8, entries: []const ZipEntry, filename: []const u8, a
         if (slide > max_pptx_slides) {
             var name_buf: [48]u8 = undefined;
             const next_name = try std.fmt.bufPrint(&name_buf, "ppt/slides/slide{d}.xml", .{max_pptx_slides + 1});
-            if (findEntry(entries, next_name) != null)
+            if (findEntry(entries, next_name) != null) {
                 try w.print("— (oltre la slide {d}: contenuto non estratto) —\n", .{max_pptx_slides});
+                trunc_out.* = try std.fmt.allocPrint(allocator, "presentazione troncata a {d} slide", .{max_pptx_slides});
+            }
         }
     } else {
         // odt / odp
@@ -391,8 +398,9 @@ const RowsBuilder = struct {
     }
 
     /// Consuma le righe accumulate in un `CsvData` con `backing` posseduto
-    /// (prima riga = intestazioni).
-    fn toCsv(self: *RowsBuilder, allocator: std.mem.Allocator) Decoded {
+    /// (prima riga = intestazioni). `trunc_reason` (se non null) viene copiato
+    /// nel campo strutturato `CsvData.truncated`.
+    fn toCsv(self: *RowsBuilder, allocator: std.mem.Allocator, trunc_reason: ?[]const u8) Decoded {
         if (self.rows.items.len == 0) {
             self.deinitAll(allocator);
             const msg = allocator.dupe(u8, "Foglio di calcolo vuoto.") catch "";
@@ -434,8 +442,12 @@ const RowsBuilder = struct {
             final_rows[ri] = row;
             built += 1;
         }
+        const trunc_owned: []const u8 = if (trunc_reason) |r|
+            (allocator.dupe(u8, r) catch "")
+        else
+            &.{};
         self.deinitAll(allocator);
-        return .{ .csv = .{ .headers = headers, .rows = final_rows, .backing = backing } };
+        return .{ .csv = .{ .headers = headers, .rows = final_rows, .backing = backing, .truncated = trunc_owned } };
     }
 
     /// Aggiunge come riga gli span accumulati in `cells`, che resta vuota. Se
@@ -762,7 +774,8 @@ fn decodeXlsx(bytes: []const u8, entries: []const ZipEntry, want_sheet: ?usize, 
         }
         refs.deinit(allocator);
     }
-    readSheetRefs(bytes, entries, allocator, &refs);
+    var sheets_truncated = false;
+    readSheetRefs(bytes, entries, allocator, &refs, &sheets_truncated);
 
     // Elenco dei fogli SENZA decomprimerne nessuno: nomi e target sono presi in
     // prestito da `refs` (percorso standard) o dai nomi di entry dentro `bytes`
@@ -771,12 +784,15 @@ fn decodeXlsx(bytes: []const u8, entries: []const ZipEntry, want_sheet: ?usize, 
     defer slots.deinit(allocator);
 
     for (refs.items) |r| {
-        if (slots.items.len >= max_sheets) break;
         const target = r.target orelse continue;
         // Un foglio dichiarato ma con entry assente nell'archivio non è
         // apribile: si salta subito, così gli indici delle linguette
         // corrispondono sempre a fogli davvero leggibili.
         if (findEntry(entries, target) == null) continue;
+        if (slots.items.len >= max_sheets) {
+            sheets_truncated = true;
+            break;
+        }
         slots.append(allocator, .{ .name = r.name, .target = target }) catch break;
     }
 
@@ -791,6 +807,12 @@ fn decodeXlsx(bytes: []const u8, entries: []const ZipEntry, want_sheet: ?usize, 
             const nm: ?[]const u8 = if (idx - 1 < refs.items.len) refs.items[idx - 1].name else null;
             // `e.name` punta dentro `bytes`, non dentro `name_buf`: sopravvive al giro di loop.
             slots.append(allocator, .{ .name = nm, .target = e.name }) catch break;
+        }
+        if (slots.items.len >= max_sheets) {
+            var name_buf: [64]u8 = undefined;
+            if (std.fmt.bufPrint(&name_buf, "xl/worksheets/sheet{d}.xml", .{max_sheets + 1})) |extra| {
+                if (findEntry(entries, extra) != null) sheets_truncated = true;
+            } else |_| {}
         }
     }
 
@@ -864,10 +886,14 @@ fn decodeXlsx(bytes: []const u8, entries: []const ZipEntry, want_sheet: ?usize, 
     const owned = sheets.toOwnedSlice(allocator) catch {
         return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
     };
+    const wb_trunc: []const u8 = if (sheets_truncated)
+        (std.fmt.allocPrint(allocator, "troncato a {d} fogli", .{max_sheets}) catch "")
+    else
+        &.{};
     handed_over = true;
     // `active` è già clampato a `slots`; un `break` per memoria esaurita può aver
     // reso `sheets` più corto, quindi si riclampa.
-    return .{ .workbook = .{ .sheets = owned, .active = @min(active, owned.len - 1) } };
+    return .{ .workbook = .{ .sheets = owned, .active = @min(active, owned.len - 1), .truncated = wb_trunc } };
 }
 
 /// Riferimento a un foglio, nell'ordine in cui compare in `xl/workbook.xml`.
@@ -881,7 +907,7 @@ const SheetRef = struct {
 /// e risolve ogni `r:id` nell'entry ZIP corrispondente tramite
 /// `xl/_rels/workbook.xml.rels`. Fallimento non fatale: senza rels i target
 /// restano null e il chiamante ricade sull'enumerazione legacy sheetN.xml.
-fn readSheetRefs(bytes: []const u8, entries: []const ZipEntry, allocator: std.mem.Allocator, out: *std.ArrayList(SheetRef)) void {
+fn readSheetRefs(bytes: []const u8, entries: []const ZipEntry, allocator: std.mem.Allocator, out: *std.ArrayList(SheetRef), truncated: *bool) void {
     const wb = readZipEntry(bytes, entries, "xl/workbook.xml", allocator) catch return;
     defer allocator.free(wb);
 
@@ -891,7 +917,10 @@ fn readSheetRefs(bytes: []const u8, entries: []const ZipEntry, allocator: std.me
     var pos: usize = 0;
     // findTag("sheet") non matcha `<sheets>` (il carattere dopo "sheet" è 's').
     while (findTag(wb, pos, "sheet")) |at| {
-        if (out.items.len >= max_sheets) break;
+        if (out.items.len >= max_sheets) {
+            truncated.* = true;
+            break;
+        }
         const open_end = std.mem.indexOfScalarPos(u8, wb, at, '>') orelse break;
         const tag = wb[at..open_end];
 
@@ -981,9 +1010,17 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
     var scratch: std.Io.Writer.Allocating = .init(allocator);
     defer scratch.deinit();
 
+    var trunc_reason: ?[]const u8 = null;
     var pos: usize = 0;
     while (ns.tag(sheet_xml, pos, "row")) |r_at| {
-        if (builder.rows.items.len >= max_sheet_rows or budget.cellsExhausted()) break;
+        if (budget.cellsExhausted()) {
+            trunc_reason = trunc_reason orelse "budget celle esaurito";
+            break;
+        }
+        if (builder.rows.items.len >= max_sheet_rows) {
+            trunc_reason = trunc_reason orelse "foglio troncato a 100000 righe";
+            break;
+        }
         const open_end = std.mem.indexOfScalarPos(u8, sheet_xml, r_at, '>') orelse break;
         if (sheet_xml[open_end - 1] == '/') {
             // riga vuota auto-chiusa
@@ -999,7 +1036,10 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
 
         var cpos: usize = 0;
         while (ns.tag(inner, cpos, "c")) |c_at| {
-            if (cells.items.len >= max_sheet_cols) break;
+            if (cells.items.len >= max_sheet_cols) {
+                trunc_reason = trunc_reason orelse "foglio troncato a 1024 colonne";
+                break;
+            }
             const c_open_end = std.mem.indexOfScalarPos(u8, inner, c_at, '>') orelse break;
             const open_tag = inner[c_at..c_open_end];
             const self_closing = inner[c_open_end - 1] == '/';
@@ -1008,13 +1048,20 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
                 colFromRef(ref) orelse cells.items.len
             else
                 cells.items.len;
+            if (col >= max_sheet_cols) {
+                trunc_reason = trunc_reason orelse "foglio troncato a 1024 colonne";
+                break;
+            }
 
             // celle mancanti tra l'ultima e questa → vuote (span 0, nessuna allocazione)
             while (cells.items.len < @min(col, max_sheet_cols)) {
                 if (!budget.takeCell(0)) break;
                 cells.append(allocator, .{ .off = 0, .len = 0 }) catch break;
             }
-            if (budget.cellsExhausted()) break;
+            if (budget.cellsExhausted()) {
+                trunc_reason = trunc_reason orelse "budget celle esaurito";
+                break;
+            }
 
             var span: Span = .{ .off = 0, .len = 0 };
             if (!self_closing) {
@@ -1061,15 +1108,19 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
 
             // Il budget conta la cella col suo testo: una stringa condivisa enorme
             // ripetuta in ogni cella è l'amplificazione che deve fermare.
-            if (!budget.takeCell(span.len)) break;
+            if (!budget.takeCell(span.len)) {
+                trunc_reason = trunc_reason orelse "budget celle esaurito";
+                break;
+            }
             cells.append(allocator, span) catch break;
         }
+        if (budget.cellsExhausted()) trunc_reason = trunc_reason orelse "budget celle esaurito";
 
         if (!builder.pushRow(allocator, &cells)) break;
         pos = r_close[1];
     }
 
-    return builder.toCsv(allocator);
+    return builder.toCsv(allocator, trunc_reason);
 }
 
 /// Popola `out` con le stringhe condivise: ogni <si> concatena i suoi <t>.
@@ -1113,9 +1164,21 @@ fn parseOdsTable(content: []const u8, allocator: std.mem.Allocator) Decoded {
     var scratch: std.Io.Writer.Allocating = .init(allocator);
     defer scratch.deinit();
 
+    var trunc_reason: ?[]const u8 = null;
+    if (table_end < content.len and findTag(content, table_end + "</table:table>".len, "table:table") != null) {
+        trunc_reason = "mostrato solo il primo foglio";
+    }
+
     var pos: usize = 0;
     while (findTag(table, pos, "table:table-row")) |r_at| {
-        if (builder.rows.items.len >= max_sheet_rows or budget.cellsExhausted()) break;
+        if (budget.cellsExhausted()) {
+            trunc_reason = trunc_reason orelse "budget celle esaurito";
+            break;
+        }
+        if (builder.rows.items.len >= max_sheet_rows) {
+            trunc_reason = trunc_reason orelse "foglio troncato a 100000 righe";
+            break;
+        }
         const open_end = std.mem.indexOfScalarPos(u8, table, r_at, '>') orelse break;
         if (table[open_end - 1] == '/') {
             pos = open_end + 1;
@@ -1130,7 +1193,10 @@ fn parseOdsTable(content: []const u8, allocator: std.mem.Allocator) Decoded {
         var cpos: usize = 0;
         while (nextOdsCell(inner, cpos, &scratch)) |cell| {
             cpos = cell.next_pos;
-            if (cells.items.len >= max_sheet_cols) break;
+            if (cells.items.len >= max_sheet_cols) {
+                if (cell.text.len > 0) trunc_reason = trunc_reason orelse "foglio troncato a 1024 colonne";
+                break;
+            }
 
             // LibreOffice riempie la riga fino a 16k colonne con un'unica
             // cella vuota ripetuta: le ripetizioni vuote oltre poche unità
@@ -1140,17 +1206,28 @@ fn parseOdsTable(content: []const u8, allocator: std.mem.Allocator) Decoded {
                 repeat = std.fmt.parseInt(usize, rep, 10) catch 1;
             }
             if (cell.text.len == 0 and repeat > 8) repeat = 1;
-            repeat = @min(repeat, max_sheet_cols - cells.items.len);
+            const room = max_sheet_cols - cells.items.len;
+            if (cell.text.len > 0 and repeat > room) {
+                trunc_reason = trunc_reason orelse "foglio troncato a 1024 colonne";
+            }
+            repeat = @min(repeat, room);
             if (repeat == 0) continue;
 
-            if (!budget.fits(cell.text.len)) break;
+            if (!budget.fits(cell.text.len)) {
+                trunc_reason = trunc_reason orelse "budget celle esaurito";
+                break;
+            }
             const span = builder.appendBytes(allocator, cell.text) catch break;
             var r: usize = 0;
             while (r < repeat) : (r += 1) {
-                if (!budget.takeCell(span.len)) break;
+                if (!budget.takeCell(span.len)) {
+                    trunc_reason = trunc_reason orelse "budget celle esaurito";
+                    break;
+                }
                 cells.append(allocator, span) catch break;
             }
         }
+        if (budget.cellsExhausted()) trunc_reason = trunc_reason orelse "budget celle esaurito";
 
         // Le celle vuote in coda non portano informazione
         while (cells.items.len > 0 and cells.items[cells.items.len - 1].len == 0) {
@@ -1161,7 +1238,7 @@ fn parseOdsTable(content: []const u8, allocator: std.mem.Allocator) Decoded {
         pos = r_end + "</table:table-row>".len;
     }
 
-    return builder.toCsv(allocator);
+    return builder.toCsv(allocator, trunc_reason);
 }
 
 const OdsCell = struct {
@@ -1334,4 +1411,20 @@ test "ods: le celle oltre il tetto di colonne non restano allocate" {
     try std.testing.expectEqual(@as(usize, max_sheet_cols), d.csv.headers.len);
     try std.testing.expectEqual(@as(usize, 1), d.csv.rows.len);
     try std.testing.expectEqualStrings("r1c1023", d.csv.rows[0][max_sheet_cols - 1]);
+    try std.testing.expect(d.truncationReason().len > 0);
+}
+
+test "ods integro con padding vuoto LibreOffice non segnala troncamento" {
+    const a = std.testing.allocator;
+    budget = .{};
+    const xml =
+        "<office:document-content><table:table table:name=\"F\">" ++
+        "<table:table-row><table:table-cell><text:p>A</text:p></table:table-cell>" ++
+        "<table:table-cell table:number-columns-repeated=\"16383\"/></table:table-row>" ++
+        "<table:table-row><table:table-cell><text:p>1</text:p></table:table-cell></table:table-row>" ++
+        "</table:table></office:document-content>";
+    var d = parseOdsTable(xml, a);
+    defer d.deinit(a);
+    try std.testing.expect(d == .csv);
+    try std.testing.expectEqualStrings("", d.truncationReason());
 }
