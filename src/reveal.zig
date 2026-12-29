@@ -67,27 +67,30 @@ pub fn windowsExplorerCmdAlloc(gpa: std.mem.Allocator, abs_path: []const u8) ![]
     return out.toOwnedSlice(gpa);
 }
 
+/// Percorso assoluto di `clean`, posseduto dal chiamante: quello reale se il file
+/// c'è, altrimenti unito alla cartella corrente. Sempre una copia semplice `[]u8`:
+/// `realPathFileAlloc` ne rende una con sentinella, che liberata come `[]u8` ha la
+/// lunghezza sbagliata e fa cadere il programma.
+fn absPathAlloc(io: std.Io, gpa: std.mem.Allocator, clean: []const u8) ![]u8 {
+    if (std.Io.Dir.cwd().realPathFileAlloc(io, clean, gpa)) |real| {
+        defer gpa.free(real);
+        return gpa.dupe(u8, real);
+    } else |_| {}
+    if (std.fs.path.isAbsolute(clean)) return gpa.dupe(u8, clean);
+    const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    return std.fs.path.join(gpa, &.{ cwd, clean });
+}
+
 /// Mostra il file `raw_path` nel file manager di sistema (bloccante: chiamare
 /// da un thread separato, mai dal thread finestra). Ritorna `true` se il comando
 /// o la chiamata D-Bus è partita.
 pub fn revealFile(io: std.Io, gpa: std.mem.Allocator, raw_path: []const u8) bool {
     const clean = targetPathForReveal(raw_path) orelse return false;
 
-    // Risolvi a percorso assoluto (necessario per file:// URI e open -R / explorer).
-    var abs_owned: ?[]u8 = null;
-    defer if (abs_owned) |a| gpa.free(a);
-    const abs_path: []const u8 = blk: {
-        if (std.Io.Dir.cwd().realPathFileAlloc(io, clean, gpa)) |rp| {
-            abs_owned = rp;
-            break :blk rp;
-        } else |_| {}
-        if (std.fs.path.isAbsolute(clean)) break :blk clean;
-        const cwd = std.Io.Dir.cwd().realPathFileAlloc(io, ".", gpa) catch break :blk clean;
-        defer gpa.free(cwd);
-        const joined = std.fs.path.join(gpa, &.{ cwd, clean }) catch break :blk clean;
-        abs_owned = joined;
-        break :blk joined;
-    };
+    // Percorso assoluto: serve all'URI file://, a `open -R` e a explorer.
+    const abs_path = absPathAlloc(io, gpa, clean) catch return false;
+    defer gpa.free(abs_path);
 
     return switch (builtin.os.tag) {
         .linux => blk: {
@@ -185,4 +188,25 @@ test "windowsExplorerCmdAlloc: quoting /select con spazi, virgole, accenti e rif
     defer gpa.free(cmd);
     try testing.expectEqualStrings("explorer.exe /select,\"C:\\Users\\caffè, #1\\foto 2.png\"", cmd);
     try testing.expectError(error.InvalidPath, windowsExplorerCmdAlloc(gpa, "C:\\bad\"name.txt"));
+}
+
+test "absPathAlloc: file esistente, mancante e già assoluto si liberano come []u8" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "x" });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const file = try std.fs.path.join(gpa, &.{ dir, "a.txt" });
+    defer gpa.free(file);
+
+    const real = try absPathAlloc(io, gpa, file);
+    defer gpa.free(real);
+    try testing.expectEqualStrings(file, real);
+
+    const missing = try absPathAlloc(io, gpa, "manca-davvero.txt");
+    defer gpa.free(missing);
+    try testing.expect(std.fs.path.isAbsolute(missing));
+    try testing.expect(std.mem.endsWith(u8, missing, "manca-davvero.txt"));
 }
