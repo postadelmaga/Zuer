@@ -780,14 +780,12 @@ pub fn handleMouse(state: *GuiAppState, event: zrame.MouseEvent) bool {
             return true;
         },
         .release => {
+            // Consuma il rilascio SOLO se la pressione era iniziata sulla barra:
+            // un trascinamento iniziato altrove (scrollbar, selezione testo) che
+            // termina sopra la barra deve arrivare a `input.zig` per rilasciarsi.
             if (s.dragging) {
                 s.dragging = false;
                 s.drag_in_field = false;
-                return true;
-            }
-            // Rilascio sopra la barra senza selezione documento in corso: non
-            // lasciare che `input.zig` annulli la selezione esistente del documento.
-            if (s.last_rect.hit(state.last_x, state.last_y) and !state.shared.sel_selecting and !state.dragging) {
                 return true;
             }
             return false;
