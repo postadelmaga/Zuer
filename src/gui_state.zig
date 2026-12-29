@@ -232,6 +232,22 @@ pub const GuiAppState = struct {
         /// Vero se `static_rgba` proviene da un'immagine con pixel trasparenti
         /// (`ImageData.has_alpha`): abilita la composizione su sfondo e il tasto `v`.
         static_has_alpha: bool = false,
+        /// Nitidezza allo zoom profondo (#73): dimensioni originali dell'immagine
+        /// (0 se non ridotta oltre 4096 px), copia del buffer base conservata SOLO
+        /// mentre è attivo un buffer hi-res (`hires_active`) per liberare la RAM
+        /// tornando indietro senza ridecodificare, livello corrente (DPI o max_dim)
+        /// e contatore di generazione per annullare i job al cambio file/pagina.
+        orig_w: u32 = 0,
+        orig_h: u32 = 0,
+        base_rgba: []align(4) u8 = &.{},
+        base_w: u32 = 0,
+        base_h: u32 = 0,
+        hires_active: bool = false,
+        hires_level: u32 = 0,
+        hires_gen: u64 = 0,
+        hires_inflight: bool = false,
+        hires_debounce_s: f32 = 0,
+        hires_last_zoom: f32 = 1.0,
         /// Immagine animata attiva (GIF/WebP/APNG, #72): `Spazio` mette in pausa,
         /// `anim_frame` conta i fotogrammi mostrati. Zero lavoro sulle immagini ferme.
         anim_active: bool = false,

@@ -75,6 +75,9 @@ const coarse_scale = "1024";
 /// un PDF ostile con un MediaBox assurdo non deve poter chiedere allocazioni
 /// senza fondo, né via pdftoppm né via un file di cache manomesso.
 const max_page_bytes: usize = 350 * 1024 * 1024;
+/// Tetto di memoria dichiarato per il ri-render ad alta risoluzione allo zoom
+/// profondo (#73): 128 MiB RGBA (~32 MP). Non scrive mai nella cache su disco.
+const hires_max_bytes: usize = 128 * 1024 * 1024;
 
 pub fn decode(path: []const u8, io: std.Io, filename: []const u8, allocator: std.mem.Allocator) Decoded {
     return decodeTier(path, io, filename, allocator, false);
@@ -427,6 +430,42 @@ const Page = struct {
     from_cache: bool = false,
 };
 
+/// Rende `page` senza leggere né scrivere la cache su disco, con tetto di byte
+/// esplicito (`byte_cap`): usato dal ri-render ad alta risoluzione allo zoom (#73).
+fn renderPageDirect(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, flag: []const u8, value: []const u8, page: usize, byte_cap: usize) !Page {
+    switch (engine) {
+        .coregraphics, .pdfium => {
+            const m = if (engine == .pdfium) pf else cg;
+            const v = std.fmt.parseInt(u32, value, 10) catch return error.BadScale;
+            const sc: m.Scale = if (std.mem.eql(u8, flag, "-r")) .{ .dpi = v } else .{ .fit = v };
+            const r = try m.render(gpa, abs_path, stamp, page, sc, 20000, byte_cap);
+            return .{ .width = r.width, .height = r.height, .pixels = r.pixels };
+        },
+        .poppler => {
+            const v = std.fmt.parseInt(u32, value, 10) catch return error.BadScale;
+            const sc: pop_inproc.Scale = if (std.mem.eql(u8, flag, "-r")) .{ .dpi = v } else .{ .fit = v };
+            if (pop_inproc.render(gpa, abs_path, stamp, page, sc, 20000, byte_cap)) |r| {
+                return .{
+                    .width = r.width,
+                    .height = r.height,
+                    .pixels = r.pixels,
+                    .pages = std.math.cast(u32, r.total_pages) orelse std.math.maxInt(u32),
+                };
+            } else |e| switch (e) {
+                error.PdfEncrypted, error.PdfPageTooLarge, error.NoPagesRendered => return e,
+                else => {
+                    const p = try renderPoppler(gpa, abs_path, flag, value, page);
+                    if (p.pixels.len > byte_cap) {
+                        gpa.free(p.pixels);
+                        return error.PdfPageTooLarge;
+                    }
+                    return p;
+                },
+            }
+        },
+    }
+}
+
 /// Rende `page` (o la ripesca dalla cache su disco). `flag`/`value` sono
 /// SEMPRE letterali del plugin o il DPI già validato a monte: nessun argomento
 /// arbitrario può raggiungere pdftoppm.
@@ -436,31 +475,7 @@ fn renderPage(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, key: u
     if (stamp.valid) {
         if (cacheRead(gpa, key)) |cached| return cached;
     }
-    switch (engine) {
-        .coregraphics, .pdfium => {
-            const m = if (engine == .pdfium) pf else cg;
-            const v = std.fmt.parseInt(u32, value, 10) catch return error.BadScale;
-            const sc: m.Scale = if (std.mem.eql(u8, flag, "-r")) .{ .dpi = v } else .{ .fit = v };
-            const r = try m.render(gpa, abs_path, stamp, page, sc, 20000, max_page_bytes);
-            return .{ .width = r.width, .height = r.height, .pixels = r.pixels };
-        },
-        .poppler => {
-            const v = std.fmt.parseInt(u32, value, 10) catch return error.BadScale;
-            const sc: pop_inproc.Scale = if (std.mem.eql(u8, flag, "-r")) .{ .dpi = v } else .{ .fit = v };
-            if (pop_inproc.render(gpa, abs_path, stamp, page, sc, 20000, max_page_bytes)) |r| {
-                return .{
-                    .width = r.width,
-                    .height = r.height,
-                    .pixels = r.pixels,
-                    .pages = std.math.cast(u32, r.total_pages) orelse std.math.maxInt(u32),
-                };
-            } else |e| switch (e) {
-                error.PdfEncrypted, error.PdfPageTooLarge, error.NoPagesRendered => return e,
-                // Libreria assente o PDF gestito meglio dal CLI: ripiega su pdftoppm.
-                else => return renderPoppler(gpa, abs_path, flag, value, page),
-            }
-        },
-    }
+    return renderPageDirect(gpa, abs_path, stamp, flag, value, page, max_page_bytes);
 }
 
 /// pdftoppm in un PPM temporaneo (solo Linux: mkdtemp, opendir).
@@ -780,6 +795,53 @@ pub fn pluginPdfSearchPage(
             @errorName(err);
         break :blk .{ .err = decoder.pluginError(allocator, "Errore ricerca PDF: {s}", .{hint}).err };
     };
+}
+
+/// Ri-render ad alta risoluzione allo zoom profondo (#73): `target_dpi`
+/// clampato in `[200, 600]`, tetto RAM 128 MiB, senza toccare la cache su disco.
+pub fn pluginDecodeHiRes(req: decoder.PluginRequest, target_dpi: u32) decoder.Decoded {
+    defer req.allocator.free(req.content);
+    const target = decoder.DocTarget.parse(req.path);
+    const clean_path = target.path;
+    const page_num: usize = target.pageNumber();
+    const clean_filename = std.fs.path.basename(clean_path);
+
+    const abs_path = absPath(req.allocator, clean_path) catch |err|
+        return decoder.pluginError(req.allocator, "Errore PDF hi-res: {s}", .{@errorName(err)});
+    defer req.allocator.free(abs_path);
+    const stamp = fileStamp(abs_path);
+    const fkey = fileKey(abs_path, stamp);
+    var page: usize = if (page_num < 1) 1 else page_num;
+    const known_pages = pageCountLookup(fkey) orelse 0;
+    if (known_pages != 0 and page > known_pages) page = known_pages;
+
+    var dpi: u32 = std.math.clamp(target_dpi, 200, 600);
+    while (dpi >= 200) {
+        var dpi_buf: [16]u8 = undefined;
+        const dpi_str = std.fmt.bufPrint(&dpi_buf, "{d}", .{dpi}) catch return decoder.pluginError(req.allocator, "DPI non valido", .{});
+        if (renderPageDirect(req.allocator, abs_path, stamp, "-r", dpi_str, page, hires_max_bytes)) |p| {
+            errdefer req.allocator.free(p.pixels);
+            const total = if (known_pages > 0) known_pages else p.pages;
+            const name = std.fmt.allocPrint(req.allocator, "{s} (pagina {d} di {d})", .{ clean_filename, page, total }) catch {
+                req.allocator.free(p.pixels);
+                return .{ .err = "" };
+            };
+            return .{ .image = .{
+                .width = p.width,
+                .height = p.height,
+                .pixels = p.pixels,
+                .name = name,
+                .total_pages = std.math.cast(u32, total) orelse std.math.maxInt(u32),
+            } };
+        } else |err| {
+            if (err == error.PdfPageTooLarge and dpi > 250) {
+                dpi = @max(200, dpi - 100);
+                continue;
+            }
+            return decoder.pluginError(req.allocator, "Errore PDF hi-res: {s}", .{@errorName(err)});
+        }
+    }
+    return decoder.pluginError(req.allocator, "Pagina PDF troppo grande per il limite hi-res (128 MiB)", .{});
 }
 
 comptime {

@@ -294,6 +294,17 @@ gif_anim = bytearray(b"GIF89a" + bytes([
 ]))
 with open(os.path.join(root, "anim.gif"), "wb") as f:
     f.write(gif_anim)
+
+# PNG 4200x640 (> 4096 px su un lato, 2.7 MP -> veloce anche in Debug) per #73
+row_big = bytes([0]) + (bytes([40, 130, 210, 255]) * 4200)
+ihdr_4200 = struct.pack(">IIBBBBB", 4200, 640, 8, 6, 0, 0, 0)
+co = zlib.compressobj(1)
+idat_4200 = bytearray()
+for _ in range(640):
+    idat_4200.extend(co.compress(row_big))
+idat_4200.extend(co.flush())
+with open(os.path.join(root, "big4200.png"), "wb") as f:
+    f.write(b"\x89PNG\r\n\x1a\n" + chunk_raw(b"IHDR", ihdr_4200) + chunk_raw(b"IDAT", bytes(idat_4200)) + chunk_raw(b"IEND", b""))
 PY
 
 # ── 4. Avvia dbus-daemon isolato + mock FileManager1 ─────────────────────────
@@ -1020,6 +1031,67 @@ case_animated_image() {
     return 0
 }
 
+# 11. Nitidezza allo zoom profondo (#73): PDF sale di DPI e torna al base; Ctrl+C su >4096 copia piena risoluzione
+case_hires_zoom_and_copy() {
+    # Parte A: PDF 1700x2200 -> zoom profondo -> hi-res (>= 3000 px) senza spostare pan -> '0' torna a 1700x2200
+    start_app hires_pdf "$WORK/fixtures/pdf60.pdf" || return 1
+    wait_state 'load=0 file=pdf60\.pdf .*page=1/60 .*static=1700x2200 ' 5000 || return 1
+    local i
+    for i in $(seq 1 18); do
+        kb "k 13" # '=' -> zoom in (1.1^18 ≈ 5.56x)
+    done
+    wait_state 'zoom=([4-9]|[1-9][0-9])\.' 4000 || { echo "    zoom profondo su PDF non raggiunto" >&2; return 1; }
+    wait_state 'pan=0,0 .*static=(3[0-9]{3}|[4-9][0-9]{3})x' 8000 || {
+        echo "    ri-render hi-res PDF non scattato o pan spostato" >&2
+        return 1
+    }
+    # Torna a vista adattata ('0', evdev 11): deve rilasciare la RAM hi-res e tornare a 1700x2200
+    kb "k 11"
+    wait_state 'zoom=1\.00 .*static=1700x2200 ' 4000 || {
+        echo "    allo zoom-out il PDF non è tornato alla risoluzione base 1700x2200" >&2
+        return 1
+    }
+    finish_app 2 || return 1
+
+    # Parte B: immagine 4200x640 (> 4096 px) -> apertura ridotta a 4096x624 -> Ctrl+C + Esc copia 4200x640 pieno!
+    start_app hires_copy "$WORK/fixtures/big4200.png" || return 1
+    wait_state 'load=0 file=big4200\.png .*static=4096x62[345] ' 6000 || {
+        echo "    big4200.png non aperta ridotta a 4096x624" >&2
+        return 1
+    }
+    ctrl_key 46 # Ctrl+C (avvia copia full-res 4200x640)
+    sleep 0.05
+    kb "k 1"    # Esc subito: waitCopies deve attendere la copia piena!
+    local rc=0
+    for _ in $(seq 1 120); do
+        if ! kill -0 "$ZUER_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+    if kill -0 "$ZUER_PID" 2>/dev/null; then
+        echo "    zuer-gui non si è chiuso dopo Ctrl+C full-res + Esc" >&2
+        return 1
+    fi
+    wait "$ZUER_PID" || rc=$?
+    ZUER_PID=""
+    if (( rc != 0 )); then
+        echo "    rc=$rc dopo Ctrl+C full-res su big4200.png" >&2
+        return 1
+    fi
+    if grep -qiE 'panic:|Segmentation fault|reached unreachable|memory leak|error\(gpa\)' "$CUR_LOG"; then
+        echo "    panic/leak nel log di hires_copy" >&2
+        return 1
+    fi
+    local dims
+    dims="$(python3 -c 'import struct; d=open("'"$WORK"'/clip.bin","rb").read(24); assert d[:8]==b"\x89PNG\r\n\x1a\n"; print("%dx%d" % struct.unpack(">II", d[16:24]))' 2>/dev/null || true)"
+    if [[ "$dims" != "4200x640" ]]; then
+        echo "    Ctrl+C su big4200.png ha copiato '$dims' invece di '4200x640'" >&2
+        return 1
+    fi
+    return 0
+}
+
 # ── 8. Esecuzione ────────────────────────────────────────────────────────────
 echo "gui-check: avvio suite su $BIN"
 run_case "drag_release_search_bar"     case_drag_release_search_bar
@@ -1036,6 +1108,7 @@ run_case "explorer_sort_dirs_date"     case_explorer_sort_dirs_date
 run_case "workbook_sheet_switch_search" case_workbook_sheet_switch_search
 run_case "archive_bsdtar_entry"        case_archive_bsdtar_entry
 run_case "animated_image"              case_animated_image
+run_case "hires_zoom_and_copy"         case_hires_zoom_and_copy
 
 TOTAL_S=$(( $(date +%s) - START_ALL ))
 echo "gui-check: $PASS ok, $FAIL falliti (${TOTAL_S}s)"

@@ -1785,6 +1785,38 @@ fn startCopyImage(state: *GuiAppState) void {
     const w: usize = sh.static_w;
     const h: usize = sh.static_h;
     const has_alpha = sh.static_has_alpha;
+    const is_pdf = isPdfPath(sh.current_file_path);
+    const orig_w: usize = if (sh.orig_w > 0) sh.orig_w else w;
+    const orig_h: usize = if (sh.orig_h > 0) sh.orig_h else h;
+    // Immagine oltre 4096 px (ridotta in vista): copia la risoluzione piena
+    // dal file sorgente, entro il tetto di 64 megapixel (#73).
+    if (!is_pdf and !sh.anim_active and sh.source == .file and (orig_w > w or orig_h > h)) {
+        const orig_px = std.math.mul(usize, orig_w, orig_h) catch {
+            gui_state_mod.setStatusMsgLocked(state, "Immagine troppo grande per gli appunti (max 64 MP)", true, 3.5);
+            state.shared.mutex.unlock(state.io);
+            return;
+        };
+        if (orig_px > png_encode.max_copy_pixels) {
+            gui_state_mod.setStatusMsgLocked(state, "Immagine troppo grande per gli appunti (max 64 MP)", true, 3.5);
+            state.shared.mutex.unlock(state.io);
+            return;
+        }
+        const path = state.gpa.dupe(u8, sh.current_file_path) catch {
+            state.shared.mutex.unlock(state.io);
+            return;
+        };
+        const max_dim: u32 = @intCast(@max(orig_w, orig_h));
+        gui_state_mod.setStatusMsgLocked(state, "Copia a piena risoluzione…", false, 3.0);
+        state.shared.mutex.unlock(state.io);
+        clipboard.beginCopy();
+        const t = std.Thread.spawn(.{}, copyFullResImageWorker, .{ state, path, rot, max_dim }) catch {
+            clipboard.endCopy();
+            state.gpa.free(path);
+            return;
+        };
+        t.detach();
+        return;
+    }
     const pixels = std.math.mul(usize, w, h) catch {
         gui_state_mod.setStatusMsgLocked(state, "Immagine troppo grande per gli appunti (max 64 MP)", true, 3.5);
         state.shared.mutex.unlock(state.io);
@@ -1854,6 +1886,27 @@ fn copyImageSnapWorker(state: *GuiAppState, snap: []u8, w: usize, h: usize, rot:
     defer clipboard.endCopy();
     defer state.gpa.free(snap);
     encodeAndCopyRgba(state, snap, w, h, rot, has_alpha);
+}
+
+fn copyFullResImageWorker(state: *GuiAppState, req_path: []u8, rot: u2, max_dim: u32) void {
+    defer clipboard.endCopy();
+    defer state.gpa.free(req_path);
+    const gpa = state.gpa;
+    if (decoder_mod.decodeHiRes(req_path, state.io, gpa, max_dim)) |dec_val| {
+        var dec = dec_val;
+        defer dec.deinit(gpa);
+        if (dec == .image) {
+            const img = dec.image;
+            const px = std.math.mul(usize, img.width, img.height) catch 0;
+            if (px > 0 and px <= png_encode.max_copy_pixels and img.pixels.len >= px * 4) {
+                encodeAndCopyRgba(state, img.pixels[0 .. px * 4], img.width, img.height, rot, img.has_alpha);
+                return;
+            }
+        }
+    }
+    state.shared.mutex.lockUncancelable(state.io);
+    gui_state_mod.setStatusMsgLocked(state, "Impossibile decodificare a piena risoluzione", true, 3.0);
+    state.shared.mutex.unlock(state.io);
 }
 
 fn copyCoarseImageWorker(state: *GuiAppState, req_path: []u8, rot: u2) void {

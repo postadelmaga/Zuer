@@ -43,6 +43,7 @@ const print_mod = @import("print.zig");
 const file_explorer = @import("file_explorer.zig");
 const search_bar = @import("search_bar.zig");
 const hud_mod = @import("hud.zig");
+const hires_mod = @import("hires.zig");
 const unicode_path = @import("unicode_path.zig");
 const crash_log = @import("crash_log.zig");
 const crash_report = @import("crash_report.zig");
@@ -1740,10 +1741,101 @@ fn renderWorker(
             }
         }
 
+        // Nitidezza allo zoom profondo (#73): gestita per PDF e immagini > 4096 px
+        // (mai su coarse, animazioni o errori). Rilascia subito tornando indietro;
+        // al salire oltre soglia attende `hires_mod.debounce_s` prima di lanciare
+        // il job asincrono fuori da `shared.mutex`.
+        var hires_free_buf: []align(4) u8 = &.{};
+        var hires_launch: ?HiResReq = null;
+        var hires_debouncing = false;
+        if (!state.shared.is_text and !state.shared.is_mesh and !state.video.isActive() and
+            !state.shared.loading and !state.shared.decoded_is_coarse and !state.shared.anim_active and
+            state.shared.decoded == .image and state.shared.source == .file and
+            state.shared.static_w > 0 and state.shared.static_h > 0)
+        {
+            const sh = &state.shared;
+            const is_pdf = gui_state_mod.isPdfPath(sh.current_file_path);
+            const bw = if (sh.hires_active) sh.base_w else sh.static_w;
+            const bh = if (sh.hires_active) sh.base_h else sh.static_h;
+            const dims = compose.rotatedDims(bw, bh, sh.rotation);
+            const pdf_fs = win.fullscreen and is_pdf;
+            const vz = input.viewZoom(sh.zoom, pdf_fs, cur_w, cur_h, dims[0], dims[1]);
+            const dec = hires_mod.decideTarget(.{
+                .is_pdf = is_pdf,
+                .base_w = bw,
+                .base_h = bh,
+                .orig_w = sh.orig_w,
+                .orig_h = sh.orig_h,
+                .cur_w = sh.static_w,
+                .cur_h = sh.static_h,
+                .win_w = cur_w,
+                .win_h = cur_h,
+                .rotation = sh.rotation,
+                .view_zoom = vz,
+                .hires_active = sh.hires_active,
+                .hires_level = sh.hires_level,
+            });
+            switch (dec) {
+                .release_to_base => {
+                    sh.hires_gen +%= 1;
+                    sh.hires_debounce_s = 0;
+                    if (sh.hires_active and sh.base_rgba.len > 0) {
+                        hires_free_buf = sh.static_rgba;
+                        sh.static_serial +%= 1;
+                        sh.static_rgba = sh.base_rgba;
+                        sh.static_w = sh.base_w;
+                        sh.static_h = sh.base_h;
+                        sh.base_rgba = &.{};
+                        sh.base_w = 0;
+                        sh.base_h = 0;
+                        sh.hires_active = false;
+                        sh.hires_level = 0;
+                        sh.file_changed = true;
+                    }
+                },
+                .keep => {
+                    sh.hires_debounce_s = 0;
+                },
+                .upgrade => |target_param| {
+                    if (!sh.hires_inflight) {
+                        if (sh.zoom != sh.hires_last_zoom or sh.hires_debounce_s <= 0) {
+                            if (sh.zoom != sh.hires_last_zoom) {
+                                sh.hires_last_zoom = sh.zoom;
+                                sh.hires_debounce_s = hires_mod.debounce_s;
+                                hires_debouncing = true;
+                            } else if (sh.hires_debounce_s == 0) {
+                                sh.hires_debounce_s = hires_mod.debounce_s;
+                                hires_debouncing = true;
+                            }
+                        } else {
+                            sh.hires_debounce_s -= frame_dt;
+                            if (sh.hires_debounce_s > 0) {
+                                hires_debouncing = true;
+                            } else {
+                                sh.hires_debounce_s = 0;
+                                if (state.gpa.dupe(u8, sh.current_file_path)) |p_copy| {
+                                    sh.hires_gen +%= 1;
+                                    sh.hires_inflight = true;
+                                    hires_launch = .{
+                                        .path = p_copy,
+                                        .seq = sh.load_seq,
+                                        .hires_gen = sh.hires_gen,
+                                        .target_param = target_param,
+                                    };
+                                } else |_| {}
+                            }
+                        }
+                    }
+                },
+            }
+        }
+
         if (test_state_on) emitTestStateLocked(state, &last_state_buf, &last_state_len);
         const anim_running = state.shared.anim_active and !state.shared.anim_paused;
         const fx_need_kick = state.shared.fx.need_kick;
         state.shared.mutex.unlock(state.io);
+        if (hires_free_buf.len > 0) state.gpa.free(hires_free_buf);
+        if (hires_launch) |req| spawnHiResWorker(state, req);
         if (fx_need_kick) file_explorer.kickWorkers(state);
         if (retired_to_free.items.len > 0) gui_state_mod.freeRetiredDecoded(state.gpa, &retired_to_free);
 
@@ -1895,10 +1987,67 @@ fn renderWorker(
         // installato dal thread di decode viene composto entro ~16 ms invece
         // che fino a 50 ms dopo — pesa proprio sui file veloci, sotto la soglia
         // dello spinner.
-        frame_dt = @min(0.1, @as(f32, @floatCast(if (mesh_moved or text_animating or present_pulse > 0 or now_loading or anim_running)
+        frame_dt = @min(0.1, @as(f32, @floatCast(if (mesh_moved or text_animating or present_pulse > 0 or now_loading or anim_running or hires_debouncing)
             pacer_60.tick()
         else
             pacer_20.tick())));
+    }
+}
+
+const HiResReq = struct {
+    path: []u8,
+    seq: u32,
+    hires_gen: u64,
+    target_param: u32,
+};
+
+fn spawnHiResWorker(state: *GuiAppState, req: HiResReq) void {
+    const t = std.Thread.spawn(.{}, hiResWorkerMain, .{ state, req }) catch {
+        state.gpa.free(req.path);
+        state.shared.mutex.lockUncancelable(state.io);
+        if (state.shared.hires_gen == req.hires_gen) state.shared.hires_inflight = false;
+        state.shared.mutex.unlock(state.io);
+        return;
+    };
+    t.detach();
+}
+
+fn hiResWorkerMain(state: *GuiAppState, req: HiResReq) void {
+    defer state.gpa.free(req.path);
+    var res_opt = decoder_mod.decodeHiRes(req.path, state.io, state.gpa, req.target_param);
+    var to_free_rgba: []align(4) u8 = &.{};
+    defer if (to_free_rgba.len > 0) state.gpa.free(to_free_rgba);
+    defer if (res_opt) |*r| r.deinit(state.gpa);
+
+    state.shared.mutex.lockUncancelable(state.io);
+    defer state.shared.mutex.unlock(state.io);
+    const sh = &state.shared;
+    if (sh.hires_gen == req.hires_gen) sh.hires_inflight = false;
+    if (sh.load_seq != req.seq or sh.hires_gen != req.hires_gen or sh.decoded != .image) return;
+    if (res_opt) |*dec| {
+        if (dec.* == .image) {
+            const img = &dec.image;
+            const nw: u32 = @intCast(img.width);
+            const nh: u32 = @intCast(img.height);
+            if (nw > sh.static_w or nh > sh.static_h) {
+                const new_rgba: []align(4) u8 = @constCast(img.pixels);
+                img.pixels = &.{};
+                if (!sh.hires_active) {
+                    sh.base_rgba = sh.static_rgba;
+                    sh.base_w = sh.static_w;
+                    sh.base_h = sh.static_h;
+                } else {
+                    to_free_rgba = sh.static_rgba;
+                }
+                sh.static_serial +%= 1;
+                sh.static_rgba = new_rgba;
+                sh.static_w = nw;
+                sh.static_h = nh;
+                sh.hires_active = true;
+                sh.hires_level = req.target_param;
+                sh.file_changed = true;
+            }
+        }
     }
 }
 

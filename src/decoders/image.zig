@@ -360,6 +360,10 @@ fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
     // senza alcuna copia intermedia.
     const orient = exif.orientation(file_bytes);
     if (try fast.decodeJpeg(allocator, file_bytes, max_dim, max_source_pixels, orient > 1)) |raw| {
+        const ow_raw = if (raw.orig_width > 0) raw.orig_width else raw.width;
+        const oh_raw = if (raw.orig_height > 0) raw.orig_height else raw.height;
+        const ow: u32 = @intCast(if (orient >= 5) oh_raw else ow_raw);
+        const oh: u32 = @intCast(if (orient >= 5) ow_raw else oh_raw);
         if (raw.channels == 4 and orient <= 1 and raw.width <= max_dim and raw.height <= max_dim) {
             errdefer allocator.free(raw.pixels);
             return .{
@@ -368,10 +372,15 @@ fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
                 .pixels = raw.pixels,
                 .name = try allocator.dupe(u8, filename),
                 .has_alpha = false,
+                .orig_width = ow,
+                .orig_height = oh,
             };
         }
         defer allocator.free(raw.pixels);
-        return resizeToFit(raw.pixels.ptr, raw.channels, raw.has_alpha, raw.width, raw.height, orient, filename, max_dim, allocator);
+        var img = try resizeToFit(raw.pixels.ptr, raw.channels, raw.has_alpha, raw.width, raw.height, orient, filename, max_dim, allocator);
+        img.orig_width = ow;
+        img.orig_height = oh;
+        return img;
     }
     if (try fast.decodePng(allocator, file_bytes, max_dim, max_source_pixels)) |raw| {
         if (raw.channels == 4 and raw.width <= max_dim and raw.height <= max_dim) {
@@ -531,12 +540,16 @@ fn resizeToFit(src: [*]const u8, ch: usize, may_have_alpha: bool, src_w: usize, 
     errdefer allocator.free(pixels);
     const has_alpha = try fit.boxResize(allocator, src, ch, may_have_alpha, src_w, src_h, orient, dst_w, dst_h, pixels);
 
+    const orig_w: u32 = @intCast(if (orient >= 5) src_h else src_w);
+    const orig_h: u32 = @intCast(if (orient >= 5) src_w else src_h);
     return .{
         .width = out_w,
         .height = out_h,
         .pixels = pixels,
         .name = name,
         .has_alpha = has_alpha,
+        .orig_width = orig_w,
+        .orig_height = orig_h,
     };
 }
 
@@ -834,6 +847,15 @@ pub fn pluginDecode(req: decoder.PluginRequest) decoder.Decoded {
 /// miniature (explorer) che a piena risoluzione peserebbero ~64 MB l'una.
 pub fn pluginDecodeCoarse(req: decoder.PluginRequest) decoder.Decoded {
     return decodeRequest(req, true);
+}
+
+/// Ri-decode ad alta risoluzione per zoom profondo e copia PNG piena (#73):
+/// `max_dim` è il lato massimo richiesto (clampato a 16384).
+pub fn pluginDecodeHiRes(req: decoder.PluginRequest, max_dim: u32) decoder.Decoded {
+    defer req.allocator.free(req.content);
+    const filename = std.fs.path.basename(req.path);
+    const dim: usize = std.math.clamp(max_dim, 512, 16384);
+    return decodeWithMax(req.path, req.content, filename, req.allocator, dim);
 }
 
 comptime {

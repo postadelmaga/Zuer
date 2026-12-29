@@ -22,6 +22,9 @@ pub const RawPixels = struct {
     height: usize,
     channels: usize, // 3 (RGB) o 4 (RGBA)
     has_alpha: bool,
+    /// Dimensioni sorgente prima di eventuale scaling IDCT (0 = uguale a width/height).
+    orig_width: usize = 0,
+    orig_height: usize = 0,
 };
 
 // ── dlopen/dlsym (mai riferire extern fn delle librerie opzionali) ──────────
@@ -160,7 +163,15 @@ pub fn decodeJpeg(
         allocator.free(buf);
         return null;
     }
-    return .{ .pixels = buf, .width = out_w, .height = out_h, .channels = ch, .has_alpha = false };
+    return .{
+        .pixels = buf,
+        .width = out_w,
+        .height = out_h,
+        .channels = ch,
+        .has_alpha = false,
+        .orig_width = src_w,
+        .orig_height = src_h,
+    };
 }
 
 // ── libspng.so.0 ────────────────────────────────────────────────────────────

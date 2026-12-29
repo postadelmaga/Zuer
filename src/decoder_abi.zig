@@ -224,6 +224,10 @@ pub const ImageData = struct {
     /// JPEG, PDF e poster video lasciano `false` così il compositore resta sul
     /// percorso opaco veloce senza alcun costo extra.
     has_alpha: bool = false,
+    /// Dimensioni originali dell'immagine sorgente (dopo orientamento EXIF) se
+    /// ridotta oltre `max_dim` (es. > 4096 px, #73). 0 = uguale a `width`/`height`.
+    orig_width: u32 = 0,
+    orig_height: u32 = 0,
 
     pub fn deinit(self: *ImageData, allocator: std.mem.Allocator) void {
         if (self.pixels.len > 0) allocator.free(self.pixels);
@@ -406,6 +410,8 @@ pub const Decoded = union(enum) {
                             .name = SliceC.fromSlice(i.name),
                             .total_pages = i.total_pages,
                             .has_alpha = i.has_alpha,
+                            .orig_width = i.orig_width,
+                            .orig_height = i.orig_height,
                         },
                     },
                 };
@@ -742,6 +748,9 @@ pub const ImageDataC = extern struct {
     total_pages: u32 = 0,
     /// Vero se l'immagine contiene pixel con alpha < 255.
     has_alpha: bool = false,
+    /// Dimensioni originali se l'immagine è stata ridotta oltre max_dim (0 = uguale).
+    orig_width: u32 = 0,
+    orig_height: u32 = 0,
 };
 
 pub const DecodedTag = enum(u32) {
@@ -875,6 +884,8 @@ pub const DecodedC = extern struct {
                         .name = i.name.toSlice(),
                         .total_pages = i.total_pages,
                         .has_alpha = i.has_alpha,
+                        .orig_width = i.orig_width,
+                        .orig_height = i.orig_height,
                     },
                 };
             },
@@ -972,7 +983,12 @@ pub fn pluginError(allocator: std.mem.Allocator, comptime fmt: []const u8, args:
 ///     `PdfSearchRect`, `PdfSearchResultC`) per la ricerca testuale nei PDF (#70).
 /// v10: aggiunto `match_id: u32` in `PdfSearchRect` per raggruppare i rettangoli
 ///      di una stessa occorrenza multi-riga (PDFium) in un solo risultato logico.
-pub const abi_contract: u32 = 11;
+/// v11: segnale strutturato di troncamento (`truncated`) in TextData/CsvData/
+///      WorkbookData/MarkdownData/MeshData (#89).
+/// v12: `orig_width`/`orig_height` in `ImageData`/`ImageDataC` e simbolo
+///      opzionale `zuer_decode_hires` (`DecodeHiResFn`) per zoom profondo e copia
+///      PNG a piena risoluzione (#73).
+pub const abi_contract: u32 = 12;
 
 /// Versione effettiva confrontata al caricamento: `abi_contract` + versione di
 /// Zig + layout dei tipi std che attraversano il confine (`io_ptr` e
@@ -1044,6 +1060,17 @@ pub const AbiVersionFn = *const fn () callconv(.c) u32;
 pub const DecodeFn = *const fn (
     path: SliceC,
     content: SliceC,
+    io_ptr: *const anyopaque,
+    allocator_ptr: *const anyopaque,
+) callconv(.c) DecodedC;
+
+/// Opzionale (`zuer_decode_hires`): ri-render ad alta risoluzione per lo zoom
+/// profondo e la copia a piena risoluzione (#73). `target_param` è il DPI per
+/// i PDF (es. 400..600) oppure il lato massimo `max_dim` per le immagini.
+pub const DecodeHiResFn = *const fn (
+    path: SliceC,
+    content: SliceC,
+    target_param: u32,
     io_ptr: *const anyopaque,
     allocator_ptr: *const anyopaque,
 ) callconv(.c) DecodedC;
@@ -1197,6 +1224,7 @@ pub fn exportPlugin(comptime Impl: type) void {
     @export(&G.extensions, .{ .name = "zuer_extensions", .linkage = .strong });
     @export(&G.abiVersion, .{ .name = "zuer_abi_version", .linkage = .strong });
     if (@hasDecl(Impl, "pluginDecodeCoarse")) @export(&G.decodeCoarse, .{ .name = "zuer_decode_coarse", .linkage = .strong });
+    if (@hasDecl(Impl, "pluginDecodeHiRes")) @export(&G.decodeHiRes, .{ .name = "zuer_decode_hires", .linkage = .strong });
     if (@hasDecl(Impl, "plugin_content_prefix")) @export(&G.contentPrefix, .{ .name = "zuer_content_prefix", .linkage = .strong });
     if (@hasDecl(Impl, "pluginReleaseCache")) @export(&G.releaseCache, .{ .name = "zuer_release_cache", .linkage = .strong });
     if (@hasDecl(Impl, "pluginPdfSearchPage")) @export(&G.pdfSearchPage, .{ .name = "zuer_pdf_search_page", .linkage = .strong });
@@ -1213,6 +1241,7 @@ pub const LinkedPlugin = struct {
     extensions: []const u8,
     decode_fn: DecodeFn,
     decode_coarse_fn: ?DecodeFn,
+    decode_hires_fn: ?DecodeHiResFn = null,
     /// Come `zuer_content_prefix`; maxInt = file intero.
     content_prefix: usize,
     release_cache_fn: ?ReleaseCacheFn = null,
@@ -1230,6 +1259,7 @@ pub fn linkedPlugin(comptime Impl: type) LinkedPlugin {
         .extensions = comptime formats.extensionsOf(Impl.plugin_name),
         .decode_fn = &G.decode,
         .decode_coarse_fn = if (@hasDecl(Impl, "pluginDecodeCoarse")) &G.decodeCoarse else null,
+        .decode_hires_fn = if (@hasDecl(Impl, "pluginDecodeHiRes")) &G.decodeHiRes else null,
         .content_prefix = if (@hasDecl(Impl, "plugin_content_prefix")) Impl.plugin_content_prefix else std.math.maxInt(usize),
         .release_cache_fn = if (@hasDecl(Impl, "pluginReleaseCache")) &G.releaseCache else null,
         .pdf_search_page_fn = if (@hasDecl(Impl, "pluginPdfSearchPage")) &G.pdfSearchPage else null,
@@ -1259,6 +1289,11 @@ fn Glue(comptime Impl: type) type {
         fn decodeCoarse(path: SliceC, content: SliceC, io_ptr: *const anyopaque, allocator_ptr: *const anyopaque) callconv(.c) DecodedC {
             const req = request(path, content, io_ptr, allocator_ptr);
             return Impl.pluginDecodeCoarse(req).intoC(req.allocator);
+        }
+
+        fn decodeHiRes(path: SliceC, content: SliceC, target_param: u32, io_ptr: *const anyopaque, allocator_ptr: *const anyopaque) callconv(.c) DecodedC {
+            const req = request(path, content, io_ptr, allocator_ptr);
+            return Impl.pluginDecodeHiRes(req, target_param).intoC(req.allocator);
         }
 
         fn extensions() callconv(.c) SliceC {
@@ -1417,6 +1452,8 @@ fn sampleDecodedForTest(a: std.mem.Allocator, kind: u8) !Decoded {
             .name = try a.dupe(u8, "foto.png"),
             .total_pages = 7,
             .has_alpha = true,
+            .orig_width = 6000,
+            .orig_height = 4000,
         } },
     }
 }
@@ -1454,6 +1491,8 @@ test "convertitori ABI: andata e ritorno senza perdere nulla" {
             .image => |i| {
                 try std.testing.expectEqual(@as(u32, 7), i.total_pages);
                 try std.testing.expect(i.has_alpha);
+                try std.testing.expectEqual(@as(u32, 6000), i.orig_width);
+                try std.testing.expectEqual(@as(u32, 4000), i.orig_height);
             },
             else => {},
         }

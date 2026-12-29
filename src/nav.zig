@@ -782,6 +782,18 @@ fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_p
     state.shared.anim_active = false;
     state.shared.anim_paused = false;
     state.shared.anim_frame = 0;
+    state.shared.hires_gen +%= 1;
+    state.shared.hires_inflight = false;
+    state.shared.hires_active = false;
+    state.shared.hires_level = 0;
+    state.shared.hires_debounce_s = 0;
+    state.shared.hires_last_zoom = 1.0;
+    state.shared.orig_w = 0;
+    state.shared.orig_h = 0;
+    state.gpa.free(state.shared.base_rgba);
+    state.shared.base_rgba = &.{};
+    state.shared.base_w = 0;
+    state.shared.base_h = 0;
 
     if (state.shared.stage_opt) |*s| {
         if (native) {
@@ -962,6 +974,8 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                 state.gpa.free(state.shared.static_rgba);
                 state.shared.static_serial +%= 1;
                 state.shared.static_has_alpha = img.has_alpha;
+                state.shared.orig_w = if (img.orig_width > 0) img.orig_width else @intCast(img.width);
+                state.shared.orig_h = if (img.orig_height > 0) img.orig_height else @intCast(img.height);
                 if (c.rgba) |r| {
                     c.rgba = null;
                     state.shared.static_rgba = r;

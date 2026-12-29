@@ -47,6 +47,7 @@ pub const ParallelBody = abi.ParallelBody;
 pub const SetHostFn = abi.SetHostFn;
 pub const AbiVersionFn = abi.AbiVersionFn;
 pub const DecodeFn = abi.DecodeFn;
+pub const DecodeHiResFn = abi.DecodeHiResFn;
 pub const ExtensionsFn = abi.ExtensionsFn;
 pub const ContentPrefixFn = abi.ContentPrefixFn;
 pub const ReleaseCacheFn = abi.ReleaseCacheFn;
@@ -85,6 +86,8 @@ const LoadedPlugin = struct {
     /// Opzionale: prima fase progressiva (texture al tier coarse). Solo i plugin
     /// che la esportano (es. glb) la offrono; gli altri fanno un decode solo.
     decode_coarse_fn: ?DecodeFn = null,
+    /// Opzionale: ri-render ad alta risoluzione per zoom profondo / copia piena (#73).
+    decode_hires_fn: ?DecodeHiResFn = null,
     /// Byte di contenuto richiesti (vedi ContentPrefixFn); maxInt = file intero.
     content_prefix: usize = std.math.maxInt(usize),
     /// Opzionale: rilascia le cache in-memory del plugin (es. handle PDF aperti).
@@ -124,6 +127,7 @@ fn registerLinkedLocked(name: []const u8, allocator: std.mem.Allocator) void {
             .lib = null,
             .decode_fn = lp.decode_fn,
             .decode_coarse_fn = lp.decode_coarse_fn,
+            .decode_hires_fn = lp.decode_hires_fn,
             .content_prefix = lp.content_prefix,
             .release_cache_fn = lp.release_cache_fn,
             .pdf_search_page_fn = lp.pdf_search_page_fn,
@@ -390,6 +394,7 @@ fn registerPluginFile(dir_path: []const u8, file_name: []const u8, type_name: []
         return .rejected;
     };
     const decode_coarse_fn = lib.lookup(DecodeFn, "zuer_decode_coarse");
+    const decode_hires_fn = lib.lookup(DecodeHiResFn, "zuer_decode_hires");
     const release_cache_fn = lib.lookup(ReleaseCacheFn, "zuer_release_cache");
     const pdf_search_page_fn = lib.lookup(PdfSearchPageFn, "zuer_pdf_search_page");
     if (lib.lookup(SetHostFn, "zuer_set_host")) |set_host| set_host(&host_services);
@@ -414,6 +419,7 @@ fn registerPluginFile(dir_path: []const u8, file_name: []const u8, type_name: []
         .lib = lib,
         .decode_fn = decode_fn,
         .decode_coarse_fn = decode_coarse_fn,
+        .decode_hires_fn = decode_hires_fn,
         .content_prefix = content_prefix,
         .release_cache_fn = release_cache_fn,
         .pdf_search_page_fn = pdf_search_page_fn,
@@ -951,6 +957,93 @@ fn decodeHeapBudget(content_len: usize, max_size: usize) usize {
     if (comptime builtin.abi == .android) return @max(max_size *| 2, 128 * 1024 * 1024);
     const floor: usize = 1024 * 1024 * 1024;
     return @max(content_len *| 12, floor);
+}
+
+/// Decodifica ad alta risoluzione tramite l'export opzionale `zuer_decode_hires`
+/// (#73): per i PDF `target_param` è il DPI (es. 400..600), per le immagini è
+/// il lato massimo `max_dim`. Ritorna `null` se il plugin non espone l'export.
+pub fn decodeHiRes(path: []const u8, io: std.Io, allocator: std.mem.Allocator, target_param: u32) ?Decoded {
+    const target = DocTarget.parse(path);
+    const clean_path = target.path;
+    const ext = getExtension(clean_path);
+
+    var max_size: usize = defaultMaxSize(io, allocator);
+    if (getenv("ZUER_MAX_MB")) |val| {
+        if (std.fmt.parseInt(usize, std.mem.span(val), 10)) |mb| {
+            max_size = mb * 1024 * 1024;
+        } else |_| {}
+    }
+
+    if (target.archiveEntry()) |entry| {
+        if (isArchiveExt(ext)) {
+            const extracted = extractArchiveEntry(clean_path, entry, io, allocator, max_size) catch return null;
+            defer allocator.free(extracted);
+            return decodeHiRes(extracted, io, allocator, target_param);
+        }
+    }
+
+    const stat = std.Io.Dir.cwd().statFile(io, clean_path, .{}) catch return null;
+    if (stat.kind != .file) return null;
+
+    var hires_fn: ?DecodeHiResFn = null;
+    var content_prefix: usize = std.math.maxInt(usize);
+    {
+        plugin_cache_mutex.lockUncancelable(io);
+        defer plugin_cache_mutex.unlock(io);
+        plugin_cache_io = io;
+        ensureForExtLocked(ext, io, allocator);
+        if (findPluginByExtension(ext)) |p| {
+            hires_fn = p.decode_hires_fn;
+            content_prefix = p.content_prefix;
+        }
+    }
+    if (hires_fn == null) {
+        var probe_buf: [binary_probe_bytes]u8 = undefined;
+        const probe = probeFile(io, clean_path, &probe_buf) catch return null;
+        const det = detect.detect(probe, stat.size);
+        if (det.plugin) |name| {
+            if (!det.truncated) {
+                plugin_cache_mutex.lockUncancelable(io);
+                defer plugin_cache_mutex.unlock(io);
+                loadPluginByNameLocked(name, io, allocator);
+                if (findPluginByName(name)) |p| {
+                    hires_fn = p.decode_hires_fn;
+                    content_prefix = p.content_prefix;
+                }
+            }
+        }
+    }
+    const fn_val = hires_fn orelse return null;
+
+    const file_size: usize = @intCast(stat.size);
+    const to_read = @min(content_prefix, file_size);
+    if (to_read > max_size) return null;
+
+    const content: []u8 = if (to_read == 0)
+        allocator.alloc(u8, 0) catch return null
+    else blk: {
+        var f = std.Io.Dir.cwd().openFile(io, clean_path, .{}) catch return null;
+        defer f.close(io);
+        const buf = allocator.alloc(u8, to_read) catch return null;
+        const got = f.readPositionalAll(io, buf, 0) catch {
+            allocator.free(buf);
+            return null;
+        };
+        if (got == to_read) break :blk buf;
+        const shrunk = allocator.realloc(buf, got) catch buf[0..got];
+        break :blk shrunk;
+    };
+
+    var capped = CappedAllocator.init(allocator, decodeHeapBudget(content.len, max_size), content.len);
+    var cap_alloc = capped.allocator();
+    const res_c = fn_val(
+        SliceC.fromSlice(path),
+        SliceC.fromSlice(content),
+        target_param,
+        @ptrCast(&io),
+        @ptrCast(&cap_alloc),
+    );
+    return res_c.toDecoded(allocator) catch null;
 }
 
 fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse: bool) ?Decoded {
