@@ -277,71 +277,13 @@ fn openExplorerFrom(state: *GuiAppState, cur_path: []const u8) void {
 
 // ── Apertura di file e cartelle ──────────────────────────────────────────────
 
-/// Ricostruisce `file_list` (navigazione con le frecce) sui file di `dir_path`,
-/// posizionando l'indice su `cur_name`. Stesso filtro/ordine di `initFileList`.
-/// Lo swap avviene sotto `shared.mutex`: `schedulePrefetchAround` legge la lista
-/// dai thread loader sotto lo stesso lock.
-fn setFileListForDir(state: *GuiAppState, dir_path: []const u8, list_dir: []const u8, cur_name: []const u8) void {
-    const dir_copy = state.gpa.dupe(u8, list_dir) catch return;
-    var names: std.ArrayList([]const u8) = .empty;
-    {
-        var dir = std.Io.Dir.cwd().openDir(state.io, dir_path, .{ .iterate = true }) catch {
-            state.gpa.free(dir_copy);
-            return;
-        };
-        defer dir.close(state.io);
-        var it = dir.iterate();
-        while (it.next(state.io) catch null) |entry| {
-            if (entry.name.len > 0 and entry.name[0] != '.' and nav.entryKind(state.io, dir, entry) == .file) {
-                const name = state.gpa.dupe(u8, entry.name) catch break;
-                names.append(state.gpa, name) catch {
-                    state.gpa.free(name);
-                    break;
-                };
-            }
-        }
-    }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lt);
-
-    // Fuori dal lock: col nome in un'altra forma Unicode il confronto fa stat.
-    const cur_idx = nav.indexOfFile(state.io, dir_path, names.items, cur_name);
-
-    state.shared.mutex.lockUncancelable(state.io);
-    for (state.file_list.items) |n| state.gpa.free(n);
-    state.file_list.deinit(state.gpa);
-    state.file_list = names;
-    state.current_file_index = cur_idx;
-    state.gpa.free(state.list_dir);
-    state.list_dir = dir_copy;
-    state.shared.mutex.unlock(state.io);
-}
-
-/// Anteprima di un file: chiude l'overlay, aggancia le frecce alla sua cartella
-/// e posta il caricamento asincrono (spinner + decode su thread loader).
+/// Anteprima di un file: chiude l'overlay, aggancia le frecce alla sua cartella,
+/// svuota la cronologia Backspace dei link e posta il caricamento asincrono.
 fn openFile(state: *GuiAppState, full_path: []const u8) void {
-    const dir = std.fs.path.dirname(full_path) orelse ".";
-    const base = std.fs.path.basename(full_path);
-    // `list_dir` vuota quando il percorso non ha cartella: i vicini si aprono col
-    // solo nome, come questo file (le chiavi della cache sono stringhe).
-    setFileListForDir(state, dir, std.fs.path.dirname(full_path) orelse "", base);
-    // Si apre il nome come lo elenca la cartella: se il percorso aveva gli accenti in
-    // un'altra forma Unicode (vedi `nav.indexOfFile`) è lo stesso file, ma la forma del
-    // disco è quella giusta per l'etichetta e per le frecce.
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
     state.shared.mutex.lockUncancelable(state.io);
-    const path = blk: {
-        const idx = state.current_file_index orelse break :blk full_path;
-        const listed = state.file_list.items[idx];
-        if (std.mem.eql(u8, listed, base)) break :blk full_path;
-        break :blk std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, listed }) catch full_path;
-    };
     closeOverlay(state);
     state.shared.mutex.unlock(state.io);
-    nav.postLoad(state, path);
+    nav.openFileInDir(state, full_path, true);
 }
 
 /// Percorso chiesto dal sistema (macOS: doppio clic nel Finder, "Apri con", drop

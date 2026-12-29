@@ -1714,7 +1714,7 @@ fn activateMdLink(state: *GuiAppState, raw_url: []const u8, cur_path: []const u8
                         }
                     }
                     state.shared.mutex.unlock(state.io);
-                    nav.postLoad(state, f.path);
+                    nav.openFileInDir(state, f.path, false);
                 },
             }
         },
@@ -1753,6 +1753,6 @@ fn navigateLinkBack(state: *GuiAppState) void {
     }
     if (load_path) |p| {
         defer state.gpa.free(p);
-        nav.postLoad(state, p);
+        nav.openFileInDir(state, p, false);
     }
 }

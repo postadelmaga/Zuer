@@ -227,6 +227,7 @@ pub fn showMessage(state: *GuiAppState, path: []const u8, msg: []const u8) void 
     // del messaggio aprirebbe un file con lo stesso nome ma nell'altra cartella.
     state.shared.mutex.lockUncancelable(state.io);
     state.current_file_index = null;
+    gui_state_mod.clearLinkHistoryLocked(state);
     state.shared.mutex.unlock(state.io);
     applyMessage(state, text, path, gen) catch return;
     resizeToContent(state);
@@ -936,6 +937,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
             }
         },
         .stream => |*s| {
+            gui_state_mod.clearLinkHistoryLocked(state);
             state.shared.setSourceLocked(state.gpa, .{ .youtube = .{ .title = s.title } });
             s.title = &.{};
             state.video = s.video;
@@ -1219,6 +1221,88 @@ pub fn initFileList(state: *GuiAppState) !void {
     // Prima dello spawn dei thread: nessun lock da prendere.
     state.gpa.free(state.list_dir);
     state.list_dir = try state.gpa.dupe(u8, std.fs.path.dirname(state.shared.current_file_path) orelse "");
+}
+
+/// Ricostruisce `file_list` (navigazione con le frecce) sui file di `dir_path`,
+/// posizionando l'indice su `cur_name` (senza frammento). Stesso filtro/ordine
+/// di `initFileList`. Lo swap avviene sotto `shared.mutex`: `schedulePrefetchAround`
+/// legge la lista dai thread loader sotto lo stesso lock.
+pub fn setFileListForDir(state: *GuiAppState, dir_path: []const u8, list_dir: []const u8, cur_name: []const u8) void {
+    const dir_copy = state.gpa.dupe(u8, list_dir) catch return;
+    var names: std.ArrayList([]const u8) = .empty;
+    {
+        var dir = std.Io.Dir.cwd().openDir(state.io, dir_path, .{ .iterate = true }) catch {
+            state.gpa.free(dir_copy);
+            return;
+        };
+        defer dir.close(state.io);
+        var it = dir.iterate();
+        while (it.next(state.io) catch null) |entry| {
+            if (entry.name.len > 0 and entry.name[0] != '.' and entryKind(state.io, dir, entry) == .file) {
+                const name = state.gpa.dupe(u8, entry.name) catch break;
+                names.append(state.gpa, name) catch {
+                    state.gpa.free(name);
+                    break;
+                };
+            }
+        }
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    // Fuori dal lock: col nome in un'altra forma Unicode il confronto fa stat.
+    const cur_idx = indexOfFile(state.io, dir_path, names.items, cur_name);
+
+    state.shared.mutex.lockUncancelable(state.io);
+    for (state.file_list.items) |n| state.gpa.free(n);
+    state.file_list.deinit(state.gpa);
+    state.file_list = names;
+    state.current_file_index = cur_idx;
+    state.gpa.free(state.list_dir);
+    state.list_dir = dir_copy;
+    state.shared.mutex.unlock(state.io);
+}
+
+/// Percorso unico per «apri questo file e aggancia le frecce alla sua cartella»,
+/// condiviso da esploratore file, apertura da sistema/drop, link Markdown e
+/// Backspace. Un percorso con frammento (`doc.pdf#3`, `arch.zip#voce`) viene
+/// cercato nell'elenco col nome del file privo di frammento; se `clear_history`
+/// è vero (esploratore, sistema/drop), svuota la cronologia di Backspace.
+pub fn openFileInDir(state: *GuiAppState, full_path: []const u8, clear_history: bool) void {
+    const hash_idx = decoder_mod.fragmentIndex(full_path);
+    const clean = if (hash_idx) |h| full_path[0..h] else full_path;
+    const frag: ?[]const u8 = if (hash_idx) |h| (if (h + 1 < full_path.len) full_path[h + 1 ..] else null) else null;
+    const dir = std.fs.path.dirname(clean) orelse ".";
+    const list_dir = std.fs.path.dirname(clean) orelse "";
+    const base = std.fs.path.basename(clean);
+    setFileListForDir(state, dir, list_dir, base);
+
+    // Se il percorso aveva gli accenti in un'altra forma Unicode rispetto al
+    // disco, usa la forma elencata nella cartella (conservando l'eventuale #frag).
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    state.shared.mutex.lockUncancelable(state.io);
+    if (clear_history) gui_state_mod.clearLinkHistoryLocked(state);
+    const path: []const u8 = blk: {
+        const idx = state.current_file_index orelse break :blk full_path;
+        if (idx >= state.file_list.items.len) break :blk full_path;
+        const listed = state.file_list.items[idx];
+        if (std.mem.eql(u8, listed, base)) break :blk full_path;
+        if (frag) |fr| {
+            break :blk if (list_dir.len > 0)
+                (std.fmt.bufPrint(&buf, "{s}/{s}#{s}", .{ list_dir, listed, fr }) catch full_path)
+            else
+                (std.fmt.bufPrint(&buf, "{s}#{s}", .{ listed, fr }) catch full_path);
+        }
+        break :blk if (list_dir.len > 0)
+            (std.fmt.bufPrint(&buf, "{s}/{s}", .{ list_dir, listed }) catch full_path)
+        else
+            listed;
+    };
+    state.shared.mutex.unlock(state.io);
+    postLoad(state, path);
 }
 
 pub const indexOfFile = @import("dir_match.zig").indexOfFile;
