@@ -94,6 +94,7 @@ usa. Il commit è quello degli header in `vendor/ffmpeg`, quindi la stessa ABI;
 | `ZUER_VULKAN_LOADER=<file>` | loader Vulkan da usare; `none` simula che manchi |
 | `ZUER_OPAQUE=1` | finestra opaca: utile sotto Wine |
 | `ZUER_TRACE=1` | diagnostica su stderr: motore video, contesto GL, ricomposizioni, frame persi, A/V |
+| `ZUER_TEST_STATE=1` | stampa su stderr una riga `[state]` a ogni cambio stato (usata da `scripts/gui-check.sh`) |
 | `ZUER_NO_CRASH_REPORT=1` | niente segnalazione dei crash |
 | `ZUER_CRASH_URL`, `ZUER_CRASH_NO_BROWSER=1` | invio dei crash a un indirizzo proprio; mai il browser |
 
@@ -120,6 +121,8 @@ Gli script di prova, tutti in `scripts/`:
 
 | Script | Prova |
 |---|---|
+| `verifica.sh [--rapida] [base]` | verifica per commit e completa del ramo in copia separata contro `.github/zicro.ref` |
+| `gui-check.sh [bin]` | regressioni automatiche della finestra in sway headless su `[state]` (gira anche nella CI) |
 | `edge-check.sh` | file limite (gira anche nella CI) |
 | `hostile-check.sh` | file ostili: entro 60 s e 4 GB, senza crash |
 | `image-check.sh`, `office-check.sh`, `pdf-check.sh`, `ffmpeg-check.sh` | un risultato giusto per formato; vogliono `zig-out/bin/feature-probe` (`zig build feature-probe`) |
