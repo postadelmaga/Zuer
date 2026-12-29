@@ -17,6 +17,7 @@
 const std = @import("std");
 const zicro = @import("zicro");
 const dec = @import("android_decode.zig");
+const file_kind = @import("file_kind.zig");
 const jni = @import("android_jni.zig");
 const paint = zicro.paint;
 const text = zicro.text;
@@ -56,78 +57,8 @@ const fg = tk.on_surface;
 const fg_dim = tk.on_surface_var;
 const scrim = tk.scrim;
 
-/// Famiglia del file, dedotta dall'estensione: decide icona, colore e cosa sa fare il
-/// viewer. Le famiglie che su Android non hanno ancora un decoder (M4) restano dichiarate
-/// — il viewer le mostra come scheda informativa invece di fingere un'anteprima.
-pub const Kind = enum {
-    folder,
-    image,
-    text,
-    audio,
-    video,
-    mesh,
-    archive,
-    doc,
-    other,
-
-    /// La famiglia di un file dal suo nome. Quale decoder apre quale estensione lo dice
-    /// `formats.zig`, la stessa tabella del desktop: qui si traduce solo il decoder in
-    /// famiglia. Audio e video li apre lo stesso decoder (`media`): li separano le liste
-    /// con cui la GUI sceglie la forma della finestra.
-    pub fn of(name: []const u8) Kind {
-        const formats = dec.formats;
-        const ext = dec.extension(name);
-        const plugin = formats.pluginFor(ext) orelse {
-            // Eventuali mesh riconosciute solo per forma in `formats.shape_mesh`.
-            return if (inList(&formats.shape_mesh, ext)) .mesh else .other;
-        };
-        const eq = std.mem.eql;
-        if (eq(u8, plugin, "image")) return .image;
-        if (eq(u8, plugin, "text") or eq(u8, plugin, "markdown") or eq(u8, plugin, "csv")) return .text;
-        if (eq(u8, plugin, "media")) return if (inList(&formats.shape_video, ext)) .video else .audio;
-        if (eq(u8, plugin, "glb") or eq(u8, plugin, "mesh")) return .mesh;
-        if (eq(u8, plugin, "archive") or eq(u8, plugin, "tar")) return .archive;
-        if (eq(u8, plugin, "pdf") or eq(u8, plugin, "office")) return .doc;
-        return .other;
-    }
-
-    fn inList(list: []const []const u8, ext: []const u8) bool {
-        for (list) |e| if (std.ascii.eqlIgnoreCase(e, ext)) return true;
-        return false;
-    }
-
-    /// Etichetta breve sul badge quando non c'è un'anteprima da mostrare.
-    fn badge(self: Kind) []const u8 {
-        return switch (self) {
-            .folder => "DIR",
-            .image => "IMG",
-            .text => "TXT",
-            .audio => "AUD",
-            .video => "VID",
-            .mesh => "3D",
-            .archive => "ZIP",
-            .doc => "DOC",
-            .other => "•",
-        };
-    }
-
-    /// L'accento della famiglia, dalla palette di sistema: un colore per *categoria*, così
-    /// una cartella di foto si legge a colpo d'occhio senza leggere una sola estensione.
-    fn color(self: Kind) Color {
-        const a = tk.accent;
-        return switch (self) {
-            .folder => a.blue,
-            .image => a.green,
-            .text => a.gray,
-            .audio => a.purple,
-            .video => a.pink,
-            .mesh => a.orange,
-            .archive => a.yellow,
-            .doc => a.teal,
-            .other => a.gray,
-        };
-    }
-};
+/// Famiglia del file, condivisa con l'esploratore desktop (`file_kind.zig`).
+pub const Kind = file_kind.Kind;
 
 const Entry = struct {
     name: []u8, // posseduto
@@ -1012,7 +943,7 @@ pub const Ui = struct {
             // Un file multimediale con l'anteprima è comunque un video, non una foto: una
             // pastiglia piccola in basso a destra lo dice senza coprire l'immagine.
             if (e.kind != .image) {
-                const c = e.kind.color();
+                const c = e.kind.color(tk.accent);
                 const bs: u16 = @intFromFloat(@as(f32, @floatFromInt(tk.type.caption)) * self.scale);
                 const label = e.kind.badge();
                 const lw: f32 = @floatFromInt(self.font.measure(bs, .bold, label));
@@ -1027,7 +958,7 @@ pub const Ui = struct {
             // Cartella: una forma, non una lettera — si riconosce al volo scorrendo. La
             // linguetta è più stretta del corpo e leggermente più chiara: bastano due
             // rettangoli arrotondati perché l'occhio legga "cartella" senza pensarci.
-            const c = Kind.folder.color();
+            const c = Kind.folder.color(tk.accent);
             const fw = tile * 0.44;
             const fh = tile * 0.34;
             const fx = x + (tile - fw) / 2;
@@ -1039,7 +970,7 @@ pub const Ui = struct {
             // Pastiglia tinta dell'accento della famiglia: il colore lo dà la categoria, la
             // superficie resta neutra. Il pieno saturo in una griglia di 30 tessere
             // stancherebbe; una tinta al 18% con la sigla nel colore pieno si legge e basta.
-            const c = e.kind.color();
+            const c = e.kind.color(tk.accent);
             const bw = tile * 0.46;
             const bh = tile * 0.32;
             const bx = x + (tile - bw) / 2;
@@ -1407,7 +1338,7 @@ pub const Ui = struct {
         const y = (h - ch) / 2;
         canvas.fillRoundedRect(x, y, cw, ch, tk.radius.xl * self.scale, tk.surface_2);
 
-        const c = e.kind.color();
+        const c = e.kind.color(tk.accent);
         const bw = 84 * self.scale;
         const bh = 56 * self.scale;
         const bx = x + (cw - bw) / 2;
