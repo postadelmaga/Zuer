@@ -1130,6 +1130,183 @@ case_hires_zoom_and_copy() {
     return 0
 }
 
+# 12. Avvio senza argomenti -> schermata iniziale (#88)
+case_home_empty_launch() {
+    rm -f "$WORK/home/.cache/zuer/recenti"
+    start_app home_empty_launch || return 1
+    wait_state 'home=1:0:0 ' 4000 || {
+        echo "    avvio senza argomenti non ha aperto la schermata iniziale vuota" >&2
+        return 1
+    }
+    finish_app 1
+}
+
+# 13. Apertura di un recente da tastiera (Invio) e con il mouse (clic su h0) (#88)
+case_home_open_recent_kb_and_mouse() {
+    rm -f "$WORK/home/.cache/zuer/recenti"
+    # Registra due file reali nei recenti aprendoli e chiudendoli normalmente.
+    start_app home_seed_1 "$WORK/fixtures/long.txt" || return 1
+    wait_state 'load=0 file=long\.txt ' 4000 || return 1
+    finish_app 2 || return 1
+
+    start_app home_seed_2 "$WORK/fixtures/wb.xlsx" || return 1
+    wait_state 'load=0 file=wb\.xlsx ' 4000 || return 1
+    finish_app 2 || return 1
+
+    # Tastiera: avvio senza argomenti -> home con 2 recenti -> Invio apre wb.xlsx (il più recente).
+    start_app home_open_kb || return 1
+    wait_state 'home=1:0:2 ' 5000 || {
+        echo "    schermata iniziale non mostra i 2 recenti attesi" >&2
+        return 1
+    }
+    kb "k 28" # Invio
+    wait_state 'load=0 file=wb\.xlsx .*home=0:' 5000 || {
+        echo "    Invio sul recente non ha aperto wb.xlsx" >&2
+        return 1
+    }
+    finish_app 2 || return 1
+
+    # Mouse: avvio senza argomenti -> clic sul centro della prima card (h0) -> apre wb.xlsx.
+    start_app home_open_mouse || return 1
+    wait_state 'home=1:0:2 .*h0=[0-9]+,[0-9]+' 5000 || {
+        echo "    coordinata h0 della prima card recente assente" >&2
+        return 1
+    }
+    read -r hx hy < <(get_hit_xy h0) || return 1
+    ptr "m $hx $hy"
+    sleep 0.06
+    ptr "d"; sleep 0.04; ptr "u"
+    wait_state 'load=0 file=wb\.xlsx .*home=0:' 5000 || {
+        echo "    clic su recente (h0=$hx,$hy) non ha aperto wb.xlsx" >&2
+        return 1
+    }
+    finish_app 2 || return 1
+
+    # Canc (Delete, evdev 111) toglie una voce dai recenti in RAM e su disco.
+    start_app home_del_key || return 1
+    wait_state 'home=1:0:2 ' 5000 || return 1
+    kb "k 111" # Delete
+    wait_state 'home=1:0:1 ' 4000 || {
+        echo "    tasto Canc non ha rimosso il recente selezionato" >&2
+        return 1
+    }
+    finish_app 1
+}
+
+# 14. Voce cancellata dal disco nascosta su home ma conservata nel file recenti (#88)
+case_home_deleted_recent_hidden() {
+    rm -f "$WORK/home/.cache/zuer/recenti"
+    local ghost="$WORK/fixtures/temp_gone_recent.txt"
+    printf 'file temporaneo che sparira dal disco\n' > "$ghost"
+
+    start_app home_del_seed_1 "$WORK/fixtures/long.txt" || return 1
+    wait_state 'load=0 file=long\.txt ' 4000 || return 1
+    finish_app 2 || return 1
+
+    start_app home_del_seed_2 "$ghost" || return 1
+    wait_state 'load=0 file=temp_gone_recent\.txt ' 4000 || return 1
+    finish_app 2 || return 1
+
+    rm -f "$ghost"
+
+    start_app home_del_check || return 1
+    wait_state 'home=1:0:1 ' 5000 || {
+        echo "    la voce cancellata dal disco compare ancora o non è rimasta l'altra voce" >&2
+        return 1
+    }
+    # Verifica che il file salvato conservi comunque il percorso (disco non montato != rimosso).
+    if ! grep -aFq "temp_gone_recent.txt" "$WORK/home/.cache/zuer/recenti"; then
+        echo "    il controllo esistenza ha rimosso la voce dal file recenti su disco" >&2
+        return 1
+    fi
+    finish_app 1
+}
+
+# 15. Esc da esploratore (`e`) e da YouTube (`y`) torna alla schermata iniziale (#88)
+case_home_esc_from_overlays() {
+    rm -f "$WORK/home/.cache/zuer/recenti"
+    start_app home_esc_overlays || return 1
+    wait_state 'home=1:0:0 ' 4000 || return 1
+
+    kb "k 18" # e -> esploratore
+    wait_state 'fx=1:.*home=0:' 4000 || {
+        echo "    tasto 'e' dalla schermata iniziale non ha aperto l'esploratore" >&2
+        return 1
+    }
+    kb "k 1" # Esc -> torna a home
+    wait_state 'fx=0:.*home=1:0:' 4000 || {
+        echo "    Esc dall'esploratore senza file aperto non è tornato alla schermata iniziale" >&2
+        return 1
+    }
+
+    kb "k 21" # y -> YouTube (solo se compilato col video)
+    if wait_state 'yt=1 ' 1500; then
+        kb "k 1" # Esc -> torna a home
+        wait_state 'home=1:0:.*yt=0 ' 4000 || {
+            echo "    Esc da YouTube senza file aperto non è tornato alla schermata iniziale" >&2
+            return 1
+        }
+    fi
+    finish_app 1
+}
+
+# 16. Tasto `t`: cambia tema dal vivo preservando la selezione e persiste al riavvio (#86)
+case_theme_toggle_and_persist() {
+    rm -f "$WORK/home/.cache/zuer/tema"
+    start_app theme_toggle_1 "$WORK/fixtures/long.txt" || return 1
+    wait_state 'load=0 file=long\.txt .*theme=dark ' 4000 || {
+        echo "    tema iniziale atteso dark" >&2
+        return 1
+    }
+    # Seleziona tutto per verificare che il cambio tema conservi la selezione.
+    ctrl_key 30 # Ctrl+A
+    wait_state 'sel=1:0:0 ' 3000 || return 1
+
+    kb "k 20" # t -> tema chiaro
+    wait_state 'sel=1:0:0 .*theme=light ' 4000 || {
+        echo "    tasto 't' non ha cambiato tema a light o ha perso la selezione" >&2
+        return 1
+    }
+    finish_app 2 || return 1
+
+    # Riavvio: deve partire già in tema chiaro.
+    start_app theme_toggle_2 "$WORK/fixtures/long.txt" || return 1
+    wait_state 'load=0 file=long\.txt .*theme=light ' 4000 || {
+        echo "    tema light non persistito al riavvio" >&2
+        return 1
+    }
+    # Secondo `t`: torna a scuro (coincide col sistema → cancella user=).
+    kb "k 20"
+    wait_state 'theme=dark ' 4000 || {
+        echo "    secondo 't' non è tornato a dark" >&2
+        return 1
+    }
+    finish_app 2 || return 1
+    if grep -q '^user=' "$WORK/home/.cache/zuer/tema" 2>/dev/null; then
+        echo "    dopo il ritorno al tema di sistema, user= è rimasto nel file tema" >&2
+        return 1
+    fi
+    return 0
+}
+
+# 17. Tasto `t` dentro la barra di ricerca scrive la lettera e non cambia tema (#86)
+case_theme_t_in_search_field() {
+    rm -f "$WORK/home/.cache/zuer/tema"
+    start_app theme_t_search "$WORK/fixtures/long.txt" || return 1
+    wait_state 'load=0 file=long\.txt .*theme=dark ' 4000 || return 1
+    ctrl_key 33 # Ctrl+F
+    wait_state 'srch=1:' 3000 || return 1
+    # "testo" contiene due 't' e compare su ogni riga di long.txt
+    type_text "testo" 0.03
+    wait_state 'srch=1:0:1:([1-9][0-9]*):1 .*theme=dark ' 4000 || {
+        echo "    't' nella barra di ricerca ha cambiato tema o non è entrato nella query" >&2
+        return 1
+    }
+    kb "k 1" # chiude barra di ricerca
+    wait_state 'srch=0:' 2000 || return 1
+    finish_app 1
+}
+
 # ── 8. Esecuzione ────────────────────────────────────────────────────────────
 echo "gui-check: avvio suite su $BIN"
 run_case "drag_release_search_bar"     case_drag_release_search_bar
@@ -1147,6 +1324,12 @@ run_case "workbook_sheet_switch_search" case_workbook_sheet_switch_search
 run_case "archive_bsdtar_entry"        case_archive_bsdtar_entry
 run_case "animated_image"              case_animated_image
 run_case "hires_zoom_and_copy"         case_hires_zoom_and_copy
+run_case "home_empty_launch"           case_home_empty_launch
+run_case "home_open_recent_kb_and_mouse" case_home_open_recent_kb_and_mouse
+run_case "home_deleted_recent_hidden"  case_home_deleted_recent_hidden
+run_case "home_esc_from_overlays"      case_home_esc_from_overlays
+run_case "theme_toggle_and_persist"    case_theme_toggle_and_persist
+run_case "theme_t_in_search_field"     case_theme_t_in_search_field
 
 TOTAL_S=$(( $(date +%s) - START_ALL ))
 echo "gui-check: $PASS ok, $FAIL falliti (${TOTAL_S}s)"

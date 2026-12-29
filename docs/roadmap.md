@@ -11,7 +11,6 @@ verificare sulla macchina Linux di sviluppo.
 
 | Tema | Issue | Prova |
 |---|---|---|
-| **Interfaccia** | #88 schermata iniziale · #86 palette unica e tema chiaro | sì |
 | **Prestazioni** | #82 `-f` su log grandi · #81 composizione parallela | sì |
 | **Riordino** | #85 dividere `yt_search.zig` e `text_render.zig`, insieme a #69 (un solo motore di testo) · #65 `renderWorker` · #66 motore media | #65 e #66 vogliono GPU e audio veri |
 | **Distribuzione** | #90 aggiornamento automatico | in parte: serve provare su Windows e macOS |
@@ -72,9 +71,10 @@ Difetti conosciuti e accettati, senza issue. Chi ne corregge uno toglie la riga.
   inventato: per questo è solo opt-in (`ZUER_CRASH_URL`).
 
 **Mai provato dal vivo**: l'APK su un telefono dopo le correzioni #58 e #59; ricerca nei
-PDF, percorsi di rete, copia immagine e «Mostra nella cartella» su Windows e macOS veri;
-una libmpv precedente alla 0.38; i RAW attraverso il coder `dng:` di ImageMagick. Le prove
-da fare su macchine fisiche: [prove-hardware.md](prove-hardware.md).
+PDF, percorsi di rete, copia immagine, «Mostra nella cartella» e rilevamento del tema di
+sistema su Windows e macOS veri; una libmpv precedente alla 0.38; i RAW attraverso il coder
+`dng:` di ImageMagick. Le prove da fare su macchine fisiche:
+[prove-hardware.md](prove-hardware.md).
 
 ## Da non toccare senza motivo
 

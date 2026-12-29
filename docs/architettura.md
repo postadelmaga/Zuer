@@ -54,7 +54,9 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
 | `md_parse.zig`, `md_layout.zig`, `highlight.zig` | Markdown: blocchi, impaginazione (schermo e stampa), ruoli del codice |
 | `md_link.zig` | link: quali si aprono e dove, percorsi relativi, ancore in stile GitHub |
 | `doc_search.zig`, `search_bar.zig` | ricerca: motore puro; barra, worker e salto al risultato |
-| `hud.zig`, `overlay_ui.zig` | indicatori con dissolvenza; caratteri e colori degli overlay |
+| `hud.zig`, `overlay_ui.zig`, `file_kind.zig` | indicatori con dissolvenza; elementi comuni degli overlay; categorie e distintivi condivisi con Android |
+| `ui_theme.zig`, `theme_pref.zig`, `dbus.zig` | palette unica (scuro/chiaro da `zicro.theme`), preferenza `tema`, rilevamento sistema e client D-Bus |
+| `home.zig`, `recent.zig` | schermata iniziale all'avvio senza file, elenco recenti (max 12, verifica asincrona) |
 | `file_explorer.zig`, `thumbs.zig`, `card_grid.zig` | esploratore (`e`), miniature, griglia da 2 a 8 colonne |
 | `yt_search.zig`, `yt_queue.zig`, `yt_vtt.zig`, `ytdlp.zig` | YouTube (`y`): ricerca, coda, sottotitoli, `yt-dlp` |
 | `clipboard.zig`, `png_encode.zig`, `reveal.zig` | appunti, copia immagine (fino a 64 MP), «Mostra nella cartella» |
@@ -108,7 +110,8 @@ Dentro un plugin l'`io` dell'host non funziona: file e processi passano da due m
   una shell; scadenza, tetto sull'uscita, annullamento. Alla scadenza, o quando Zuer esce,
   muore tutto il gruppo (un job object su Windows).
 - **`diskcache.zig`** — cartella per sistema (`~/.cache/zuer/<nome>`,
-  `%LOCALAPPDATA%\zuer\<nome>`), scrittura atomica, tetto LRU. Spenta su Android.
+  `%LOCALAPPDATA%\zuer\<nome>`), scrittura atomica (`0600` per `recenti` e `tema`,
+  fuori dalle sottocartelle LRU), tetto LRU. Spenta su Android.
 
 | Cache su disco | Cartella | Tetto | Chiave |
 |---|---|---|---|
