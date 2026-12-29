@@ -16,6 +16,7 @@ const clipboard = @import("clipboard.zig");
 const videomod = @import("video.zig");
 const gui_state_mod = @import("gui_state.zig");
 const nav = @import("nav.zig");
+const home_mod = @import("home.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
 const zrame = @import("zrame");
 const zicro = @import("zicro");
@@ -715,6 +716,7 @@ fn streamHeight(state: *GuiAppState) u32 {
 /// Avvia il thread di apertura (prende possesso di `id` e `title`). Con
 /// `shared.mutex` acquisito e nessuna apertura in corso.
 fn startOpen(state: *GuiAppState, id: []u8, title: ?[]u8, resume_s: f64, height: u32) void {
+    home_mod.closeLocked(state);
     const yt = &state.shared.yt;
     yt.opening = true;
     cancelOtherPrefetch(yt, id, height);
@@ -1852,7 +1854,9 @@ pub fn handleWheel(state: *GuiAppState, win: *zrame.Window, axis: u32, value: f3
 pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEvent) bool {
     if (!state.shared.yt.isActive()) return false;
     var need_save_queue = false;
+    var home_refresh_gen: ?u32 = null;
     defer if (need_save_queue) saveQueue(state);
+    defer if (home_refresh_gen) |g| home_mod.submitRefresh(state, g);
     state.shared.mutex.lockUncancelable(state.io);
     defer state.shared.mutex.unlock(state.io);
     const yt = &state.shared.yt;
@@ -1935,6 +1939,9 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
                 my >= @as(f32, @floatFromInt(lay.yp)) and my < @as(f32, @floatFromInt(lay.yp + lay.hp));
             if (!inside) {
                 yt.setActive(false);
+                if (state.shared.source == .none and !state.shared.loading and !state.shared.fx.isActive()) {
+                    home_refresh_gen = home_mod.openLocked(state);
+                }
                 state.shared.file_changed = true;
             }
             return true;

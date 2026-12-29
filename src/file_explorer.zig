@@ -17,6 +17,7 @@ const ui_theme = @import("ui_theme.zig");
 const file_kind = @import("file_kind.zig");
 const layout = @import("layout.zig");
 const nav = @import("nav.zig");
+const home_mod = @import("home.zig");
 const videomod = @import("video.zig");
 const card_grid = @import("card_grid.zig");
 const scheduler = @import("scheduler.zig");
@@ -121,8 +122,11 @@ fn setErr(state: *GuiAppState, msg: []const u8) void {
 /// trasferisce per nome, vedi `adoptThumbs`) invece di ridecodificare tutto.
 /// La memoria torna al sistema al primo `enterDir` su un'ALTRA cartella (o a
 /// `deinit`). Il bump di generazione ferma comunque scan, stat e thumb worker:
-/// a overlay chiuso non devono consumare CPU. Con `shared.mutex` acquisito.
-fn closeOverlay(state: *GuiAppState) void {
+/// a overlay chiuso non devono consumare CPU. Se `reopen_home_if_empty` è true
+/// e sotto non c'è nessun file aperto, riapre la schermata iniziale (#88) e
+/// ritorna la generazione da passare a `home_mod.submitRefresh` fuori dal lock.
+/// Con `shared.mutex` acquisito.
+fn closeOverlay(state: *GuiAppState, reopen_home_if_empty: bool) ?u32 {
     const fx = &state.shared.fx;
     fx.setActive(false);
     _ = fx.scroll.onRelease();
@@ -142,6 +146,10 @@ fn closeOverlay(state: *GuiAppState) void {
         fx.err = null;
     }
     state.shared.file_changed = true;
+    if (reopen_home_if_empty and state.shared.source == .none and !state.shared.loading and !state.shared.yt.isActive()) {
+        return home_mod.openLocked(state);
+    }
+    return null;
 }
 
 // ── Scansione asincrona della cartella ───────────────────────────────────────
@@ -428,6 +436,11 @@ pub fn openDir(state: *GuiAppState, dir_path: []const u8) bool {
     return enterDir(state, dir_path, null);
 }
 
+/// Apre l'esploratore sulla cartella predefinita ($HOME o .) dalla schermata iniziale.
+pub fn openDefault(state: *GuiAppState) void {
+    openExplorerFrom(state, "");
+}
+
 /// Apre l'esploratore sulla cartella del file corrente posizionando la
 /// selezione sul file stesso (per voci d'archivio `arch.zip#voce` seleziona
 /// `arch.zip`; per stream/file nascosti la prima card). Fallback su `$HOME` e `.`.
@@ -581,26 +594,39 @@ fn cycleSortLocked(state: *GuiAppState) ?u32 {
 
 // ── Apertura di file e cartelle ──────────────────────────────────────────────
 
-/// Anteprima di un file: chiude l'overlay, aggancia le frecce alla sua cartella,
-/// svuota la cronologia Backspace dei link e posta il caricamento asincrono.
-fn openFile(state: *GuiAppState, full_path: []const u8) void {
+/// Anteprima di un file (interno, senza registrare nei recenti).
+fn openFileInternal(state: *GuiAppState, full_path: []const u8, from_dir: bool) void {
     state.shared.mutex.lockUncancelable(state.io);
-    closeOverlay(state);
+    home_mod.closeLocked(state);
+    _ = closeOverlay(state, false);
+    state.shared.opened_as_dir = from_dir;
     state.shared.mutex.unlock(state.io);
     nav.openFileInDir(state, full_path, .none, true);
 }
 
+/// Anteprima di un file: chiude l'overlay, aggancia le frecce alla sua cartella,
+/// registra il file nei recenti, svuota la cronologia Backspace e carica.
+fn openFile(state: *GuiAppState, full_path: []const u8) void {
+    home_mod.recordAsync(state, full_path, false);
+    openFileInternal(state, full_path, false);
+}
+
 /// Percorso chiesto dal sistema (macOS: doppio clic nel Finder, "Apri con", drop
 /// sull'icona del Dock — l'app parte senza argv e il file arriva dopo, come Apple
-/// Event): come lanciare `zuer-gui <percorso>`. Chiude gli overlay (anche la ricerca
-/// YouTube, aperta da sé all'avvio senza file); una cartella apre il suo primo file.
+/// Event; anche trascinamento su Wayland/Windows/macOS): come lanciare
+/// `zuer-gui <percorso>`. Chiude gli overlay (schermata iniziale, ricerca YouTube
+/// ed esploratore); una cartella apre il suo primo file.
 pub fn openFromSystem(state: *GuiAppState, path: []const u8) void {
     state.shared.mutex.lockUncancelable(state.io);
+    home_mod.closeLocked(state);
     const yt = &state.shared.yt;
     if (yt.isActive()) {
         yt.setActive(false);
         _ = yt.scroll.onRelease();
         state.shared.file_changed = true;
+    }
+    if (state.shared.fx.isActive()) {
+        _ = closeOverlay(state, false);
     }
     state.shared.mutex.unlock(state.io);
     const io = state.io;
@@ -629,8 +655,9 @@ pub fn openFromSystem(state: *GuiAppState, path: []const u8) void {
     if (st.kind == .directory) previewFolder(state, real) else openFile(state, real);
 }
 
-/// Anteprima di una CARTELLA (click destro): apre il suo primo file e aggancia
-/// le frecce alla cartella, come lanciare `zuer-gui <cartella>`.
+/// Anteprima di una CARTELLA (click destro o apertura cartella dal sistema):
+/// apre il suo primo file e aggancia le frecce alla cartella, registrando la
+/// cartella (non il singolo file iniziale) nei recenti.
 fn previewFolder(state: *GuiAppState, dir_path: []const u8) void {
     const first = (nav.resolveInitialFile(state.io, state.gpa, dir_path) catch null) orelse {
         state.shared.mutex.lockUncancelable(state.io);
@@ -640,7 +667,8 @@ fn previewFolder(state: *GuiAppState, dir_path: []const u8) void {
         return;
     };
     defer state.gpa.free(first);
-    openFile(state, first);
+    home_mod.recordAsync(state, dir_path, true);
+    openFileInternal(state, first, true);
 }
 
 /// Azione decisa sotto lock ed eseguita DOPO il rilascio (scansioni e postLoad
@@ -674,6 +702,7 @@ pub fn handleKey(state: *GuiAppState, key: u32) bool {
     var act_path: ?[]u8 = null;
     var act_target: ?[]u8 = null;
     var copy_buf: ?[]u8 = null;
+    var home_refresh_gen: ?u32 = null;
     {
         state.shared.mutex.lockUncancelable(state.io);
         defer state.shared.mutex.unlock(state.io);
@@ -682,6 +711,7 @@ pub fn handleKey(state: *GuiAppState, key: u32) bool {
         const shift = state.shift_down;
         if (!fx.isActive()) {
             if (key == KEY_E and !ctrl) {
+                home_mod.closeLocked(state);
                 act = .open_explorer;
                 // Con uno stream aperto non c'è un file corrente: si parte da
                 // quello a cui sono agganciate le frecce.
@@ -749,7 +779,7 @@ pub fn handleKey(state: *GuiAppState, key: u32) bool {
                 else => {},
             }
         } else switch (key) {
-            KEY_ESC, KEY_E => closeOverlay(state),
+            KEY_ESC, KEY_E => home_refresh_gen = closeOverlay(state, true),
             KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT => {
                 const n: i32 = @intCast(fx.visible.items.len);
                 if (n > 0) {
@@ -792,6 +822,7 @@ pub fn handleKey(state: *GuiAppState, key: u32) bool {
             else => {},
         }
     }
+    if (home_refresh_gen) |g| home_mod.submitRefresh(state, g);
     if (copy_buf) |txt| {
         clipboard.copyAsync(txt);
         state.gpa.free(txt);
@@ -962,6 +993,7 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
     var act: Action = .none;
     var act_path: ?[]u8 = null;
     var stat_gen: ?u32 = null;
+    var home_refresh_gen: ?u32 = null;
     var consumed = true;
     {
         state.shared.mutex.lockUncancelable(state.io);
@@ -1031,7 +1063,7 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
                     // Click fuori dal pannello: chiudi l'overlay.
                     const inside = mx >= @as(f32, @floatFromInt(lay.xp)) and mx < @as(f32, @floatFromInt(lay.xp + lay.wp)) and
                         my >= @as(f32, @floatFromInt(lay.yp)) and my < @as(f32, @floatFromInt(lay.yp + lay.hp));
-                    if (!inside) closeOverlay(state);
+                    if (!inside) home_refresh_gen = closeOverlay(state, true);
                 }
             },
             .leave => {
@@ -1042,6 +1074,7 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
             .scroll => consumed = false,
         }
     }
+    if (home_refresh_gen) |g| home_mod.submitRefresh(state, g);
     if (stat_gen) |g| thumbs.startStatAll(thumbHost(state), g);
     if (act_path) |p| runAction(state, act, p, null);
     return consumed;

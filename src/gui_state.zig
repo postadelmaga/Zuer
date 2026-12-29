@@ -19,8 +19,10 @@ const videomod = @import("video.zig");
 const anim_ctrl = @import("anim_ctrl.zig");
 // Ricerca YouTube (overlay tasto `y`): stato dentro `Shared`, logica nel modulo.
 const yt_search = @import("yt_search.zig");
-// Esploratore file (overlay tasto `f`): stesso schema dell'overlay YouTube.
+// Esploratore file (overlay tasto `e`): stesso schema dell'overlay YouTube.
 const file_explorer = @import("file_explorer.zig");
+// Schermata iniziale (avvio senza argomenti, #88).
+const home_mod = @import("home.zig");
 const search_bar = @import("search_bar.zig");
 const hud_mod = @import("hud.zig");
 const info_popup = @import("info_popup.zig");
@@ -353,9 +355,16 @@ pub const GuiAppState = struct {
         // worker yt-dlp. Come tutto in `Shared`, ogni accesso sotto `mutex`.
         yt: yt_search.YtState = .{},
 
-        // Esploratore file (tasto `f`): cartella corrente, voci e miniature.
+        // Esploratore file (tasto `e`): cartella corrente, voci e miniature.
         // Come tutto in `Shared`, ogni accesso sotto `mutex`.
         fx: file_explorer.FxState = .{},
+
+        // Schermata iniziale (#88): recenti verificati e azioni rapide.
+        home: home_mod.State = .{},
+        /// Vero se il contenuto corrente è il file iniziale aperto da una
+        /// cartella (CLI o clic destro): finché l'utente non cambia file, alla
+        /// chiusura non si aggiunge il primo file sopra la cartella nei recenti.
+        opened_as_dir: bool = false,
 
         // Ricerca nel documento (`Ctrl+F` / `⌘F`, #70): query, risultati e stato
         // del worker asincrono. Ogni accesso sotto `mutex`.

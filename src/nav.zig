@@ -1562,6 +1562,7 @@ fn navigateTo(state: *GuiAppState, next_idx: usize) void {
     // Cambiare file con le frecce (o Home/Fine) svuota la cronologia Backspace.
     gui_state_mod.clearLinkHistoryLocked(state);
     gui_state_mod.clearPendingLinkNavLocked(state);
+    state.shared.opened_as_dir = false;
     state.current_file_index = next_idx;
     state.shared.mutex.unlock(state.io);
     defer state.gpa.free(new_path);

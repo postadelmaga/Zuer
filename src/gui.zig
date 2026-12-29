@@ -42,6 +42,8 @@ const info_popup = @import("info_popup.zig");
 const clipboard = @import("clipboard.zig");
 const print_mod = @import("print.zig");
 const file_explorer = @import("file_explorer.zig");
+const home_mod = @import("home.zig");
+const recent_mod = @import("recent.zig");
 const search_bar = @import("search_bar.zig");
 const hud_mod = @import("hud.zig");
 const hires_mod = @import("hires.zig");
@@ -774,7 +776,7 @@ fn drawOverlaysLocked(
     scale: f32,
     in_video: bool,
 ) void {
-    if (state.shared.search.open or state.shared.fx.isActive() or state.shared.yt.isActive() or
+    if (state.shared.search.open or state.shared.fx.isActive() or state.shared.yt.isActive() or state.shared.home.isActive() or
         (draw_popups and (state.shared.help or state.shared.info or state.shared.print.phase != .none)))
     {
         // Barra di ricerca, overlay o popup coprono l'etichetta in alto a destra:
@@ -783,16 +785,20 @@ fn drawOverlaysLocked(
         gui_state_mod.label_rect.store(0, .monotonic);
         gui_state_mod.trunc_badge_rect.clear();
     }
-    if (!state.shared.fx.isActive() and !state.shared.yt.isActive() and
+    if (!state.shared.fx.isActive() and !state.shared.yt.isActive() and !state.shared.home.isActive() and
         !(draw_popups and (state.shared.help or state.shared.info or state.shared.print.phase != .none)))
     {
         if (ui_small.*) |*sm| drawLinkPillLocked(state, buf, W, H, sm, in_video);
     } else {
         gui_state_mod.pdf_hud_rect.clear();
     }
-    if (state.shared.search.open and !state.shared.fx.isActive() and !state.shared.yt.isActive()) {
+    if (state.shared.search.open and !state.shared.fx.isActive() and !state.shared.yt.isActive() and !state.shared.home.isActive()) {
         if (uiFonts(ui_body, ui_small)) |f| search_bar.draw(buf, W, H, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0, win_fullscreen);
         if (state.shared.search.searching or state.shared.search.pending_restart) spin_frame.* +%= 1;
+    }
+    if (state.shared.home.isActive() and !state.shared.fx.isActive() and !state.shared.yt.isActive()) {
+        if (uiFonts(ui_body, ui_small)) |f| home_mod.drawOverlay(buf, W, H, scale, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
+        if (state.shared.home.checking) spin_frame.* +%= 1;
     }
     if (state.shared.fx.isActive()) {
         if (uiFonts(ui_body, ui_small)) |f| file_explorer.drawOverlay(buf, W, H, scale, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
@@ -833,9 +839,9 @@ fn updateWindowAspectLocked(state: *GuiAppState, win: *zrame.Window, win_aspect:
 /// (usata da `scripts/gui-check.sh` per attendere stati reali invece di sleep
 /// fissi). Stampa SOLO quando la riga cambia rispetto a `prev`, così a riposo
 /// non scrive nulla. Con `shared.mutex` acquisito.
-fn emitTestStateLocked(state: *const GuiAppState, prev: *[1024]u8, prev_len: *usize) void {
+fn emitTestStateLocked(state: *const GuiAppState, prev: *[1536]u8, prev_len: *usize) void {
     const sh = &state.shared;
-    var buf: [1024]u8 = undefined;
+    var buf: [1536]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
 
     const path = decoder_mod.stripFragment(sh.current_file_path);
@@ -902,6 +908,9 @@ fn emitTestStateLocked(state: *const GuiAppState, prev: *[1024]u8, prev_len: *us
     if (srch.open and sb.w > 0 and sb.h > 0) {
         hit_w.print(";sbar={d},{d}", .{ sb.x + @divTrunc(sb.w, 2), sb.y + @divTrunc(sb.h, 2) }) catch {};
     } else hit_w.writeAll(";sbar=-") catch {};
+    if (sh.home.isActive() and sh.home.first_card_center[0] >= 0) {
+        hit_w.print(";h0={d},{d}", .{ sh.home.first_card_center[0], sh.home.first_card_center[1] }) catch {};
+    } else hit_w.writeAll(";h0=-") catch {};
     const hit_str = hit_buf[0..hit_w.end];
 
     w.print(
@@ -925,7 +934,7 @@ fn emitTestStateLocked(state: *const GuiAppState, prev: *[1024]u8, prev_len: *us
         },
     ) catch return;
     w.print(
-        "srch={d}:{d}:{d}:{d}:{d} fx={d}:{d}:{d}:{d}:{s}:{s} print={s} pjump={d} trunc={d} hov={d} anim={d}:{d} static={d}x{d}{s} hit={s}\n",
+        "srch={d}:{d}:{d}:{d}:{d} fx={d}:{d}:{d}:{d}:{s}:{s} home={d}:{d}:{d} yt={d} theme={s} print={s} pjump={d} trunc={d} hov={d} anim={d}:{d} static={d}x{d}{s} hit={s}\n",
         .{
             @intFromBool(srch.open),
             @intFromBool(srch.searching or srch.pending_restart),
@@ -938,6 +947,11 @@ fn emitTestStateLocked(state: *const GuiAppState, prev: *[1024]u8, prev_len: *us
             fx_thumbs_vis,
             @tagName(fx.sort_mode),
             fx_top,
+            @intFromBool(sh.home.isActive()),
+            @intFromBool(sh.home.checking),
+            if (sh.home.isActive()) sh.home.items.len else 0,
+            @intFromBool(sh.yt.isActive()),
+            @tagName(state.themeMode()),
             @tagName(sh.print.phase),
             @intFromBool(sh.page_jump_open),
             @intFromBool(sh.truncation_reason.len > 0),
@@ -983,7 +997,7 @@ fn renderWorker(
     const trace_on = getenv("ZUER_TRACE") != null;
     // ZUER_TEST_STATE=1: emette una riga `[state]` su stderr a ogni cambio stato.
     const test_state_on = getenv("ZUER_TEST_STATE") != null;
-    var last_state_buf: [1024]u8 = undefined;
+    var last_state_buf: [1536]u8 = undefined;
     var last_state_len: usize = 0;
     // Presentazioni di fila senza conferma del compositor (vedi le animazioni sotto).
     const anim_hidden_after = 4;
@@ -1103,7 +1117,7 @@ fn renderWorker(
         state.shared.ui_idle_s += frame_dt;
         print_mod.tick(&state.shared, frame_dt);
         const label_alpha = labelAlpha(state.shared.ui_idle_s);
-        const label_ch = @abs(label_alpha - last_label_alpha) > 0.002;
+        const label_ch = !state.shared.home.isActive() and @abs(label_alpha - last_label_alpha) > 0.002;
 
         // Caricamento in corso da oltre la soglia: anima lo spinner a 60 Hz finché
         // `applyDecoded` non azzera il flag. Sotto soglia si prosegue mostrando il
@@ -1393,6 +1407,10 @@ fn renderWorker(
             need_render = true;
             text_animating = true;
         }
+        if (state.shared.home.isActive() and state.shared.home.checking) {
+            need_render = true;
+            text_animating = true;
+        }
         if (state.shared.search.open and (state.shared.search.searching or state.shared.search.pending_restart)) {
             need_render = true;
             text_animating = true;
@@ -1584,7 +1602,7 @@ fn renderWorker(
             }
 
             if (!non_label_render and label_ch and full_frame_w == cur_w and full_frame_h == cur_h and
-                !last_mesh_dmabuf and !state.shared.fx.isActive() and !state.shared.yt.isActive() and
+                !last_mesh_dmabuf and !state.shared.fx.isActive() and !state.shared.yt.isActive() and !state.shared.home.isActive() and
                 !state.shared.search.open and !state.shared.help and !state.shared.info and state.shared.print.phase == .none)
             {
                 if (name_raster) |*r| {
@@ -2277,23 +2295,23 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     // Senza argomenti (scorciatoia di sistema, lancio dal menu: KDE non espande
-    // %f): coi build video si parte "da zero" — finestra vuota sul vetro con
-    // l'overlay di ricerca YouTube già aperto. Senza player video resta il
-    // fallback storico: sfoglia la home (su Windows USERPROFILE).
-    const yt_start = has_video and arg_path_opt == null;
-    const arg_path = arg_path_opt orelse home: {
-        if (yt_start) break :home "";
-        if (getenv("HOME") orelse getenv("USERPROFILE")) |h| break :home std.mem.span(h);
-        std.debug.print("Uso: zuer-gui [-f] <file|cartella>\n", .{});
-        std.process.exit(1);
-    };
+    // %f): parte sempre la schermata iniziale (#88), sia con sia senza player
+    // video. Con `launch_deferred` (macOS Finder su un percorso non apribile)
+    // non si mostra la schermata iniziale per evitare un lampeggio prima del
+    // messaggio di `openFromSystem`.
+    const empty_start = arg_path_opt == null;
+    const home_start = arg_path_opt == null and launch_deferred == null;
+    const arg_path = arg_path_opt orelse "";
     // Link YouTube come argomento: niente risoluzione file — si apre
     // direttamente lo stream nel player nativo (yt-dlp risolve titolo e URL su
     // un thread mentre il worker mostra lo spinner, vedi openById più sotto).
-    const yt_id: ?[]const u8 = if (has_video and !yt_start) yt_search.videoIdFromUrl(arg_path) else null;
+    const yt_id: ?[]const u8 = if (has_video and !empty_start) yt_search.videoIdFromUrl(arg_path) else null;
+    const arg_is_dir: bool = if (!empty_start and yt_id == null) blk: {
+        if (std.Io.Dir.cwd().statFile(io, arg_path, .{})) |st| break :blk st.kind == .directory else |_| break :blk false;
+    } else false;
     // Se l'argomento è una cartella, apri il primo file: la navigazione con le
     // frecce (e il prefetch) permette di sfogliare tutti i file della cartella.
-    const file_path = if (yt_start or yt_id != null)
+    const file_path = if (empty_start or yt_id != null)
         try gpa.dupe(u8, arg_path)
     else
         (nav.resolveInitialFile(io, gpa, arg_path) catch |e| {
@@ -2332,7 +2350,7 @@ pub fn main(init: std.process.Init) !void {
     // I MIDI suonano nel player solo-audio come gli mp3: stessa forma di finestra.
     const ext_kind: WinKind = if (has_video and layout.isMidiPath(file_path)) .video else layout.winKindFromExt(file_path);
     var header_dims: ?layout.ImageDims = null;
-    if (!yt_start and yt_id == null and (ext_kind == .image or ext_kind == .video or ext_kind == .mesh)) {
+    if (!empty_start and yt_id == null and (ext_kind == .image or ext_kind == .video or ext_kind == .mesh)) {
         loading = true;
         if (ext_kind == .image) header_dims = layout.imageDimsFromFile(gpa, clean_path);
     }
@@ -2352,16 +2370,14 @@ pub fn main(init: std.process.Init) !void {
         },
         .shared = .{
             .loading = loading,
+            .opened_as_dir = arg_is_dir,
         },
     };
     if (file_path.len > 0) {
         gui_state.shared.setSourceLocked(gpa, .{ .file = try gpa.dupe(u8, file_path) });
     }
-    if (yt_start) {
-        // Avvio "da zero": nessun contenuto (il worker presenta un frame
-        // trasparente sul vetro) e overlay di ricerca già aperto e pronto.
+    if (empty_start) {
         gui_state.shared.is_text = false;
-        gui_state.shared.yt.setActive(true);
     }
     // Contenuto decodificato: parte come testo vuoto (placeholder, deinit no-op)
     // e viene sostituito da `applyDecoded` — sul thread di decodifica o qui sotto.
@@ -2387,6 +2403,7 @@ pub fn main(init: std.process.Init) !void {
     defer if (has_video) gui_state.video.deinit();
     defer yt_search.deinit(&gui_state);
     defer file_explorer.deinit(&gui_state);
+    defer home_mod.deinit(&gui_state);
     defer if (gui_state.shared.av_src_video) |s| gpa.free(s);
 
     defer {
@@ -2406,12 +2423,12 @@ pub fn main(init: std.process.Init) !void {
         for (gui_state.pf.want) |w| if (w) |x| gpa.free(x);
     }
     // Con un URL (o all'avvio "da zero") non c'è cartella da sfogliare.
-    if (yt_id == null and !yt_start) try nav.initFileList(&gui_state);
+    if (yt_id == null and !empty_start) try nav.initFileList(&gui_state);
 
     // File piccolo: decodifica sincrona prima di creare la finestra, così può
     // dimensionarsi sull'immagine. I file grandi restano placeholder (spinner)
     // e vengono decodificati sul thread di background più sotto.
-    if (!yt_start and !gui_state.shared.loading) {
+    if (!empty_start and !gui_state.shared.loading) {
         var d = decoder_mod.decode(file_path, io, gpa);
         if (d == .err) {
             std.debug.print("Errore: {s}\n", .{d.err});
@@ -2438,7 +2455,7 @@ pub fn main(init: std.process.Init) !void {
     var decode_thread: ?std.Thread = null;
     defer if (decode_thread) |t| t.join();
     var early_size: u64 = 0;
-    if (yt_id == null and !yt_start and initial_loading) {
+    if (yt_id == null and !empty_start and initial_loading) {
         decode_thread = try std.Thread.spawn(.{}, nav.decodeInitial, .{ &gui_state, file_path, gui_state.nav.gen });
         var wait_ms: u32 = 600;
         if (getenv("ZUER_SHOW_WAIT_MS")) |v| wait_ms = std.fmt.parseInt(u32, std.mem.span(v), 10) catch wait_ms;
@@ -2457,8 +2474,8 @@ pub fn main(init: std.process.Init) !void {
     // variante video (il decoder media ritorna solo un poster `.image`), quindi
     // `winKindFromDecoded` classificherebbe un video come immagine e `setupVideo`
     // non partirebbe mai (video fermo sul poster). L'estensione ha la priorità.
-    const win_kind: WinKind = if (yt_start)
-        .generic // finestra widescreen neutra per la griglia di ricerca
+    const win_kind: WinKind = if (empty_start)
+        .generic // finestra widescreen neutra per la schermata iniziale
     else if (yt_id != null or ext_kind == .video)
         .video
     else if (initial_loading)
@@ -2544,7 +2561,15 @@ pub fn main(init: std.process.Init) !void {
     // contenuto. Impostata prima di `win.run()` (dove partono le callback).
     gui_state.win = win;
     nav.windowReady(&gui_state);
-    if (launch_deferred) |p| file_explorer.openFromSystem(&gui_state, p);
+    if (home_start) {
+        home_mod.open(&gui_state);
+    } else if (launch_deferred) |p| {
+        file_explorer.openFromSystem(&gui_state, p);
+    } else if (yt_id == null) {
+        // Registra nei recenti l'argomento aperto di proposito (file o cartella)
+        // in background, senza mai rallentare l'avvio.
+        home_mod.recordAsync(&gui_state, if (arg_is_dir) arg_path else file_path, arg_is_dir);
+    }
 
     // Spawna il thread lavoratore per il rendering offscreen e compositing
     const thread = try std.Thread.spawn(.{}, renderWorker, .{ win, &gui_state, &composited_rgba });
@@ -2585,7 +2610,7 @@ pub fn main(init: std.process.Init) !void {
     // Percorso sincrono: il file iniziale è già pronto → precarica subito i
     // vicini. (Nel percorso async lo fa `decodeInitial` dopo aver installato
     // il contenuto, per non decodificare in parallelo al decode iniziale.)
-    if (!yt_start and !initial_loading) nav.schedulePrefetchAround(&gui_state);
+    if (!empty_start and !initial_loading) nav.schedulePrefetchAround(&gui_state);
 
     installTermHandlers(win);
     // Un errore della connessione col compositor (anche uno di protocollo, che
@@ -2596,6 +2621,24 @@ pub fn main(init: std.process.Init) !void {
         std.log.err("zuer: la finestra si è chiusa per un errore ({s})", .{@errorName(e)});
         code = 1;
     };
+    // Registra nei recenti il file mostrato alla chiusura (solo file reali su
+    // disco, mai YouTube/errori/schermata iniziale; per una cartella aperta come
+    // tale senza navigare altrove resta registrata la sola cartella).
+    {
+        gui_state.shared.mutex.lockUncancelable(io);
+        const exit_path: ?[]u8 = if (gui_state.shared.source == .file and
+            !gui_state.shared.home.isActive() and
+            !gui_state.shared.opened_as_dir and
+            gui_state.shared.current_file_path.len > 0)
+            (gpa.dupe(u8, gui_state.shared.current_file_path) catch null)
+        else
+            null;
+        gui_state.shared.mutex.unlock(io);
+        if (exit_path) |p| {
+            defer gpa.free(p);
+            recent_mod.recordDefault(io, gpa, p, false);
+        }
+    }
     // Esc/chiusura: esci SUBITO. NON aspettare il join dei thread di decode: possono
     // essere dentro una decodifica non interrompibile in un plugin .so, e attenderli
     // renderebbe Esc lento. Un viewer non ha stato da salvare; il SO libera

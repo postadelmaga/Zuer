@@ -20,6 +20,7 @@ const videomod = @import("video.zig");
 const nav = @import("nav.zig");
 const yt_search = @import("yt_search.zig");
 const file_explorer = @import("file_explorer.zig");
+const home_mod = @import("home.zig");
 const card_grid = @import("card_grid.zig");
 const search_bar = @import("search_bar.zig");
 const anim_ctrl = @import("anim_ctrl.zig");
@@ -599,12 +600,15 @@ fn toggleVoxel(app_state: *GuiAppState) void {
 /// End, Backspace e Canc lavorano sempre sul testo (zicro.line_edit).
 fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
     var need_save_queue = false;
+    var home_refresh_gen: ?u32 = null;
     defer if (need_save_queue) yt_search.saveQueue(app_state);
+    defer if (home_refresh_gen) |g| home_mod.submitRefresh(app_state, g);
     app_state.shared.mutex.lockUncancelable(app_state.io);
     defer app_state.shared.mutex.unlock(app_state.io);
     const yt = &app_state.shared.yt;
     if (!yt.isActive()) {
-        if (key == KEY_Y and !app_state.ctrl_down) {
+        if (key == KEY_Y and !app_state.ctrl_down and build_options.video) {
+            home_mod.closeLocked(app_state);
             yt.setActive(true);
             yt.prewarm_sel = -2; // overlay appena aperto: il motore si preavvia di nuovo
             yt_search.populateDemoIfEnabledLocked(app_state);
@@ -647,6 +651,9 @@ fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
         KEY_ESC => {
             yt.setActive(false);
             _ = yt.scroll.onRelease();
+            if (app_state.shared.source == .none and !app_state.shared.loading and !app_state.shared.fx.isActive()) {
+                home_refresh_gen = home_mod.openLocked(app_state);
+            }
             app_state.shared.file_changed = true;
         },
         KEY_LEFT, KEY_RIGHT => if (shift or yt.sel < 0) {
@@ -754,6 +761,7 @@ pub fn textCallback(win: *zrame.Window, bytes: [4]u8, len: u8, user: ?*anyopaque
         }
         return;
     }
+    if (app_state.shared.home.isActive()) return;
     const srch = &app_state.shared.search;
     if (srch.swallow_text) {
         srch.swallow_text = false;
@@ -910,6 +918,13 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     }
     // Esc chiude prima un eventuale popup guida/info aperto sopra il documento.
     if (key == KEY_ESC and closePopup(app_state)) return;
+
+    // Schermata iniziale (#88): frecce/Invio/Canc/e/y/Esc (lascia passare `h`).
+    if (home_mod.handleKey(app_state, win, key)) return;
+    if (app_state.shared.home.isActive()) {
+        if (!ctrl and key == KEY_H) togglePopup(app_state, .help);
+        return;
+    }
 
     // Ctrl+F (⌘F su macOS): apre la barra di ricerca su testo/codice/Markdown/tabelle/PDF
     // (o seleziona tutto il campo se già aperta). No-op su immagini, video e 3D.
@@ -1254,6 +1269,8 @@ fn handleScroll(app_state: *GuiAppState, win: *zrame.Window, axis: u32, value: f
     if (yt_search.handleWheel(app_state, win, axis, value)) return;
     // Esploratore file aperto: la rotella sfoglia la griglia delle voci.
     if (file_explorer.handleWheel(app_state, win, axis, value)) return;
+    // Schermata iniziale aperta: la rotella scorre i recenti.
+    if (home_mod.handleWheel(app_state, axis, value)) return;
     // Snapshot sotto lock (stesso pattern di `is_pdf` nel key handler):
     // `is_text` è riscritto da `applyDecoded` sui thread loader.
     app_state.shared.mutex.lockUncancelable(app_state.io);
@@ -1344,6 +1361,8 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
     // Esploratore file aperto: hover seleziona; su una cartella click sinistro
     // entra e destro avvia l'anteprima; su un file qualsiasi tasto la apre.
     if (file_explorer.handleMouse(app_state, win, event)) return true;
+    // Schermata iniziale aperta (#88): azioni rapide e recenti.
+    if (home_mod.handleMouse(app_state, win, event)) return true;
     // Barra di ricerca aperta: consuma clic, doppio clic e trascinamento nel
     // proprio rettangolo (posiziona cursore / seleziona nel campo); rotella e
     // tasto destro continuano ad agire su documento e finestra.
