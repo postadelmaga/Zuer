@@ -1,0 +1,921 @@
+#!/usr/bin/env bash
+# Prove automatiche della finestra grafica di Zuer in sway headless.
+#
+# Uso:
+#   scripts/gui-check.sh [percorso/zuer-gui]
+#
+# Requisiti: sway, wayland-scanner, cc, pkg-config (wayland-client, xkbcommon),
+# python3, dbus-daemon; grim (facoltativo, solo per screenshot in caso di errore).
+# Nessuna finestra sul desktop dell'utente, nessun audio, nessuna modifica agli
+# appunti o al file manager reali (xdg-open, wl-copy e D-Bus sono isolati).
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="${1:-$REPO/zig-out/bin/zuer-gui}"
+if [[ ! -x "$BIN" ]]; then
+    echo "gui-check: binario non trovato o non eseguibile: $BIN" >&2
+    exit 1
+fi
+BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+
+for tool in sway wayland-scanner cc pkg-config python3 dbus-daemon; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "gui-check: strumento mancante: $tool" >&2
+        exit 1
+    fi
+done
+
+mkdir -p "$REPO/zig-out/tmp"
+export TMPDIR="$REPO/zig-out/tmp"
+WORK="$(mktemp -d "$REPO/zig-out/tmp/gui-check.XXXXXX")"
+FAIL_SHOTS="$REPO/zig-out/tmp/gui-check-fail"
+
+SWAY_PID=""
+DBUS_PID=""
+MOCK_DBUS_PID=""
+KBM_PID=""
+VP_PID=""
+ZUER_PID=""
+
+cleanup() {
+    set +e
+    for pid in "$ZUER_PID" "$KBM_PID" "$VP_PID" "$MOCK_DBUS_PID" "$DBUS_PID" "$SWAY_PID"; do
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+    exec 3>&- 2>/dev/null || true
+    exec 4>&- 2>/dev/null || true
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+# ── 1. Compila l'harness Wayland (tastiera e puntatore virtuali) ──────────────
+mkdir -p "$WORK/bin" "$WORK/fakebin" "$WORK/run" "$WORK/home" "$WORK/cache" "$WORK/fixtures" "$WORK/logs"
+chmod 700 "$WORK/run"
+
+HARNESS="$REPO/scripts/gui-harness"
+wayland-scanner client-header "$HARNESS/vk.xml" "$WORK/bin/vk.h"
+wayland-scanner private-code "$HARNESS/vk.xml" "$WORK/bin/vk.c"
+wayland-scanner client-header "$HARNESS/vp.xml" "$WORK/bin/vp.h"
+wayland-scanner private-code "$HARNESS/vp.xml" "$WORK/bin/vp.c"
+WL_CFLAGS="$(pkg-config --cflags wayland-client xkbcommon)"
+WL_LIBS="$(pkg-config --libs wayland-client xkbcommon)"
+cc -O2 -I"$WORK/bin" $WL_CFLAGS "$HARNESS/kbm.c" "$WORK/bin/vk.c" -o "$WORK/bin/kbm" $WL_LIBS
+cc -O2 -I"$WORK/bin" $WL_CFLAGS "$HARNESS/vp.c" "$WORK/bin/vp.c" -o "$WORK/bin/vp" $WL_LIBS -lm
+
+# ── 2. Fake xdg-open e fake wl-copy isolati ──────────────────────────────────
+cat > "$WORK/fakebin/xdg-open" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$WORK/xdg.log"
+exit 0
+EOF
+chmod +x "$WORK/fakebin/xdg-open"
+
+cat > "$WORK/fakebin/wl-copy" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+mime="text/plain"
+while [[ \$# -gt 0 ]]; do
+    case "\$1" in
+        -t|--type) mime="\$2"; shift 2 ;;
+        --type=*)  mime="\${1#--type=}"; shift ;;
+        *) shift ;;
+    esac
+done
+# Breve ritardo intenzionale per catturare eventuali uscite premature prima della
+# fine della copia asincrona (regressione di 14ecddf: clipboard.waitCopies).
+tmp="$WORK/clip.bin.tmp.\$\$"
+cat > "\$tmp"
+sleep 0.12
+printf '%s\n' "\$mime" > "$WORK/clip.mime"
+mv "\$tmp" "$WORK/clip.bin"
+EOF
+chmod +x "$WORK/fakebin/wl-copy"
+
+# ── 3. Genera le fixture deterministiche con solo stdlib Python ──────────────
+python3 - "$WORK/fixtures" <<'PY'
+import os, struct, sys, time, zipfile, zlib
+
+root = sys.argv[1]
+
+def make_png(w, h, rgba_fn):
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        for x in range(w):
+            raw.extend(rgba_fn(x, y))
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 1)) + chunk(b"IEND", b"")
+
+# Testo lungo (scrollbar verticale garantita)
+with open(os.path.join(root, "long.txt"), "w", encoding="utf-8") as f:
+    for i in range(1, 260):
+        f.write(f"Riga {i:03d}: parola chiave zzz e testo di prova per selezione e scorrimento.\n")
+
+# File con lunghezza del percorso reale esattamente potenza di 2 (128 o 256 byte):
+# così un free senza sentinella su realPathFileAlloc salta sempre bucket (5f03c3b).
+real_root = os.path.realpath(root)
+target_len = 128 if len(real_root) + 12 <= 128 else 256
+pad_n = max(1, target_len - len(real_root) - 1 - len("rev_.txt"))
+rev_name = f"rev_{'a' * pad_n}.txt"
+rev_path = os.path.join(root, rev_name)
+with open(rev_path, "w", encoding="utf-8") as f:
+    f.write("file di prova per Mostra nella cartella\n")
+with open(os.path.join(root, "rev_path.txt"), "w", encoding="utf-8") as f:
+    f.write(rev_path)
+
+# Immagine PNG 1200x800 con alpha (abbastanza grande da far durare encodePng qualche decina di ms)
+row_even = bytes([0] + [200, 120, 80, 255, 80, 180, 220, 160] * 600)
+row_odd = bytes([0] + [90, 210, 140, 200, 230, 90, 110, 255] * 600)
+raw_big = (row_even + row_odd) * 400
+def chunk_raw(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+ihdr_big = struct.pack(">IIBBBBB", 1200, 800, 8, 6, 0, 0, 0)
+with open(os.path.join(root, "img.png"), "wb") as f:
+    f.write(b"\x89PNG\r\n\x1a\n" + chunk_raw(b"IHDR", ihdr_big) + chunk_raw(b"IDAT", zlib.compress(raw_big, 1)) + chunk_raw(b"IEND", b""))
+
+# PDF a 60 pagine: "zeta" solo a pag. 20, "zebra" solo a pag. 40
+def make_pdf(path, num_pages, page_texts):
+    objs = []
+    # 1: Catalog, 2: Pages, 3: Font Helvetica
+    objs.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    kids = " ".join(f"{4 + i * 2} 0 R" for i in range(num_pages)).encode()
+    objs.append(b"<< /Type /Pages /Kids [" + kids + b"] /Count " + str(num_pages).encode() + b" >>")
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    for p in range(1, num_pages + 1):
+        txt = page_texts.get(p, f"Pagina {p} documento di prova")
+        stream = f"BT /F1 18 Tf 72 720 Td ({txt}) Tj ET\n".encode()
+        page_id = 4 + (p - 1) * 2
+        cont_id = page_id + 1
+        objs.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {cont_id} 0 R >>".encode()
+        )
+        objs.append(f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"endstream")
+    out = bytearray(b"%PDF-1.4\n")
+    offs = [0]
+    for idx, obj in enumerate(objs, 1):
+        offs.append(len(out))
+        out.extend(f"{idx} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode())
+    for off in offs[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode())
+    out.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    with open(path, "wb") as f:
+        f.write(out)
+
+make_pdf(os.path.join(root, "pdf60.pdf"), 60, {20: "Questa pagina contiene zeta soltanto", 40: "Qui compare zebra unica volta"})
+
+# Cartella link Markdown
+ldir = os.path.join(root, "links")
+os.makedirs(os.path.join(ldir, "sub"), exist_ok=True)
+with open(os.path.join(ldir, "a.md"), "w", encoding="utf-8") as f:
+    f.write("# Indice\n\n[vai al file c](c.txt)\n\n[vai alla sezione due](altro.md#sezione-due)\n")
+with open(os.path.join(ldir, "b.txt"), "w", encoding="utf-8") as f:
+    f.write("contenuto b\n")
+with open(os.path.join(ldir, "c.txt"), "w", encoding="utf-8") as f:
+    f.write("contenuto c\n")
+with open(os.path.join(ldir, "d.txt"), "w", encoding="utf-8") as f:
+    f.write("contenuto d\n")
+with open(os.path.join(ldir, "altro.md"), "w", encoding="utf-8") as f:
+    f.write("# Altro documento\n\n")
+    for i in range(1, 95):
+        f.write(f"Paragrafo {i:02d} per spingere la sezione in basso nel documento.\n\n")
+    f.write("## Sezione Due\n\nArrivato alla sezione due!\n")
+    for i in range(1, 40):
+        f.write(f"Coda {i:02d} sotto la sezione due.\n\n")
+
+# 20 PNG per test esploratore filtro + miniature
+pdir = os.path.join(root, "png20")
+os.makedirs(pdir, exist_ok=True)
+for i in range(20):
+    c = (i * 12) % 256
+    with open(os.path.join(pdir, f"img_{i:02d}.png"), "wb") as f:
+        f.write(make_png(48, 36, lambda x, y, c=c: (c, (x * 5) % 256, 200, 255)))
+
+# 3 sottocartelle con date diverse per test ordinamento per data
+ddir = os.path.join(root, "dirs")
+os.makedirs(ddir, exist_ok=True)
+for name, ts in [("dir_a", 1650000000), ("dir_c", 1710000000), ("dir_b", 1760000000)]:
+    p = os.path.join(ddir, name)
+    os.makedirs(p, exist_ok=True)
+    os.utime(p, (ts, ts))
+with open(os.path.join(ddir, "z_file.txt"), "w", encoding="utf-8") as f:
+    f.write("file nella cartella dirs\n")
+
+# Workbook .xlsx minimale a 2 fogli ("Uno" e "Due") entrambi con "ciao"
+def make_xlsx(path):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '</Types>')
+        z.writestr("_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>')
+        z.writestr("xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets>'
+            '<sheet name="Uno" sheetId="1" r:id="rId1"/>'
+            '<sheet name="Due" sheetId="2" r:id="rId2"/>'
+            '</sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>'
+            '</Relationships>')
+        z.writestr("xl/worksheets/sheet1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>Colonna</t></is></c><c r="B1" t="inlineStr"><is><t>Valore</t></is></c></row>'
+            '<row r="2"><c r="A2" t="inlineStr"><is><t>ciao</t></is></c><c r="B2" t="inlineStr"><is><t>primo</t></is></c></row>'
+            '</sheetData></worksheet>')
+        z.writestr("xl/worksheets/sheet2.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>Colonna</t></is></c><c r="B1" t="inlineStr"><is><t>Valore</t></is></c></row>'
+            '<row r="2"><c r="A2" t="inlineStr"><is><t>ciao</t></is></c><c r="B2" t="inlineStr"><is><t>secondo</t></is></c></row>'
+            '<row r="3"><c r="A3" t="inlineStr"><is><t>ciao ancora</t></is></c><c r="B3" t="inlineStr"><is><t>terzo</t></is></c></row>'
+            '</sheetData></worksheet>')
+
+make_xlsx(os.path.join(root, "wb.xlsx"))
+PY
+
+# ── 4. Avvia dbus-daemon isolato + mock FileManager1 ─────────────────────────
+dbus-daemon --session --fork --print-address --print-pid > "$WORK/dbus.info"
+DBUS_ADDR="$(sed -n '1p' "$WORK/dbus.info")"
+DBUS_PID="$(sed -n '2p' "$WORK/dbus.info")"
+export DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR"
+
+python3 "$HARNESS/mock_dbus_fm.py" "$WORK/dbus.log" "$WORK/dbus.ready" >"$WORK/logs/dbus_mock.log" 2>&1 &
+MOCK_DBUS_PID=$!
+for _ in $(seq 1 60); do
+    [[ -f "$WORK/dbus.ready" ]] && break
+    sleep 0.05
+done
+if [[ ! -f "$WORK/dbus.ready" ]]; then
+    echo "gui-check: mock D-Bus non partito" >&2
+    cat "$WORK/logs/dbus_mock.log" >&2
+    exit 1
+fi
+
+# ── 5. Avvia sway headless isolato (1000x700, finestra tiled fissa a 0,0) ────
+cat > "$WORK/sway.conf" <<'EOF'
+output HEADLESS-1 resolution 1000x700
+default_border none
+default_floating_border none
+gaps inner 0
+gaps outer 0
+EOF
+
+export XDG_RUNTIME_DIR="$WORK/run"
+export WLR_BACKENDS=headless
+export WLR_RENDERER=pixman
+export WLR_LIBINPUT_NO_DEVICES=1
+export XDG_CONFIG_HOME="$WORK/home/.config"
+export XDG_DATA_HOME="$WORK/home/.local/share"
+export XDG_CACHE_HOME="$WORK/cache"
+export HOME="$WORK/home"
+export PIPEWIRE_RUNTIME_DIR=/nonexistent
+export PULSE_SERVER=/nonexistent
+export ZUER_MPV_OPTS=ao=null
+export PATH="$WORK/fakebin:$PATH"
+
+sway -c "$WORK/sway.conf" >"$WORK/logs/sway.log" 2>&1 &
+SWAY_PID=$!
+WAYLAND_SOCK=""
+for _ in $(seq 1 100); do
+    if [[ -S "$WORK/run/wayland-1" ]]; then
+        WAYLAND_SOCK="wayland-1"
+        break
+    fi
+    if [[ -S "$WORK/run/wayland-0" ]]; then
+        WAYLAND_SOCK="wayland-0"
+        break
+    fi
+    sleep 0.05
+done
+if [[ -z "$WAYLAND_SOCK" ]]; then
+    echo "gui-check: sway headless non partito" >&2
+    cat "$WORK/logs/sway.log" >&2
+    exit 1
+fi
+export WAYLAND_DISPLAY="$WAYLAND_SOCK"
+unset DISPLAY
+
+# Avvia tastiera e puntatore virtuali persistenti su FIFO
+mkfifo "$WORK/kbm.fifo" "$WORK/vp.fifo"
+exec 3<>"$WORK/kbm.fifo"
+exec 4<>"$WORK/vp.fifo"
+"$WORK/bin/kbm" <"$WORK/kbm.fifo" >"$WORK/logs/kbm.log" 2>&1 &
+KBM_PID=$!
+"$WORK/bin/vp" <"$WORK/vp.fifo" >"$WORK/logs/vp.log" 2>&1 &
+VP_PID=$!
+sleep 0.15
+
+# ── 6. Helper di guida e verifica stato ──────────────────────────────────────
+CUR_LOG=""
+CUR_NAME=""
+PASS=0
+FAIL=0
+START_ALL="$(date +%s)"
+
+kb() {
+    printf '%s\n' "$1" >&3
+}
+
+ptr() {
+    printf '%s\n' "$1" >&4
+}
+
+# Mappa carattere ASCII minuscolo/numero -> codice tasto evdev US
+char_to_code() {
+    case "$1" in
+        a) echo 30 ;; b) echo 48 ;; c) echo 46 ;; d) echo 32 ;; e) echo 18 ;;
+        f) echo 33 ;; g) echo 34 ;; h) echo 35 ;; i) echo 23 ;; j) echo 36 ;;
+        k) echo 37 ;; l) echo 38 ;; m) echo 50 ;; n) echo 49 ;; o) echo 24 ;;
+        p) echo 25 ;; q) echo 16 ;; r) echo 19 ;; s) echo 31 ;; t) echo 20 ;;
+        u) echo 22 ;; v) echo 47 ;; w) echo 17 ;; x) echo 45 ;; y) echo 21 ;;
+        z) echo 44 ;; /) echo 53 ;; *) return 1 ;;
+    esac
+}
+
+type_text() {
+    local text="$1"
+    local delay="${2:-0.02}"
+    local i ch code
+    for ((i = 0; i < ${#text}; i++)); do
+        ch="${text:i:1}"
+        code="$(char_to_code "$ch")"
+        kb "k $code"
+        sleep "$delay"
+    done
+}
+
+ctrl_key() {
+    printf 'd 29\nm 4\nk %s\nu 29\nm 0\n' "$1" >&3
+    sleep 0.08
+}
+
+last_state_line() {
+    grep '^\[state\] ' "$CUR_LOG" 2>/dev/null | tail -n 1 || true
+}
+
+# Attende una riga [state] che soddisfi l'espressione regolare (timeout in ms).
+wait_state() {
+    local regex="$1"
+    local timeout_ms="${2:-6000}"
+    local start_ms now_ms line
+    start_ms="$(date +%s%3N)"
+    while true; do
+        if [[ -n "$ZUER_PID" ]] && ! kill -0 "$ZUER_PID" 2>/dev/null; then
+            return 2
+        fi
+        line="$(last_state_line)"
+        if [[ -n "$line" ]] && grep -qE "$regex" <<<"$line"; then
+            return 0
+        fi
+        now_ms="$(date +%s%3N)"
+        if (( now_ms - start_ms >= timeout_ms )); then
+            return 1
+        fi
+        sleep 0.04
+    done
+}
+
+# Estrae la coordinata X,Y di un rettangolo `hit=...;key=X,Y` dall'ultima riga [state].
+get_hit_xy() {
+    local key="$1"
+    local line val
+    line="$(last_state_line)"
+    val="$(sed -nE "s/.*${key}=([0-9]+,[0-9]+).*/\1/p" <<<"$line")"
+    if [[ -z "$val" ]]; then
+        return 1
+    fi
+    printf '%s %s\n' "${val%,*}" "${val#*,}"
+}
+
+get_scroll_y() {
+    local line
+    line="$(last_state_line)"
+    sed -nE 's/.*scroll=-?[0-9]+,(-?[0-9]+).*/\1/p' <<<"$line"
+}
+
+get_pan_xy() {
+    local line
+    line="$(last_state_line)"
+    sed -nE 's/.*pan=(-?[0-9]+,-?[0-9]+).*/\1/p' <<<"$line"
+}
+
+shot_on_fail() {
+    if command -v grim >/dev/null 2>&1; then
+        mkdir -p "$FAIL_SHOTS"
+        grim "$FAIL_SHOTS/${CUR_NAME}.png" 2>/dev/null || true
+        echo "    screenshot salvato: $FAIL_SHOTS/${CUR_NAME}.png" >&2
+    fi
+}
+
+start_app() {
+    CUR_NAME="$1"
+    shift
+    CUR_LOG="$WORK/logs/${CUR_NAME}.log"
+    : > "$CUR_LOG"
+    : > "$WORK/dbus.log"
+    : > "$WORK/xdg.log"
+    rm -f "$WORK/clip.bin" "$WORK/clip.mime"
+    ZUER_TEST_STATE=1 "$BIN" "$@" >"$CUR_LOG" 2>&1 &
+    ZUER_PID=$!
+    # Attendi prima riga [state] con caricamento finito (load=0) e configure 1000px
+    if ! wait_state 'load=0' 8000; then
+        return 1
+    fi
+    sleep 0.12
+    return 0
+}
+
+# Verifica che zuer-gui sia vivo, chiude con Esc (o più Esc se serve), controlla rc=0 e nessun panic.
+finish_app() {
+    local max_esc="${1:-3}"
+    local rc=0
+    if [[ -z "$ZUER_PID" ]]; then
+        return 0
+    fi
+    if ! kill -0 "$ZUER_PID" 2>/dev/null; then
+        wait "$ZUER_PID" 2>/dev/null || rc=$?
+        ZUER_PID=""
+        echo "    zuer-gui era già morto prima della chiusura (rc=$rc)" >&2
+        return 1
+    fi
+    local i
+    for ((i = 0; i < max_esc; i++)); do
+        kb "k 1"
+        for _ in $(seq 1 40); do
+            if ! kill -0 "$ZUER_PID" 2>/dev/null; then
+                break 2
+            fi
+            sleep 0.05
+        done
+    done
+    if kill -0 "$ZUER_PID" 2>/dev/null; then
+        kill "$ZUER_PID" 2>/dev/null || true
+        wait "$ZUER_PID" 2>/dev/null || true
+        ZUER_PID=""
+        echo "    zuer-gui non si è chiuso con Esc" >&2
+        return 1
+    fi
+    wait "$ZUER_PID" || rc=$?
+    ZUER_PID=""
+    if (( rc != 0 )); then
+        echo "    codice di uscita non zero: rc=$rc" >&2
+        return 1
+    fi
+    if grep -qiE 'panic:|Segmentation fault|reached unreachable|memory leak|error\(gpa\)' "$CUR_LOG"; then
+        echo "    rilevato panic/crash/leak nel log:" >&2
+        grep -iE 'panic:|Segmentation fault|reached unreachable|memory leak|error\(gpa\)' "$CUR_LOG" | head -n 5 >&2
+        return 1
+    fi
+    return 0
+}
+
+# Esegue un caso di prova in isolamento e registra PASS/FAIL.
+run_case() {
+    local name="$1"
+    local fn="$2"
+    local t0 t1 dt
+    t0="$(date +%s%3N)"
+    CUR_NAME="$name"
+    if "$fn"; then
+        t1="$(date +%s%3N)"
+        dt=$(( t1 - t0 ))
+        printf '  [OK]   %-34s (%d ms)\n' "$name" "$dt"
+        PASS=$(( PASS + 1 ))
+    else
+        shot_on_fail
+        # Assicura che il processo sia terminato prima del caso successivo
+        if [[ -n "$ZUER_PID" ]] && kill -0 "$ZUER_PID" 2>/dev/null; then
+            kill "$ZUER_PID" 2>/dev/null || true
+            wait "$ZUER_PID" 2>/dev/null || true
+        fi
+        ZUER_PID=""
+        t1="$(date +%s%3N)"
+        dt=$(( t1 - t0 ))
+        printf '  [FAIL] %-34s (%d ms)\n' "$name" "$dt" >&2
+        echo "    ultimo stato: $(last_state_line)" >&2
+        tail -n 15 "$CUR_LOG" 2>/dev/null | sed 's/^/    | /' >&2
+        FAIL=$(( FAIL + 1 ))
+    fi
+}
+
+# ── 7. Casi di prova ─────────────────────────────────────────────────────────
+
+# 1a. Trascinamento scrollbar rilasciato sopra la barra di ricerca (ab0d71b)
+case_drag_release_search_bar() {
+    start_app drag_release_search_bar "$WORK/fixtures/long.txt" || return 1
+    ctrl_key 33 # Ctrl+F
+    wait_state 'srch=1:.*sbar=[0-9]+,[0-9]+' 4000 || return 1
+    type_text "zzz" 0.02
+    wait_state 'srch=1:0:1:' 4000 || return 1
+    read -r sx sy < <(get_hit_xy sbar) || return 1
+
+    # Aggancia lo scrollbar sul bordo destro (x=994), trascina giù, rilascia sulla barra
+    ptr "m 994 30"
+    sleep 0.08
+    ptr "d"
+    sleep 0.06
+    ptr "m 994 260"
+    sleep 0.10
+    ptr "m $sx $sy"
+    sleep 0.06
+    ptr "u"
+    wait_state 'sel=[01]:0:0' 2000 || return 1
+
+    local y_after y_moved
+    y_after="$(get_scroll_y)"
+    ptr "m 500 560"
+    sleep 0.15
+    y_moved="$(get_scroll_y)"
+    if [[ "$y_after" != "$y_moved" ]]; then
+        echo "    lo scroll è rimasto agganciato dopo il rilascio su sbar: $y_after -> $y_moved" >&2
+        return 1
+    fi
+    finish_app 3
+}
+
+# 1b. Trascinamento selezione rilasciato sull'etichetta nome file (14ecddf)
+case_drag_release_filename() {
+    start_app drag_release_filename "$WORK/fixtures/long.txt" || return 1
+    ptr "m 500 300"
+    wait_state 'lbl=[0-9]+,[0-9]+' 3000 || return 1
+    read -r lx ly < <(get_hit_xy lbl) || return 1
+
+    # Inizia selezione testo nel documento, rilascia sopra l'etichetta nome file
+    ptr "m 200 220"
+    sleep 0.06
+    ptr "d"
+    sleep 0.06
+    ptr "m 360 260"
+    sleep 0.06
+    ptr "m $lx $ly"
+    sleep 0.06
+    ptr "u"
+    wait_state 'sel=[01]:0:0' 2000 || return 1
+
+    # Muovi ancora: la selezione non deve riprendere e nessun file manager deve aprirsi
+    ptr "m 120 400"
+    sleep 0.12
+    if grep -q 'sel=[01]:1:' <<<"$(last_state_line)"; then
+        echo "    la selezione è rimasta agganciata dopo il rilascio sull'etichetta" >&2
+        return 1
+    fi
+    if [[ -s "$WORK/dbus.log" || -s "$WORK/xdg.log" ]]; then
+        echo "    il rilascio di un drag ha attivato Mostra nella cartella" >&2
+        return 1
+    fi
+    finish_app 2
+}
+
+# 1c. Trascinamento selezione rilasciato sul pulsante stampa (14ecddf)
+case_drag_release_print() {
+    start_app drag_release_print "$WORK/fixtures/long.txt" || return 1
+    ptr "m 500 300"
+    wait_state 'pb=[0-9]+,[0-9]+' 3000 || return 1
+    read -r px py < <(get_hit_xy pb) || return 1
+
+    ptr "m 200 220"
+    sleep 0.06
+    ptr "d"
+    sleep 0.06
+    ptr "m 360 260"
+    sleep 0.06
+    ptr "m $px $py"
+    sleep 0.06
+    ptr "u"
+    wait_state 'sel=[01]:0:0' 2000 || return 1
+    sleep 0.10
+    if ! grep -q 'print=none' <<<"$(last_state_line)"; then
+        echo "    il rilascio di un drag sul pulsante stampa ha aperto la stampa" >&2
+        return 1
+    fi
+    finish_app 2
+}
+
+# 1d. Trascinamento pan PDF rilasciato su «N / Tot» (14ecddf)
+case_drag_release_pdf_hud() {
+    start_app drag_release_pdf_hud "$WORK/fixtures/pdf60.pdf" || return 1
+    wait_state 'page=1/60' 5000 || return 1
+    # Zooma con '=' (evdev 13, 2 passi -> 1.21x) per abilitare il pan col sinistro.
+    kb "k 13"; sleep 0.05
+    kb "k 13"
+    wait_state 'zoom=(1\.[1-9]|[2-9]\.)' 3000 || { echo "    zoom sul PDF non riuscito" >&2; return 1; }
+    # Attendi la scomparsa del micro-HUD zoom (1.8 s) e muovi il puntatore per
+    # far ricomparire «1 / 60» mantenendo zoom > 1.
+    local found_hud=0 i
+    for i in $(seq 1 30); do
+        ptr "m $((480 + (i % 5) * 8)) 350"
+        if wait_state 'hud=[0-9]+,[0-9]+' 120; then
+            found_hud=1
+            break
+        fi
+    done
+    if (( found_hud == 0 )); then
+        echo "    HUD «1 / 60» non ricomparso dopo lo zoom" >&2
+        return 1
+    fi
+    read -r hx hy < <(get_hit_xy hud) || return 1
+
+    # Inizia pan al centro e rilascia sopra «1 / 60»
+    ptr "m 500 350"
+    sleep 0.06
+    ptr "d"
+    sleep 0.06
+    ptr "m 420 300"
+    sleep 0.06
+    ptr "m $hx $hy"
+    sleep 0.06
+    ptr "u"
+    sleep 0.12
+    local pan_after pan_moved
+    pan_after="$(get_pan_xy)"
+    ptr "m 250 180"
+    sleep 0.12
+    pan_moved="$(get_pan_xy)"
+    if [[ "$pan_after" != "$pan_moved" ]]; then
+        echo "    il pan è rimasto agganciato dopo il rilascio su N/Tot: $pan_after -> $pan_moved" >&2
+        return 1
+    fi
+    if ! grep -q 'pjump=0' <<<"$(last_state_line)"; then
+        echo "    il rilascio di un drag su N/Tot ha aperto il salto pagina" >&2
+        return 1
+    fi
+    finish_app 2
+}
+
+# 2. Clic sul nome del file due volte (cattura il crash 5f03c3b di reveal.zig)
+case_click_filename_twice() {
+    local rev_file
+    rev_file="$(cat "$WORK/fixtures/rev_path.txt")"
+    start_app click_filename_twice "$rev_file" || return 1
+    ptr "m 500 300"
+    wait_state 'lbl=[0-9]+,[0-9]+' 3000 || return 1
+    read -r lx ly < <(get_hit_xy lbl) || return 1
+
+    for _ in 1 2; do
+        ptr "m $lx $ly"
+        sleep 0.05
+        ptr "d"
+        sleep 0.04
+        ptr "u"
+        sleep 0.18
+        if ! kill -0 "$ZUER_PID" 2>/dev/null; then
+            echo "    zuer-gui è andato in crash al clic sul nome del file" >&2
+            return 1
+        fi
+    done
+
+    local calls=0
+    if [[ -f "$WORK/dbus.log" ]]; then
+        calls="$(wc -l < "$WORK/dbus.log" | tr -d ' ')"
+    fi
+    if (( calls < 2 )); then
+        echo "    attese 2 chiamate ShowItems su D-Bus, ricevute $calls" >&2
+        return 1
+    fi
+    finish_app 2
+}
+
+# 3a. Ctrl+C e subito Esc con immagine (cattura 14ecddf: clipboard.waitCopies)
+case_copy_image_then_esc() {
+    start_app copy_image_then_esc "$WORK/fixtures/img.png" || return 1
+    wait_state 'static=1200x800' 5000 || return 1
+    # Invia Ctrl+C e subito Esc nella stessa raffica senza pausa in mezzo!
+    printf 'd 29\nm 4\nk 46\nu 29\nm 0\nk 1\n' >&3
+    local rc=0
+    for _ in $(seq 1 120); do
+        if ! kill -0 "$ZUER_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+    if kill -0 "$ZUER_PID" 2>/dev/null; then
+        echo "    zuer-gui non si è chiuso dopo Ctrl+C + Esc" >&2
+        return 1
+    fi
+    wait "$ZUER_PID" || rc=$?
+    ZUER_PID=""
+    if (( rc != 0 )); then
+        echo "    rc=$rc dopo Ctrl+C + Esc su immagine" >&2
+        return 1
+    fi
+    if grep -qiE 'panic:|Segmentation fault|reached unreachable|memory leak|error\(gpa\)' "$CUR_LOG"; then
+        echo "    panic/leak nel log" >&2
+        return 1
+    fi
+    if [[ ! -s "$WORK/clip.bin" ]]; then
+        echo "    clip.bin vuoto o assente: la copia PNG non è terminata prima dell'uscita" >&2
+        return 1
+    fi
+    local mime magic
+    mime="$(cat "$WORK/clip.mime" 2>/dev/null || true)"
+    magic="$(od -An -tx1 -N4 "$WORK/clip.bin" | tr -d ' \n')"
+    if [[ "$mime" != "image/png" || "$magic" != "89504e47" ]]; then
+        echo "    appunti non PNG valido: mime='$mime' magic='$magic'" >&2
+        return 1
+    fi
+    return 0
+}
+
+# 3b. Ctrl+C e subito Esc con testo selezionato
+case_copy_text_then_esc() {
+    start_app copy_text_then_esc "$WORK/fixtures/long.txt" || return 1
+    ctrl_key 30 # Ctrl+A (seleziona tutto)
+    wait_state 'sel=1:' 3000 || return 1
+    ctrl_key 46 # Ctrl+C
+    sleep 0.02
+    kb "k 1"    # Esc subito!
+    local rc=0
+    for _ in $(seq 1 100); do
+        if ! kill -0 "$ZUER_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+    if kill -0 "$ZUER_PID" 2>/dev/null; then
+        echo "    zuer-gui non si è chiuso dopo Ctrl+C + Esc su testo" >&2
+        return 1
+    fi
+    wait "$ZUER_PID" || rc=$?
+    ZUER_PID=""
+    if (( rc != 0 )); then
+        echo "    rc=$rc dopo Ctrl+C + Esc su testo" >&2
+        return 1
+    fi
+    if grep -qiE 'panic:|Segmentation fault|reached unreachable|memory leak|error\(gpa\)' "$CUR_LOG"; then
+        echo "    panic/leak nel log" >&2
+        return 1
+    fi
+    if ! grep -q 'Riga 001:' "$WORK/clip.bin" 2>/dev/null; then
+        echo "    testo copiato non trovato in clip.bin" >&2
+        return 1
+    fi
+    return 0
+}
+
+click_md_link() {
+    local x="$1" y="$2" id="$3"
+    # Porta prima fuori dal link (hov=-1), poi entra (hov=$id): così siamo certi
+    # che il motion sia già arrivato a zuer-gui prima di inviare la pressione.
+    ptr "m 500 400"
+    wait_state 'hov=-1 ' 2000 || return 1
+    ptr "m $x $y"
+    wait_state "hov=${id} " 3000 || return 1
+    ptr "d"; sleep 0.04; ptr "u"
+}
+
+# 4. Link Markdown: frecce dopo link e dopo Backspace; salto a altro.md#sezione-due
+case_md_links_and_anchor() {
+    start_app md_links_and_anchor "$WORK/fixtures/links/a.md" || return 1
+    wait_state 'load=0 file=a\.md .*static=1000x' 4000 || return 1
+
+    # Clic su "[vai al file c](c.txt)" (link 0: y=80..93, x=130..200)
+    click_md_link 165 86 0 || { echo "    hover su link c.txt non rilevato" >&2; return 1; }
+    wait_state 'load=0 file=c\.txt ' 3000 || { echo "    clic su link c.txt non riuscito" >&2; return 1; }
+
+    # Freccia giù da c.txt deve aprire d.txt (non b.txt!)
+    kb "k 108"
+    wait_state 'load=0 file=d\.txt ' 4000 || { echo "    freccia giù dopo link non ha aperto d.txt" >&2; return 1; }
+
+    # Torniamo con Freccia su fino ad a.md (ordine: a.md, altro.md, b.txt, c.txt, d.txt)
+    kb "k 103"; wait_state 'load=0 file=c\.txt ' 3000 || return 1
+    kb "k 103"; wait_state 'load=0 file=b\.txt ' 3000 || return 1
+    kb "k 103"; wait_state 'load=0 file=altro\.md ' 3000 || return 1
+    kb "k 103"; wait_state 'load=0 file=a\.md .*static=1000x' 4000 || return 1
+
+    # Clic su c.txt e poi Backspace -> torna su a.md
+    click_md_link 150 86 0 || { echo "    secondo hover su link c.txt non rilevato" >&2; return 1; }
+    wait_state 'load=0 file=c\.txt ' 3000 || { echo "    secondo clic su link c.txt non riuscito" >&2; return 1; }
+    kb "k 14" # Backspace
+    wait_state 'load=0 file=a\.md .*static=1000x' 4000 || { echo "    Backspace non è tornato ad a.md" >&2; return 1; }
+
+    # Adesso clic su "[vai alla sezione due](altro.md#sezione-due)" (link 1: y=115..125, x=130..266)
+    click_md_link 175 120 1 || { echo "    hover su link altro.md#sezione-due non rilevato" >&2; return 1; }
+    wait_state 'load=0 file=altro\.md ' 3000 || { echo "    clic su link altro.md#sezione-due non riuscito" >&2; return 1; }
+    # Deve essere sceso davvero alla sezione (scroll_y > 500)
+    wait_state 'load=0 file=altro\.md .*scroll=0,([5-9][0-9]{2}|[1-9][0-9]{3,})' 4000 || {
+        echo "    ancora #sezione-due non raggiunta (scroll_y=$(get_scroll_y))" >&2
+        return 1
+    }
+
+    # Backspace torna ad a.md, poi Freccia giù deve aprire altro.md (il successivo di a.md!)
+    kb "k 14"
+    wait_state 'load=0 file=a\.md ' 3000 || return 1
+    kb "k 108"
+    wait_state 'load=0 file=altro\.md ' 3000 || { echo "    freccia giù dopo Backspace non ha aperto altro.md" >&2; return 1; }
+    finish_app 2
+}
+
+# 5. PDF 60 pagine: "zebra" digitata a 0,2 s/lettera (zeta p.20 -> zebra p.40)
+case_pdf_search_zebra_slow() {
+    start_app pdf_search_zebra_slow "$WORK/fixtures/pdf60.pdf" || return 1
+    wait_state 'load=0 file=pdf60\.pdf .*page=1/60' 5000 || return 1
+    ctrl_key 33 # Ctrl+F
+    wait_state 'srch=1:' 3000 || return 1
+    type_text "zebra" 0.20
+    # Deve terminare sulla pagina 40 con 1 risultato attivo (1/1)
+    wait_state 'load=0 file=pdf60\.pdf .*page=40/60 .*srch=1:0:1:1:1' 10000 || {
+        echo "    ricerca 'zebra' a 0.2s/lettera fallita" >&2
+        return 1
+    }
+    finish_app 3
+}
+
+# 6. Esploratore: filtro senza risultati ("/" "zzz") e poi Esc -> miniature tornano
+case_explorer_filter_thumbs() {
+    start_app explorer_filter_thumbs "$WORK/fixtures/png20/img_00.png" || return 1
+    kb "k 18" # e = apri esploratore
+    wait_state 'fx=1:0:20:' 5000 || return 1
+    kb "k 53" # / = filtro
+    sleep 0.08
+    type_text "zzz" 0.03
+    wait_state 'fx=1:0:0:0:' 4000 || { echo "    il filtro 'zzz' non ha azzerato le card" >&2; return 1; }
+    # Attendi che eventuali worker correnti si fermino
+    sleep 0.40
+    kb "k 1"  # Esc = chiude e svuota il filtro (resta nell'esploratore)
+    # Le 20 card tornano e le miniature visibili devono ripartire (>= 4 pronte)
+    wait_state 'fx=1:0:20:([4-9]|[1-9][0-9]):' 8000 || {
+        echo "    le miniature non sono ripartite dopo Esc dal filtro vuoto" >&2
+        return 1
+    }
+    finish_app 3
+}
+
+# 7. Esploratore: sottocartelle ordinate per data (dir_b > dir_c > dir_a)
+case_explorer_sort_dirs_date() {
+    start_app explorer_sort_dirs_date "$WORK/fixtures/dirs/z_file.txt" || return 1
+    kb "k 18" # e = apri esploratore
+    wait_state 'fx=1:0:4:.*:name:' 5000 || return 1
+    # Pulsante Ordina in 1000x700: [904, 26, 72, 28] -> centro (940, 40).
+    # Un clic passa da Nome -> Data (più recente prima: dir_b,dir_c,dir_a).
+    ptr "m 940 40"
+    sleep 0.05
+    ptr "d"; sleep 0.04; ptr "u"
+    wait_state 'fx=1:0:4:[0-9]+:date:dir_b,dir_c,dir_a ' 6000 || {
+        echo "    le cartelle non sono in ordine di data decrescente (dir_b,dir_c,dir_a)" >&2
+        return 1
+    }
+    finish_app 3
+}
+
+# 8. Workbook .xlsx: cambio foglio con barra di ricerca aperta
+case_workbook_sheet_switch_search() {
+    start_app workbook_sheet_switch_search "$WORK/fixtures/wb.xlsx" || return 1
+    wait_state 'load=0 file=wb\.xlsx .*sheet=Uno ' 5000 || return 1
+    ctrl_key 33 # Ctrl+F
+    wait_state 'srch=1:' 3000 || return 1
+    type_text "ciao" 0.02
+    wait_state 'sheet=Uno .*srch=1:0:1:1:1' 5000 || {
+        echo "    ricerca 'ciao' sul foglio Uno non trovata" >&2
+        return 1
+    }
+    # Clic sulla linguetta "Due" nella barra in basso (y=685, x≈85)
+    ptr "m 85 685"
+    sleep 0.05
+    ptr "d"; sleep 0.04; ptr "u"
+    wait_state 'load=0 file=wb\.xlsx .*sheet=Due .*srch=1:0:1:2:1' 5000 || {
+        echo "    cambio foglio su Due non ha mantenuto la barra aperta / rifatto la ricerca (attesi 2 risultati)" >&2
+        return 1
+    }
+    finish_app 3
+}
+
+# ── 8. Esecuzione ────────────────────────────────────────────────────────────
+echo "gui-check: avvio suite su $BIN"
+run_case "drag_release_search_bar"     case_drag_release_search_bar
+run_case "drag_release_filename"       case_drag_release_filename
+run_case "drag_release_print"          case_drag_release_print
+run_case "drag_release_pdf_hud"        case_drag_release_pdf_hud
+run_case "click_filename_twice"        case_click_filename_twice
+run_case "copy_image_then_esc"         case_copy_image_then_esc
+run_case "copy_text_then_esc"          case_copy_text_then_esc
+run_case "md_links_and_anchor"         case_md_links_and_anchor
+run_case "pdf_search_zebra_slow"       case_pdf_search_zebra_slow
+run_case "explorer_filter_thumbs"      case_explorer_filter_thumbs
+run_case "explorer_sort_dirs_date"     case_explorer_sort_dirs_date
+run_case "workbook_sheet_switch_search" case_workbook_sheet_switch_search
+
+TOTAL_S=$(( $(date +%s) - START_ALL ))
+echo "gui-check: $PASS ok, $FAIL falliti (${TOTAL_S}s)"
+(( FAIL == 0 ))

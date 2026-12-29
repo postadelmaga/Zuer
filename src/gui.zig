@@ -812,6 +812,132 @@ fn updateWindowAspectLocked(state: *GuiAppState, win: *zrame.Window, win_aspect:
     }
 }
 
+/// Formatta una riga di stato deterministica su stderr quando `ZUER_TEST_STATE=1`
+/// (usata da `scripts/gui-check.sh` per attendere stati reali invece di sleep
+/// fissi). Stampa SOLO quando la riga cambia rispetto a `prev`, così a riposo
+/// non scrive nulla. Con `shared.mutex` acquisito.
+fn emitTestStateLocked(state: *const GuiAppState, prev: *[1024]u8, prev_len: *usize) void {
+    const sh = &state.shared;
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const path = decoder_mod.stripFragment(sh.current_file_path);
+    const file_name = if (path.len > 0) std.fs.path.basename(path) else gui_state_mod.labelName(state);
+    const dir_full = if (path.len > 0) (std.fs.path.dirname(path) orelse ".") else ".";
+    const dir_name = if (std.fs.path.basename(dir_full).len > 0) std.fs.path.basename(dir_full) else dir_full;
+
+    const is_pdf = sh.decoded == .image and gui_state_mod.isPdfPath(sh.current_file_path);
+    const cur_page: u32 = if (is_pdf) @intCast(decoder_mod.DocTarget.parse(sh.current_file_path).pageNumber()) else 0;
+    const tot_pages: u32 = if (is_pdf) sh.decoded.image.total_pages else 0;
+
+    const sheet_name: []const u8 = if (sh.decoded == .workbook and sh.decoded.workbook.sheets.len > 0)
+        sh.decoded.workbook.sheets[@min(sh.decoded.workbook.active, sh.decoded.workbook.sheets.len - 1)].name
+    else
+        "-";
+
+    const srch = &sh.search;
+    const srch_act: usize = if (srch.active_valid and srch.results.len() > 0) srch.active + 1 else 0;
+    const sc_drag: u8 = @intFromBool(sh.sc.dragging != null);
+
+    const fx = &sh.fx;
+    const fx_open = fx.isActive();
+    var fx_thumbs_vis: usize = 0;
+    var fx_top_buf: [160]u8 = undefined;
+    var fx_top_w: std.Io.Writer = .fixed(&fx_top_buf);
+    if (fx_open) {
+        const vis = fx.visible.items;
+        const limit = @min(vis.len, 16);
+        for (vis[0..limit], 0..) |ei, i| {
+            if (ei < fx.entries.len) {
+                if (fx.entries[ei].thumb_rgba.len > 0) fx_thumbs_vis += 1;
+                if (i < 3) {
+                    if (i > 0) fx_top_w.writeByte(',') catch {};
+                    fx_top_w.writeAll(fx.entries[ei].name) catch {};
+                }
+            }
+        }
+    }
+    const fx_top = if (fx_top_w.end > 0) fx_top_buf[0..fx_top_w.end] else "-";
+
+    const lbl_raw = gui_state_mod.label_rect.load(.monotonic);
+    const pb_raw = print_mod.button.load(.monotonic);
+    const hud_raw = gui_state_mod.pdf_hud_rect.raw.load(.monotonic);
+    const sb = sh.search.last_rect;
+
+    var hit_buf: [160]u8 = undefined;
+    var hit_w: std.Io.Writer = .fixed(&hit_buf);
+    if (lbl_raw != 0) {
+        const cx = (lbl_raw & 0xFFFF) + ((lbl_raw >> 32) & 0xFFFF) / 2;
+        const cy = ((lbl_raw >> 16) & 0xFFFF) + ((lbl_raw >> 48) & 0xFFFF) / 2;
+        hit_w.print("lbl={d},{d}", .{ cx, cy }) catch {};
+    } else hit_w.writeAll("lbl=-") catch {};
+    if (pb_raw != 0) {
+        const s = (pb_raw >> 32) & 0xFFFF;
+        const cx = (pb_raw & 0xFFFF) + s / 2;
+        const cy = ((pb_raw >> 16) & 0xFFFF) + s / 2;
+        hit_w.print(";pb={d},{d}", .{ cx, cy }) catch {};
+    } else hit_w.writeAll(";pb=-") catch {};
+    if (hud_raw != 0) {
+        const cx = (hud_raw & 0xFFFF) + ((hud_raw >> 32) & 0xFFFF) / 2;
+        const cy = ((hud_raw >> 16) & 0xFFFF) + ((hud_raw >> 48) & 0xFFFF) / 2;
+        hit_w.print(";hud={d},{d}", .{ cx, cy }) catch {};
+    } else hit_w.writeAll(";hud=-") catch {};
+    if (srch.open and sb.w > 0 and sb.h > 0) {
+        hit_w.print(";sbar={d},{d}", .{ sb.x + @divTrunc(sb.w, 2), sb.y + @divTrunc(sb.h, 2) }) catch {};
+    } else hit_w.writeAll(";sbar=-") catch {};
+    const hit_str = hit_buf[0..hit_w.end];
+
+    w.print(
+        "[state] seq={d} load={d} file={s} dir={s} page={d}/{d} sheet={s} scroll={d},{d} pan={d},{d} zoom={d:.2} sel={d}:{d}:{d} ",
+        .{
+            sh.load_seq,
+            @intFromBool(sh.loading),
+            file_name,
+            dir_name,
+            cur_page,
+            tot_pages,
+            sheet_name,
+            @as(i32, @intFromFloat(@round(sh.scroll_x))),
+            @as(i32, @intFromFloat(@round(sh.scroll_y))),
+            @as(i32, @intFromFloat(@round(sh.pan_x))),
+            @as(i32, @intFromFloat(@round(sh.pan_y))),
+            sh.zoom,
+            @intFromBool(sh.sel_active),
+            @intFromBool(sh.sel_selecting),
+            sc_drag,
+        },
+    ) catch return;
+    w.print(
+        "srch={d}:{d}:{d}:{d}:{d} fx={d}:{d}:{d}:{d}:{s}:{s} print={s} pjump={d} trunc={d} hov={d} static={d}x{d} hit={s}\n",
+        .{
+            @intFromBool(srch.open),
+            @intFromBool(srch.searching or srch.pending_restart),
+            @intFromBool(srch.search_done),
+            srch.results.len(),
+            srch_act,
+            @intFromBool(fx_open),
+            @intFromBool(fx.scanning or fx.sorting),
+            if (fx_open) fx.visible.items.len else 0,
+            fx_thumbs_vis,
+            @tagName(fx.sort_mode),
+            fx_top,
+            @tagName(sh.print.phase),
+            @intFromBool(sh.page_jump_open),
+            @intFromBool(sh.truncation_reason.len > 0),
+            if (sh.md_hover_link) |h| @as(i32, @intCast(h)) else @as(i32, -1),
+            sh.static_w,
+            sh.static_h,
+            hit_str,
+        },
+    ) catch return;
+
+    const line = buf[0..w.end];
+    if (line.len == prev_len.* and std.mem.eql(u8, line, prev[0..prev_len.*])) return;
+    @memcpy(prev[0..line.len], line);
+    prev_len.* = line.len;
+    std.debug.print("{s}", .{line});
+}
+
 fn renderWorker(
     win: *zrame.Window,
     state: *GuiAppState,
@@ -834,6 +960,10 @@ fn renderWorker(
     var full_frame_h: u32 = 0;
     // ZUER_TRACE=1: stampa ogni secondo quante ricomposizioni e per quale motivo.
     const trace_on = getenv("ZUER_TRACE") != null;
+    // ZUER_TEST_STATE=1: emette una riga `[state]` su stderr a ogni cambio stato.
+    const test_state_on = getenv("ZUER_TEST_STATE") != null;
+    var last_state_buf: [1024]u8 = undefined;
+    var last_state_len: usize = 0;
     var tr_acc: f32 = 0;
     var tr: [8]u32 = @splat(0); // ticks, renders, size, file_changed, mesh, pulse, sc_tick, mesh_gpu
     var last_seq: u32 = 0;
@@ -1608,6 +1738,7 @@ fn renderWorker(
             }
         }
 
+        if (test_state_on) emitTestStateLocked(state, &last_state_buf, &last_state_len);
         const fx_need_kick = state.shared.fx.need_kick;
         state.shared.mutex.unlock(state.io);
         if (fx_need_kick) file_explorer.kickWorkers(state);
