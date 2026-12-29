@@ -22,6 +22,10 @@ pub const Span = struct {
     flags: Flags = .{},
     /// Destinazione del link ("" se il tratto non è un link).
     url: []const u8 = "",
+    /// Identità del link dentro il blocco (0 = non è un link): tutti i tratti
+    /// dello stesso `[...](url)` (anche con enfasi o codice dentro) condividono
+    /// lo stesso `link_id` così vanno a capo e si evidenziano come un link solo.
+    link_id: u32 = 0,
     /// Testo alternativo di un'immagine (il tratto la rappresenta).
     image: bool = false,
     /// A capo forzato (due spazi o `\` a fine riga, `<br>`): `text` è vuoto.
@@ -481,8 +485,16 @@ const Shared = struct {
     /// Ultima `>` trovata cercando da `gt_from`.
     gt_from: usize = std.math.maxInt(usize),
     gt_at: ?usize = null,
+    /// Contatore per assegnare un `link_id` unico a ciascun link/immagine nel testo in linea.
+    next_link_id: u32 = 0,
 
     const Fail = struct { from: usize = std.math.maxInt(usize), end: usize = 0 };
+
+    fn newLinkId(sh: *Shared) u32 {
+        sh.next_link_id +%= 1;
+        if (sh.next_link_id == 0) sh.next_link_id = 1;
+        return sh.next_link_id;
+    }
 
     fn init(arena: std.mem.Allocator, src: []const u8) !Shared {
         const sh: Shared = .{ .src = src, .bracket = try arena.alloc(u32, src.len), .paren = try arena.alloc(u32, src.len) };
@@ -516,12 +528,13 @@ const Builder = struct {
     buf: std.ArrayList(u8) = .empty,
     flags: Flags = .{},
     url: []const u8 = "",
+    link_id: u32 = 0,
     /// Enfasi e link annidati: oltre `max_inline_depth` restano testo.
     depth: usize = 0,
 
     fn flush(b: *Builder) !void {
         if (b.buf.items.len == 0) return;
-        try b.spans.append(b.arena, .{ .text = try b.arena.dupe(u8, b.buf.items), .flags = b.flags, .url = b.url });
+        try b.spans.append(b.arena, .{ .text = try b.arena.dupe(u8, b.buf.items), .flags = b.flags, .url = b.url, .link_id = b.link_id });
         b.buf.clearRetainingCapacity();
     }
 
@@ -630,8 +643,13 @@ fn linkDest(b: *Builder, text: []const u8, open: usize) ?struct { url: []const u
     if (c == none or c - off >= text.len) return null;
     const i = c - off;
     var inner = std.mem.trim(u8, text[open + 1 .. i], " \n");
-    if (std.mem.indexOfAny(u8, inner, " \n")) |sp| inner = inner[0..sp]; // via il titolo
-    if (inner.len >= 2 and inner[0] == '<' and inner[inner.len - 1] == '>') inner = inner[1 .. inner.len - 1];
+    if (inner.len >= 2 and inner[0] == '<') {
+        if (std.mem.indexOfScalarPos(u8, inner, 1, '>')) |gt| {
+            inner = inner[1..gt];
+        }
+    } else {
+        if (std.mem.indexOfAny(u8, inner, " \n")) |sp| inner = inner[0..sp]; // via il titolo
+    }
     return .{ .url = inner, .end = i + 1 };
 }
 
@@ -740,7 +758,7 @@ fn inlineInto(b: *Builder, text: []const u8) anyerror!void {
                     std.mem.replaceScalar(u8, nl, '\n', ' ');
                     var f = b.flags;
                     f.code = true;
-                    try b.span(.{ .text = nl, .flags = f, .url = b.url });
+                    try b.span(.{ .text = nl, .flags = f, .url = b.url, .link_id = b.link_id });
                     i = e + ticks.len;
                     continue;
                 }
@@ -762,14 +780,26 @@ fn inlineInto(b: *Builder, text: []const u8) anyerror!void {
                                 try sub.flush();
                                 var alt: std.ArrayList(u8) = .empty;
                                 for (sub.spans.items) |sp| try alt.appendSlice(b.arena, sp.text);
-                                try b.span(.{ .text = alt.items, .flags = b.flags, .url = d.url, .image = true });
+                                // Badge `[![alt](img.svg)](https://…)`: se siamo
+                                // già dentro un link, vince il link esterno (ma
+                                // conserviamo il nome immagine se l'alt è vuoto);
+                                // un'immagine da sola apre invece la propria `d.url`.
+                                const eff_url = if (b.url.len > 0) b.url else d.url;
+                                const eff_lid = if (b.url.len > 0) b.link_id else (if (d.url.len > 0) b.sh.newLinkId() else 0);
+                                const eff_alt = if (alt.items.len > 0) alt.items else if (b.url.len > 0 and d.url.len > 0) std.fs.path.basename(d.url) else alt.items;
+                                try b.span(.{ .text = eff_alt, .flags = b.flags, .url = eff_url, .link_id = eff_lid, .image = true });
                             } else {
                                 try b.flush();
-                                const saved = b.url;
-                                b.url = d.url;
+                                const saved_url = b.url;
+                                const saved_lid = b.link_id;
+                                if (b.url.len == 0 and d.url.len > 0) {
+                                    b.url = d.url;
+                                    b.link_id = b.sh.newLinkId();
+                                }
                                 try inlineInto(b, label);
                                 try b.flush();
-                                b.url = saved;
+                                b.url = saved_url;
+                                b.link_id = saved_lid;
                             }
                             i = d.end;
                             continue;
@@ -785,11 +815,16 @@ fn inlineInto(b: *Builder, text: []const u8) anyerror!void {
                     // senza mettere un tetto alla lunghezza degli indirizzi veri.
                     if (std.mem.indexOfAny(u8, inner, " <") == null and (std.mem.indexOf(u8, inner, "://") != null or (std.mem.indexOfScalar(u8, inner, '@') != null and std.mem.indexOfScalar(u8, inner, '.') != null))) {
                         try b.flush();
-                        const saved = b.url;
-                        b.url = if (std.mem.indexOfScalar(u8, inner, '@') != null and std.mem.indexOf(u8, inner, "://") == null) try std.fmt.allocPrint(b.arena, "mailto:{s}", .{inner}) else inner;
+                        const saved_url = b.url;
+                        const saved_lid = b.link_id;
+                        if (b.url.len == 0) {
+                            b.url = if (std.mem.indexOfScalar(u8, inner, '@') != null and std.mem.indexOf(u8, inner, "://") == null) try std.fmt.allocPrint(b.arena, "mailto:{s}", .{inner}) else inner;
+                            b.link_id = b.sh.newLinkId();
+                        }
                         try b.str(inner);
                         try b.flush();
-                        b.url = saved;
+                        b.url = saved_url;
+                        b.link_id = saved_lid;
                         i = gt + 1;
                         continue;
                     }
@@ -844,9 +879,11 @@ fn inlineInto(b: *Builder, text: []const u8) anyerror!void {
                     try b.flush();
                     const u = text[i .. i + n];
                     b.url = if (u[0] == 'w') try std.fmt.allocPrint(b.arena, "https://{s}", .{u}) else u;
+                    b.link_id = b.sh.newLinkId();
                     try b.str(u);
                     try b.flush();
                     b.url = "";
+                    b.link_id = 0;
                     i += n;
                     continue;
                 }
@@ -874,10 +911,27 @@ fn htmlText(arena: std.mem.Allocator, html: []const u8) ![]const Span {
         if (html[i] == '<' and i < last_gt) {
             const gt = std.mem.indexOfScalarPos(u8, html, i, '>').?;
             const tag = html[i + 1 .. gt];
+            const is_close = tag.len > 0 and tag[0] == '/';
             const name_end = std.mem.indexOfAny(u8, tag, " />\n") orelse tag.len;
             const name = std.mem.trimStart(u8, tag[0..name_end], "/");
-            if (std.ascii.eqlIgnoreCase(name, "img")) {
-                if (attr(tag, "alt")) |alt| if (alt.len > 0) try b.span(.{ .text = alt, .image = true, .url = attr(tag, "src") orelse "" });
+            if (std.ascii.eqlIgnoreCase(name, "a")) {
+                try b.flush();
+                if (is_close) {
+                    b.url = "";
+                    b.link_id = 0;
+                } else if (attr(tag, "href")) |href| {
+                    if (href.len > 0) {
+                        b.url = href;
+                        b.link_id = sh.newLinkId();
+                    }
+                }
+            } else if (std.ascii.eqlIgnoreCase(name, "img")) {
+                if (attr(tag, "alt")) |alt| if (alt.len > 0) {
+                    const src = attr(tag, "src") orelse "";
+                    const eff_url = if (b.url.len > 0) b.url else src;
+                    const eff_lid = if (b.url.len > 0) b.link_id else (if (src.len > 0) sh.newLinkId() else 0);
+                    try b.span(.{ .text = alt, .image = true, .url = eff_url, .link_id = eff_lid });
+                };
             } else if (std.ascii.eqlIgnoreCase(name, "br") or std.ascii.eqlIgnoreCase(name, "p") or std.ascii.eqlIgnoreCase(name, "div") or
                 std.ascii.eqlIgnoreCase(name, "h1") or std.ascii.eqlIgnoreCase(name, "h2") or std.ascii.eqlIgnoreCase(name, "h3"))
             {
@@ -1146,4 +1200,47 @@ test "autolink: lungo quanto serve, ma senza `<` dentro" {
         if (s.url.len > 0) linked += s.text.len;
     }
     try std.testing.expect(linked > 3000);
+}
+
+test "badge, immagine singola, destinazioni <con spazi> e link_id condiviso" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Badge: vince il link esterno invece di img.svg.
+    const b1 = try parseInline(a, "[![Build](badge.svg)](https://ci.example.org/run)");
+    try std.testing.expectEqual(@as(usize, 1), b1.len);
+    try std.testing.expect(b1[0].image);
+    try std.testing.expectEqualStrings("Build", b1[0].text);
+    try std.testing.expectEqualStrings("https://ci.example.org/run", b1[0].url);
+    try std.testing.expect(b1[0].link_id != 0);
+
+    // Badge senza alt: mantiene il basename dell'immagine ma apre il link esterno.
+    const b2 = try parseInline(a, "[![](dir/shield.svg)](https://example.org/)");
+    try std.testing.expectEqual(@as(usize, 1), b2.len);
+    try std.testing.expectEqualStrings("shield.svg", b2[0].text);
+    try std.testing.expectEqualStrings("https://example.org/", b2[0].url);
+
+    // Immagine senza link esterno: apre l'immagine stessa.
+    const img = try parseInline(a, "![Foto](foto.png)");
+    try std.testing.expectEqual(@as(usize, 1), img.len);
+    try std.testing.expect(img[0].image);
+    try std.testing.expectEqualStrings("foto.png", img[0].url);
+    try std.testing.expect(img[0].link_id != 0);
+
+    // Destinazione fra <> con spazi e #.
+    const ang = try parseInline(a, "[nota](<nota #1.md>)");
+    try std.testing.expectEqual(@as(usize, 1), ang.len);
+    try std.testing.expectEqualStrings("nota #1.md", ang[0].url);
+
+    // Link con grassetto dentro: tutti i tratti condividono lo stesso link_id.
+    const multi = try parseInline(a, "[**ciao** `mondo`](https://x.it) [altro](https://x.it)");
+    var lid_first: u32 = 0;
+    var lid_second: u32 = 0;
+    for (multi) |s| {
+        if (std.mem.eql(u8, s.text, "ciao")) lid_first = s.link_id;
+        if (std.mem.eql(u8, s.text, "mondo")) try std.testing.expectEqual(lid_first, s.link_id);
+        if (std.mem.eql(u8, s.text, "altro")) lid_second = s.link_id;
+    }
+    try std.testing.expect(lid_first != 0 and lid_second != 0 and lid_first != lid_second);
 }

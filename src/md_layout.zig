@@ -14,6 +14,7 @@
 const std = @import("std");
 const glyph = @import("glyph.zig");
 const md = @import("md_parse.zig");
+const md_link = @import("md_link.zig");
 const utf8_lossy = @import("utf8_lossy.zig");
 const highlight = @import("highlight.zig");
 const Rgb = glyph.Rgb;
@@ -113,6 +114,34 @@ pub const UnitRange = struct {
     end_line: u32 = 0,
 };
 
+/// Tratto cliccabile di un link su una riga visiva (coordinate logiche px).
+/// Tutti i segmenti dello stesso link (anche su righe diverse dopo un a capo)
+/// condividono l'indice `link` in `Doc.links`.
+pub const LinkSpan = struct {
+    link: u32,
+    x0: f32,
+    x1: f32,
+    underline_y: f32,
+    underline_h: f32,
+};
+
+/// Destinazione di un link nel documento impaginato: `url` è COPIATA nell'arena
+/// del layout (mai un puntatore ai blocchi o al sorgente).
+pub const Link = struct {
+    url: []const u8,
+    /// Intervallo contiguo `[first_line, end_line)` in `Doc.lines` che contiene
+    /// questo link (`end_line == 0` se non emesso).
+    first_line: u32 = 0,
+    end_line: u32 = 0,
+};
+
+/// Ancora di un titolo (`#sezione`): slug GitHub copiato nell'arena e quota Y
+/// logica del titolo nel documento.
+pub const HeadingAnchor = struct {
+    slug: []const u8,
+    y: f32,
+};
+
 pub const Line = struct {
     y: f32,
     h: f32,
@@ -124,6 +153,8 @@ pub const Line = struct {
     xs: []const f32,
     /// Mappatura dal testo semplice delle unità logiche alle colonne di `xs`.
     plain_spans: []const PlainSpan = &.{},
+    /// Tratti cliccabili dei link sulla riga, ordinati per `x0` crescente.
+    links: []const LinkSpan = &.{},
     /// Un titolo: in stampa non resta da solo in fondo alla pagina.
     keep_with_next: bool = false,
 };
@@ -135,6 +166,10 @@ pub const Doc = struct {
     /// Per ogni unità logica (stesso indice di `doc_search.MdMatch.unit`),
     /// l'intervallo di righe in `lines` che la contengono.
     unit_lines: []const UnitRange = &.{},
+    /// Tutti i link cliccabili del documento (URL copiati nell'arena del Doc).
+    links: []const Link = &.{},
+    /// Ancore `#sezione` dei titoli nell'ordine del documento.
+    anchors: []const HeadingAnchor = &.{},
     width: f32,
     height: f32,
 };
@@ -162,6 +197,9 @@ pub const parse = md.parse;
 pub fn layout(arena: std.mem.Allocator, blocks: []const Block, opts: Options, theme: Theme, m: Measurer) !Doc {
     var next_unit: u32 = 0;
     var unit_lines: std.ArrayList(UnitRange) = .empty;
+    var links: std.ArrayList(Link) = .empty;
+    var anchors: std.ArrayList(HeadingAnchor) = .empty;
+    var used_slugs: std.StringHashMapUnmanaged(void) = .empty;
     var l: Layouter = .{
         .arena = arena,
         .m = m,
@@ -170,6 +208,9 @@ pub fn layout(arena: std.mem.Allocator, blocks: []const Block, opts: Options, th
         .fonts = .empty,
         .next_unit = &next_unit,
         .unit_lines = &unit_lines,
+        .links = &links,
+        .anchors = &anchors,
+        .used_slugs = &used_slugs,
     };
     var text_w = opts.width - 2 * opts.pad_x;
     if (text_w < 8 * opts.body) text_w = 8 * opts.body;
@@ -191,9 +232,54 @@ pub fn layout(arena: std.mem.Allocator, blocks: []const Block, opts: Options, th
         .boxes = l.boxes.items,
         .fonts = l.fonts.items,
         .unit_lines = unit_lines.items,
+        .links = links.items,
+        .anchors = anchors.items,
         .width = if (content_w > opts.width + 0.5) content_w else opts.width,
         .height = l.y + opts.pad_y,
     };
+}
+
+/// Indice del link sotto il punto documento (`x`, `y`), o null se il punto cade
+/// fuori dal testo di ogni link (es. nel vuoto a destra della riga).
+/// Costo: O(log L + log K_riga) tramite ricerca binaria su `doc.lines` e `ln.links`
+/// — mai una scansione di tutti i link del documento.
+pub fn hitLink(doc: *const Doc, x: f32, y: f32) ?u32 {
+    if (doc.lines.len == 0 or doc.links.len == 0) return null;
+    var lo: usize = 0;
+    var hi: usize = doc.lines.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const ln = doc.lines[mid];
+        if (ln.y + ln.h <= y) lo = mid + 1 else hi = mid;
+    }
+    var row = lo;
+    while (row < doc.lines.len) : (row += 1) {
+        const ln = doc.lines[row];
+        if (ln.y > y) break;
+        if (y < ln.y or y >= ln.y + ln.h) continue;
+        if (ln.links.len == 0) continue;
+        // Ricerca binaria sui LinkSpan della riga (ordinati per x0 crescente).
+        var llo: usize = 0;
+        var lhi: usize = ln.links.len;
+        while (llo < lhi) {
+            const mid = llo + (lhi - llo) / 2;
+            if (ln.links[mid].x1 < x) llo = mid + 1 else lhi = mid;
+        }
+        if (llo < ln.links.len) {
+            const ls = ln.links[llo];
+            if (x >= ls.x0 and x <= ls.x1 and ls.link < doc.links.len) return ls.link;
+        }
+    }
+    return null;
+}
+
+/// Quota verticale Y del titolo corrispondente allo slug già normalizzato
+/// (`md_link.normalizeAnchorAlloc`), o null se assente.
+pub fn findAnchorY(doc: *const Doc, norm_slug: []const u8) ?f32 {
+    for (doc.anchors) |a| {
+        if (std.mem.eql(u8, a.slug, norm_slug)) return a.y;
+    }
+    return null;
 }
 
 // --- Impaginazione -------------------------------------------------------------
@@ -222,6 +308,8 @@ const Marker = struct {
     checkbox: ?bool = null,
 };
 
+const no_link: u32 = std.math.maxInt(u32);
+
 /// Un pezzo indivisibile di una riga: una parola, uno spazio, un codice.
 const Atom = struct {
     text: []const u8,
@@ -230,6 +318,7 @@ const Atom = struct {
     w: f32,
     plain_start: u32 = 0,
     plain_end: u32 = 0,
+    link_idx: u32 = no_link,
     space: bool = false,
     code: bool = false,
     strike: bool = false,
@@ -246,6 +335,10 @@ const Layouter = struct {
     boxes: std.ArrayList(Box) = .empty,
     next_unit: ?*u32 = null,
     unit_lines: ?*std.ArrayList(UnitRange) = null,
+    links: ?*std.ArrayList(Link) = null,
+    anchors: ?*std.ArrayList(HeadingAnchor) = null,
+    used_slugs: ?*std.StringHashMapUnmanaged(void) = null,
+    record_link_lines: bool = true,
     y: f32 = 0,
     max_x: f32 = 0,
     marker: ?Marker = null,
@@ -282,6 +375,55 @@ const Layouter = struct {
             if (line_idx < r.first_line) r.first_line = line_idx;
             if (line_idx + 1 > r.end_line) r.end_line = line_idx + 1;
         }
+    }
+
+    fn recordLinkLine(l: *Layouter, link_idx: u32, line_idx: u32) void {
+        const list = l.links orelse return;
+        if (link_idx >= list.items.len) return;
+        const lnk = &list.items[link_idx];
+        if (lnk.end_line == 0) {
+            lnk.first_line = line_idx;
+            lnk.end_line = line_idx + 1;
+        } else {
+            if (line_idx < lnk.first_line) lnk.first_line = line_idx;
+            if (line_idx + 1 > lnk.end_line) lnk.end_line = line_idx + 1;
+        }
+    }
+
+    fn appendLinkSpan(l: *Layouter, list: *std.ArrayList(LinkSpan), span: LinkSpan) !void {
+        if (span.x1 <= span.x0) return;
+        if (list.items.len > 0) {
+            const last = &list.items[list.items.len - 1];
+            if (last.link == span.link and @abs(last.x1 - span.x0) <= 0.5) {
+                last.x1 = @max(last.x1, span.x1);
+                last.underline_y = @max(last.underline_y, span.underline_y);
+                last.underline_h = @max(last.underline_h, span.underline_h);
+                return;
+            }
+        }
+        try list.append(l.arena, span);
+    }
+
+    fn recordHeadingAnchor(l: *Layouter, spans: []const md.Span, y: f32) !void {
+        const anchors = l.anchors orelse return;
+        const used = l.used_slugs orelse return;
+        var plain: std.ArrayList(u8) = .empty;
+        for (spans) |s| {
+            if (s.hard_break) {
+                try plain.append(l.arena, ' ');
+                continue;
+            }
+            if (s.image) {
+                const alt = if (s.text.len > 0) s.text else std.fs.path.basename(s.url);
+                try plain.appendSlice(l.arena, alt);
+                continue;
+            }
+            try plain.appendSlice(l.arena, s.text);
+        }
+        const base = try md_link.headingSlugAlloc(l.arena, plain.items);
+        if (base.len == 0) return;
+        const slug = try md_link.uniqueSlugAlloc(l.arena, base, used);
+        try anchors.append(l.arena, .{ .slug = slug, .y = y });
     }
 
     fn appendPlainSpan(l: *Layouter, list: *std.ArrayList(PlainSpan), span: PlainSpan) !void {
@@ -345,6 +487,7 @@ const Layouter = struct {
             .heading => |h| {
                 const s = heading_scale[@min(h.level, 6) - 1];
                 try l.gap(if (h.level <= 2) l.b * 1.4 else l.b * 1.1, x0);
+                try l.recordHeadingAnchor(h.spans, l.y);
                 const first = l.lines.items.len;
                 try l.flow(h.spans, x0, w, .{ .size_scale = s, .bold = true, .color = if (h.level == 6) l.t.muted else l.t.heading }, .left);
                 for (l.lines.items[first..]) |*ln| ln.keep_with_next = true;
@@ -425,14 +568,38 @@ const Layouter = struct {
 
     const Align = enum { left, center, right };
 
-    fn atomsOf(l: *Layouter, spans: []const md.Span, base: Base, out: *std.ArrayList(Atom)) !void {
+    fn atomsOf(l: *Layouter, spans: []const md.Span, base: Base, out: *std.ArrayList(Atom), collect_links: bool) !void {
         const size = l.b * base.size_scale;
         var plain_off: u32 = 0;
+        var cur_parse_lid: u32 = 0;
+        var cur_doc_link: u32 = no_link;
+        var cur_raw_url: []const u8 = "";
         for (spans) |s| {
             if (s.hard_break) {
                 try out.append(l.arena, .{ .text = "", .font = 0, .color = l.t.text, .w = 0, .plain_start = plain_off, .plain_end = plain_off +| 1, .hard_break = true });
                 plain_off +|= 1;
                 continue;
+            }
+            var link_idx: u32 = no_link;
+            if (collect_links and s.url.len > 0) {
+                if (l.links) |link_list| {
+                    const same_link = (s.link_id != 0 and s.link_id == cur_parse_lid) or
+                        (s.link_id == 0 and cur_parse_lid == 0 and cur_doc_link != no_link and std.mem.eql(u8, cur_raw_url, s.url));
+                    if (same_link and cur_doc_link != no_link) {
+                        link_idx = cur_doc_link;
+                    } else {
+                        const owned_url = try l.arena.dupe(u8, s.url);
+                        link_idx = @intCast(link_list.items.len);
+                        try link_list.append(l.arena, .{ .url = owned_url });
+                        cur_parse_lid = s.link_id;
+                        cur_doc_link = link_idx;
+                        cur_raw_url = s.url;
+                    }
+                }
+            } else {
+                cur_parse_lid = 0;
+                cur_doc_link = no_link;
+                cur_raw_url = "";
             }
             const bold = base.bold or s.flags.bold;
             const italic = s.flags.italic or s.image;
@@ -453,7 +620,7 @@ const Layouter = struct {
             if (s.flags.code) {
                 // Un codice in linea resta intero se ci sta (sfondo continuo).
                 const tlen: u32 = @intCast(@min(text.len, std.math.maxInt(u32) - plain_off));
-                try out.append(l.arena, .{ .text = text, .font = f, .color = color, .w = try l.textWidth(f, text), .plain_start = plain_off, .plain_end = plain_off + tlen, .code = true, .strike = s.flags.strike });
+                try out.append(l.arena, .{ .text = text, .font = f, .color = color, .w = try l.textWidth(f, text), .plain_start = plain_off, .plain_end = plain_off + tlen, .link_idx = link_idx, .code = true, .strike = s.flags.strike });
                 plain_off += tlen;
                 continue;
             }
@@ -465,7 +632,7 @@ const Layouter = struct {
                 while (j < text.len and (text[j] == ' ') == sp) j += 1;
                 const piece = text[i..j];
                 const plen: u32 = @intCast(@min(piece.len, std.math.maxInt(u32) - plain_off));
-                try out.append(l.arena, .{ .text = piece, .font = f, .color = color, .w = try l.textWidth(f, piece), .plain_start = plain_off, .plain_end = plain_off + plen, .space = sp, .strike = s.flags.strike });
+                try out.append(l.arena, .{ .text = piece, .font = f, .color = color, .w = try l.textWidth(f, piece), .plain_start = plain_off, .plain_end = plain_off + plen, .link_idx = link_idx, .space = sp, .strike = s.flags.strike });
                 plain_off += plen;
                 i = j;
             }
@@ -481,7 +648,7 @@ const Layouter = struct {
 
     fn flowUnit(l: *Layouter, spans: []const md.Span, x0: f32, w: f32, base: Base, alignment: Align, uid: u32) !void {
         var atoms: std.ArrayList(Atom) = .empty;
-        try l.atomsOf(spans, base, &atoms);
+        try l.atomsOf(spans, base, &atoms, true);
         const body_font = try l.font(.prose, if (base.bold) .bold else .regular, l.b * base.size_scale);
 
         var line: std.ArrayList(Atom) = .empty;
@@ -566,6 +733,7 @@ const Layouter = struct {
         var text: std.ArrayList(u8) = .empty;
         var xs: std.ArrayList(f32) = .empty;
         var plain_spans: std.ArrayList(PlainSpan) = .empty;
+        var line_links: std.ArrayList(LinkSpan) = .empty;
         try l.attachMarker(&runs, &text, &xs, baseline, body_font);
         for (atoms) |a| {
             if (a.code) {
@@ -576,6 +744,18 @@ const Layouter = struct {
             if (a.strike) {
                 const vm = l.m.vmetrics(a.font);
                 try l.boxes.append(l.arena, .{ .x = x, .y = baseline - vm.ascent * 0.3, .w = a.w, .h = @max(1, l.b * 0.06), .color = a.color, .over = true });
+            }
+            if (a.link_idx != no_link and a.w > 0) {
+                const vm = l.m.vmetrics(a.font);
+                const uy = baseline + @max(1.5, -vm.descent * 0.45);
+                const uh = @max(1.0, l.b * 0.08);
+                try l.appendLinkSpan(&line_links, .{
+                    .link = a.link_idx,
+                    .x0 = x,
+                    .x1 = x + a.w,
+                    .underline_y = uy,
+                    .underline_h = uh,
+                });
             }
             const col_start: u32 = if (xs.items.len > 0) @intCast(xs.items.len - 1) else 0;
             const text_byte: u32 = @intCast(text.items.len);
@@ -597,7 +777,10 @@ const Layouter = struct {
         l.max_x = @max(l.max_x, x);
         const line_idx: u32 = @intCast(l.lines.items.len);
         if (plain_spans.items.len > 0) l.recordUnitLine(uid, line_idx);
-        try l.lines.append(l.arena, .{ .y = l.y, .h = h, .baseline = baseline, .runs = runs.items, .text = text.items, .xs = xs.items, .plain_spans = plain_spans.items });
+        if (l.record_link_lines) {
+            for (line_links.items) |ls| l.recordLinkLine(ls.link, line_idx);
+        }
+        try l.lines.append(l.arena, .{ .y = l.y, .h = h, .baseline = baseline, .runs = runs.items, .text = text.items, .xs = xs.items, .plain_spans = plain_spans.items, .links = line_links.items });
         l.y += h;
     }
 
@@ -805,7 +988,7 @@ const Layouter = struct {
         for (rows.items, 0..) |row, r| {
             for (row, 0..) |cell, c| {
                 var atoms: std.ArrayList(Atom) = .empty;
-                try l.atomsOf(cell, .{ .bold = r == 0 }, &atoms);
+                try l.atomsOf(cell, .{ .bold = r == 0 }, &atoms, false);
                 var total: f32 = 0;
                 for (atoms.items) |a| {
                     total += a.w;
@@ -852,7 +1035,7 @@ const Layouter = struct {
             var cx = x0 + border;
             for (0..n) |c| {
                 const uid = try l.allocUnit();
-                var sub: Layouter = .{ .arena = l.arena, .m = l.m, .t = l.t, .b = l.b, .fonts = l.fonts, .y = 0 };
+                var sub: Layouter = .{ .arena = l.arena, .m = l.m, .t = l.t, .b = l.b, .fonts = l.fonts, .links = l.links, .record_link_lines = false, .y = 0 };
                 const al: Align = switch (t.aligns[c]) {
                     .center => .center,
                     .right => .right,
@@ -881,9 +1064,11 @@ const Layouter = struct {
                 var text: std.ArrayList(u8) = .empty;
                 var xs: std.ArrayList(f32) = .empty;
                 var plain_spans: std.ArrayList(PlainSpan) = .empty;
+                var line_links: std.ArrayList(LinkSpan) = .empty;
                 var y_min: f32 = std.math.floatMax(f32);
                 var y_max: f32 = 0;
                 var baseline: f32 = 0;
+                const off = row_top + pad_y;
                 for (cell_lines.items, 0..) |cl, c| {
                     if (c > 0) {
                         if (xs.items.len == 0) try xs.append(l.arena, x0 + border);
@@ -905,6 +1090,11 @@ const Layouter = struct {
                             .text_byte = ps.text_byte + byte_off,
                         });
                     }
+                    for (ln.links) |ls| {
+                        var ls2 = ls;
+                        ls2.underline_y += off;
+                        try line_links.append(l.arena, ls2);
+                    }
                     y_min = @min(y_min, ln.y);
                     y_max = @max(y_max, ln.y + ln.h);
                     baseline = @max(baseline, ln.baseline);
@@ -921,12 +1111,12 @@ const Layouter = struct {
                 if (!any) break;
                 // Le celle possono avere righe di altezza diversa: si usa la
                 // quota della cella più bassa per la riga selezionabile.
-                const off = row_top + pad_y;
                 // La prima riga di una fila parte dal suo bordo (dal bordo della
                 // tabella per l'intestazione): una pagina nuova li porta con sé.
                 const line_top = if (k == 0) (if (r == 0) top else row_top - border) else off + y_min;
                 const line_idx: u32 = @intCast(l.lines.items.len);
                 for (plain_spans.items) |ps| l.recordUnitLine(ps.unit, line_idx);
+                for (line_links.items) |ls| l.recordLinkLine(ls.link, line_idx);
                 try l.lines.append(l.arena, .{
                     .y = line_top,
                     .h = (off + y_max) - line_top,
@@ -935,6 +1125,7 @@ const Layouter = struct {
                     .text = text.items,
                     .xs = xs.items,
                     .plain_spans = plain_spans.items,
+                    .links = line_links.items,
                 });
             }
             l.y = row_top + row_h;
@@ -1044,5 +1235,107 @@ test "layout: finestra più stretta del minimo, il documento sporge" {
             std.debug.print("{s}: larghezza {d}\n", .{ src, doc.width });
             return e;
         };
+    }
+}
+
+test "link: arena indipendente, a capo, titoli/elenchi/citazioni/tabelle, vuoto a destra, doppioni" {
+    var doc_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer doc_arena.deinit();
+
+    // Sorgente e blocchi in un'arena separata, liberata SUBITO dopo `layout`:
+    // `doc.links` e `doc.anchors` non devono puntare né al sorgente né ai blocchi.
+    const doc = blk: {
+        var parse_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer parse_arena.deinit();
+        const src = try parse_arena.allocator().dupe(u8,
+            \\# Titolo con [link titolo](https://titolo.it)
+            \\
+            \\Un [link molto lungo che sicuramente va a capo su piu righe](https://acapo.it) fine.
+            \\
+            \\- voce con [link lista](lista.md)
+            \\
+            \\> citazione con [link citazione](#sezione)
+            \\
+            \\| Col | Link |
+            \\|---|---|
+            \\| x | [in tabella](tab.md) |
+            \\
+            \\## Sezione
+            \\
+            \\## Sezione
+            \\
+            \\## Sezione
+        );
+        const blocks = try parse(parse_arena.allocator(), src);
+        var fm: FakeMeasurer = .{ .gpa = doc_arena.allocator() };
+        break :blk try layout(doc_arena.allocator(), blocks, .{ .width = 320, .body = 16, .pad_x = 20, .pad_y = 14 }, test_theme, fm.measurer());
+    };
+
+    try testing.expectEqual(@as(usize, 5), doc.links.len);
+    try testing.expectEqualStrings("https://titolo.it", doc.links[0].url);
+    try testing.expectEqualStrings("https://acapo.it", doc.links[1].url);
+    try testing.expectEqualStrings("lista.md", doc.links[2].url);
+    try testing.expectEqualStrings("#sezione", doc.links[3].url);
+    try testing.expectEqualStrings("tab.md", doc.links[4].url);
+
+    // Il link lungo deve occupare almeno 2 righe ed essere un solo link con tutti i segmenti cliccabili.
+    try testing.expect(doc.links[1].end_line - doc.links[1].first_line >= 2);
+    for (doc.links[1].first_line..doc.links[1].end_line) |li| {
+        const ln = doc.lines[li];
+        var found = false;
+        for (ln.links) |ls| {
+            if (ls.link == 1) {
+                found = true;
+                try testing.expectEqual(@as(?u32, 1), hitLink(&doc, (ls.x0 + ls.x1) * 0.5, ln.y + ln.h * 0.5));
+            }
+        }
+        try testing.expect(found);
+    }
+
+    // Ogni link (titolo, a capo, lista, citazione, tabella) è hittabile al centro del testo,
+    // mentre il vuoto a destra della riga restituisce null.
+    for (doc.links, 0..) |lnk, idx| {
+        try testing.expect(lnk.end_line > lnk.first_line);
+        const ln = doc.lines[lnk.first_line];
+        var checked = false;
+        for (ln.links) |ls| {
+            if (ls.link == idx) {
+                try testing.expectEqual(@as(?u32, @intCast(idx)), hitLink(&doc, (ls.x0 + ls.x1) * 0.5, ln.y + ln.h * 0.5));
+                checked = true;
+            }
+        }
+        try testing.expect(checked);
+        // Vuoto a destra della riga: mai un hit!
+        const last_ls = ln.links[ln.links.len - 1];
+        try testing.expectEqual(@as(?u32, null), hitLink(&doc, last_ls.x1 + 25.0, ln.y + ln.h * 0.5));
+        // Vuoto a sinistra della riga: mai un hit!
+        const first_ls = ln.links[0];
+        try testing.expectEqual(@as(?u32, null), hitLink(&doc, first_ls.x0 - 5.0, ln.y + ln.h * 0.5));
+    }
+
+    // Ancore dei titoli doppi: sezione, sezione-1, sezione-2 con Y crescenti.
+    const y0 = findAnchorY(&doc, "sezione").?;
+    const y1 = findAnchorY(&doc, "sezione-1").?;
+    const y2 = findAnchorY(&doc, "sezione-2").?;
+    try testing.expect(y0 < y1 and y1 < y2);
+}
+
+test "hitLink: 10.000 link senza scansione lineare" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayList(u8) = .empty;
+    for (0..10_000) |i| {
+        try src.print(a, "[l{d}](https://e.it/{d})\n\n", .{ i, i });
+    }
+    const doc = try testLayout(a, src.items, 800);
+    try testing.expectEqual(@as(usize, 10_000), doc.links.len);
+    // Verifica hit su primo, medio e ultimo link + spazio vuoto.
+    for ([_]usize{ 0, 4999, 9999 }) |idx| {
+        const lnk = doc.links[idx];
+        const ln = doc.lines[lnk.first_line];
+        const ls = ln.links[0];
+        try testing.expectEqual(@as(?u32, @intCast(idx)), hitLink(&doc, (ls.x0 + ls.x1) * 0.5, ln.y + ln.h * 0.5));
+        try testing.expectEqual(@as(?u32, null), hitLink(&doc, ls.x1 + 40.0, ln.y + ln.h * 0.5));
     }
 }
