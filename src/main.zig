@@ -139,6 +139,11 @@ fn dumpJson(decoded: Decoded, writer: *std.Io.Writer) !void {
     switch (decoded) {
         .text => |t| {
             try writer.writeAll("{\"type\":\"text\",\"content\":");
+            try std.json.fmt(t, .{}).format(writer);
+            try writer.writeAll("}");
+        },
+        .text_partial => |t| {
+            try writer.writeAll("{\"type\":\"text\",\"content\":");
             try std.json.fmt(t.content, .{}).format(writer);
             if (t.truncated.len > 0) {
                 try writer.writeAll(",\"truncated\":");

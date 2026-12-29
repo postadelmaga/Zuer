@@ -130,7 +130,7 @@ pub fn printable(app_state: *GuiAppState) bool {
     if (app_state.video.isActive() or sh.is_mesh or sh.is_table or sh.loading or sh.source.isMessage()) return false;
     if (gui_state_mod.isPdfPath(sh.current_file_path) and !gui_state_mod.isInsideArchive(sh.current_file_path)) return true;
     return switch (sh.decoded) {
-        .image, .text, .markdown => true,
+        .image, .text, .text_partial, .markdown => true,
         else => false,
     };
 }
@@ -239,7 +239,12 @@ fn prepareLocked(app_state: *GuiAppState) ?Job {
                 break :blk true;
             },
             .text => |t| {
-                job.content = .{ .text = .{ .content = gpa.dupe(u8, t.content) catch break :blk false } };
+                job.content = .{ .text = gpa.dupe(u8, t) catch break :blk false };
+                what = "testo";
+                break :blk true;
+            },
+            .text_partial => |t| {
+                job.content = .{ .text = gpa.dupe(u8, t.content) catch break :blk false };
                 what = "testo";
                 break :blk true;
             },

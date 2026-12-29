@@ -168,7 +168,8 @@ pub fn build(state: *GuiAppState) void {
                 addLines(card, md.content);
             }
         },
-        .text => |t| {
+        .text, .text_partial => {
+            const tc = state.shared.decoded.textSlice().?;
             if (isOffice(ext)) {
                 card.add("Tipo", "Documento {s}", .{EXT});
             } else if (ext.len > 0) {
@@ -176,7 +177,7 @@ pub fn build(state: *GuiAppState) void {
             } else {
                 card.add("Tipo", "Testo", .{});
             }
-            addLines(card, t.content);
+            addLines(card, tc);
         },
         .err => card.add("Tipo", "Non leggibile", .{}),
     }

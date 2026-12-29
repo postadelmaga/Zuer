@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
         decoded = if (std.ascii.eqlIgnoreCase(ext, ".md") or std.ascii.eqlIgnoreCase(ext, ".markdown"))
             .{ .markdown = .{ .content = bytes } }
         else
-            .{ .text = .{ .content = bytes } };
+            .{ .text = bytes };
     }
     const t0 = std.Io.Clock.awake.now(io).nanoseconds;
     const pdf = try print_pdf.build(gpa, &decoded, std.fs.path.basename(in_path), rotation);

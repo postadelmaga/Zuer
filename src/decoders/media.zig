@@ -63,7 +63,7 @@ fn decodeTier(path: []const u8, bytes: []const u8, filename: []const u8, allocat
         } else |_| {} // libav non disponibile o frame illeggibile → scheda testuale
     }
 
-    return .{ .text = .{ .content = render(info, filename, file_size, allocator) } };
+    return .{ .text = render(info, filename, file_size, allocator) };
 }
 
 /// true se conviene rileggere il file intero: sniff fallito (prefisso troppo

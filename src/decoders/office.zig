@@ -39,7 +39,7 @@ fn decodeTextutil(path: []const u8, allocator: std.mem.Allocator) Decoded {
         run.deinit(allocator);
         return errMsg(allocator, "Documento non convertibile da textutil (danneggiato, cifrato o formato non riconosciuto)", .{});
     }
-    return .{ .text = .{ .content = run.stdout } };
+    return .{ .text = run.stdout };
 }
 
 /// Foglio richiesto dal frammento `#sheet=N` del percorso (N 1-based), via `DocTarget`.
@@ -92,7 +92,10 @@ pub fn decode(bytes: []const u8, filename: []const u8, want_sheet: ?usize, alloc
             const msg = allocator.dupe(u8, "Il documento non contiene testo estraibile.") catch "";
             return .{ .err = msg };
         }
-        return .{ .text = .{ .content = text, .truncated = trunc_reason } };
+        if (trunc_reason.len > 0) {
+            return .{ .text_partial = .{ .content = text, .truncated = trunc_reason } };
+        }
+        return .{ .text = text };
     } else |err| {
         if (trunc_reason.len > 0) allocator.free(trunc_reason);
         const msg = std.fmt.allocPrint(allocator, "Impossibile estrarre il documento: {s}", .{@errorName(err)}) catch "";

@@ -248,7 +248,7 @@ fn followPoll(state: *GuiAppState, viewport_h: u32) bool {
 
     // Primo poll: quanto già mostrato = il testo decodificato (il decoder testo
     // restituisce i byte grezzi del file).
-    if (state.shared.follow_off == 0) state.shared.follow_off = state.shared.decoded.text.content.len;
+    if (state.shared.follow_off == 0) state.shared.follow_off = state.shared.decoded.text.len;
     const off = state.shared.follow_off;
     if (st.size == off) return false;
 
@@ -278,24 +278,24 @@ fn followPoll(state: *GuiAppState, viewport_h: u32) bool {
             state.shared.file_changed = true;
         }
         if (state.shared.decoded_pin_count > 0) {
-            gui_state_mod.retireDecodedLocked(state, .{ .text = .{ .content = state.shared.decoded.text.content } });
+            gui_state_mod.retireDecodedLocked(state, .{ .text = state.shared.decoded.text });
         } else {
-            state.gpa.free(@constCast(state.shared.decoded.text.content));
+            state.gpa.free(@constCast(state.shared.decoded.text));
         }
-        state.shared.decoded.text.content = kept;
+        state.shared.decoded.text = kept;
         state.shared.follow_off = kept.len;
         search_bar.onFollowResetLocked(state);
         return pinned;
     }
 
     const add: usize = @intCast(st.size - off);
-    const old_len = state.shared.decoded.text.content.len;
+    const old_len = state.shared.decoded.text.len;
     if (state.shared.decoded_pin_count > 0) {
         // Una ricerca asincrona sta leggendo `decoded.text` fuori dal lock:
         // MAI usare `realloc` sul buffer pinnato. Alloca un buffer nuovo, copia,
         // leggi la coda e ritira il vecchio slice in `decoded_retired`.
         const fresh = state.gpa.alloc(u8, old_len + add) catch return false;
-        @memcpy(fresh[0..old_len], state.shared.decoded.text.content);
+        @memcpy(fresh[0..old_len], state.shared.decoded.text);
         const n = f.readPositionalAll(state.io, fresh[old_len..], off) catch 0;
         if (n == 0) {
             state.gpa.free(fresh);
@@ -316,8 +316,8 @@ fn followPoll(state: *GuiAppState, viewport_h: u32) bool {
             state.shared.load_seq +%= 1;
             state.shared.file_changed = true;
         }
-        gui_state_mod.retireDecodedLocked(state, .{ .text = .{ .content = state.shared.decoded.text.content } });
-        state.shared.decoded.text.content = kept;
+        gui_state_mod.retireDecodedLocked(state, .{ .text = state.shared.decoded.text });
+        state.shared.decoded.text = kept;
         state.shared.follow_off = off + n;
         search_bar.onFollowAppendLocked(state, old_len);
         return pinned;
@@ -335,13 +335,13 @@ fn followPoll(state: *GuiAppState, viewport_h: u32) bool {
         state.shared.load_seq +%= 1;
         state.shared.file_changed = true;
     }
-    var buf = state.gpa.realloc(@constCast(state.shared.decoded.text.content), old_len + add) catch return false;
+    var buf = state.gpa.realloc(@constCast(state.shared.decoded.text), old_len + add) catch return false;
     // Dopo il realloc il vecchio slice non è più valido: aggiorna subito lo stato.
-    state.shared.decoded.text.content = buf;
+    state.shared.decoded.text = buf;
     const n = f.readPositionalAll(state.io, buf[old_len..], off) catch 0;
     if (n < add) {
         // Race col writer (o lettura corta): tieni solo ciò che è arrivato davvero.
-        state.shared.decoded.text.content = state.gpa.realloc(buf, old_len + n) catch blk: {
+        state.shared.decoded.text = state.gpa.realloc(buf, old_len + n) catch blk: {
             @memset(buf[old_len + n ..], ' ');
             break :blk buf;
         };
@@ -1517,8 +1517,8 @@ fn renderWorker(
                         const act_idx: ?usize = if (state.shared.search.active_valid) state.shared.search.active else null;
                         switch (state.shared.search.results) {
                             .none => {},
-                            .text => |ms| if (state.shared.decoded == .text) {
-                                text_render.drawTextMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.text_metrics, state.shared.decoded.text.content, doc.row_spans, ms, act_idx);
+                            .text => |ms| if (state.shared.decoded.textSlice()) |txt| {
+                                text_render.drawTextMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.text_metrics, txt, doc.row_spans, ms, act_idx);
                             },
                             .markdown => |ms| if (doc.md != null) {
                                 text_render.drawMdMatches(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, ms, act_idx);

@@ -334,7 +334,10 @@ pub const TuiSink = struct {
         } else if (self.loaded) |loaded| {
             switch (loaded.decoded) {
                 .text => |text| {
-                    try self.renderText(writer, text.content, state.scroll_offset, content_height);
+                    try self.renderText(writer, text, state.scroll_offset, content_height);
+                },
+                .text_partial => |tp| {
+                    try self.renderText(writer, tp.content, state.scroll_offset, content_height);
                 },
                 .csv => |csv| {
                     try self.renderCsv(writer, csv, state.scroll_offset, state.filter_text, content_height);

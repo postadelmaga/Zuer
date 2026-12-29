@@ -419,7 +419,11 @@ pub const Ui = struct {
                     // Un decoder che ha prodotto testo alimenta il visualizzatore di testo
                     // già esistente: nessun secondo percorso da mantenere.
                     .text => |txt| {
-                        self.view_text = self.gpa.dupe(u8, txt.content) catch null;
+                        self.view_text = self.gpa.dupe(u8, txt) catch null;
+                        d.deinit(self.gpa);
+                    },
+                    .text_partial => |tp| {
+                        self.view_text = self.gpa.dupe(u8, tp.content) catch null;
                         d.deinit(self.gpa);
                     },
                     .markdown => |md| {

@@ -162,7 +162,7 @@ pub fn winKindFromDecoded(d: *const decoder_mod.Decoded) WinKind {
         .image => .image,
         .mesh => .mesh,
         .csv, .workbook => .table,
-        .text, .markdown => .document,
+        .text, .text_partial, .markdown => .document,
         .err => .generic,
     };
 }

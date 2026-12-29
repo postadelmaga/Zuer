@@ -908,7 +908,8 @@ fn createDestFile(dest: std.Io.Dir, io: std.Io, name: []const u8) !std.Io.File {
 /// iterano per codepoint usano comunque `utf8_lossy`.
 fn ensureValidText(d: *Decoded, allocator: std.mem.Allocator) void {
     const text: *[]const u8 = switch (d.*) {
-        .text => |*t| &t.content,
+        .text => |*t| t,
+        .text_partial => |*t| &t.content,
         .markdown => |*m| &m.content,
         else => return,
     };

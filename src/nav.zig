@@ -260,7 +260,7 @@ fn enqueueLoadWithPending(state: *GuiAppState, new_path: []const u8, pending_in:
 /// al posto del contenuto di `path`: si vede come testo ma non entra mai nella
 /// cache di prefetch (vedi `parkOutgoingLocked`).
 fn applyMessage(state: *GuiAppState, msg: []const u8, path: []const u8, gen: ?u32) !void {
-    return applyDecoded(state, .{ .text = .{ .content = msg } }, .{ .message = true }, path, gen);
+    return applyDecoded(state, .{ .text = msg }, .{ .message = true }, path, gen);
 }
 
 /// Un messaggio al posto del contenuto (un file chiesto dal sistema che non si può
@@ -503,7 +503,7 @@ pub const CommitResult = union(enum) {
 pub const PreparedInstall = union(enum) {
     content: struct {
         source: GuiAppState.Source = .none,
-        decoded: decoder_mod.Decoded = .{ .text = .{ .content = "" } },
+        decoded: decoder_mod.Decoded = .{ .text = "" },
         stage: ?loader_mod.GpuStage = null,
         rgba: ?[]align(4) u8 = null,
         mips: compose.MipChain = .{},
@@ -684,7 +684,8 @@ pub fn prepareVideoReopenInstall(expected_src: []const u8, vo: videomod.VideoOnl
 pub fn decodedBytes(d: *const decoder_mod.Decoded) usize {
     return switch (d.*) {
         .image => |img| img.pixels.len,
-        .text => |s| s.content.len,
+        .text => |s| s.len,
+        .text_partial => |s| s.content.len,
         .markdown => |m| m.content.len,
         .csv => |c| csvBytes(c),
         .workbook => |w| blk: {
@@ -774,7 +775,7 @@ fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_p
     } else if (!allow_park or !parkOutgoingLocked(state, new_path)) {
         state.shared.decoded.deinit(state.gpa);
     }
-    state.shared.decoded = .{ .text = .{ .content = "" } };
+    state.shared.decoded = .{ .text = "" };
     state.shared.decoded_is_coarse = false;
 
     if (state.shared.stage_opt) |*s| {
@@ -888,7 +889,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
             c.source = .none;
 
             state.shared.decoded = c.decoded;
-            c.decoded = .{ .text = .{ .content = "" } };
+            c.decoded = .{ .text = "" };
             state.shared.decoded_is_coarse = c.coarse;
 
             state.shared.is_mesh = state.shared.decoded == .mesh;
@@ -1533,11 +1534,11 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
     if (state.shared.decoded_is_coarse) return false;
     const d = &state.shared.decoded;
     switch (d.*) {
-        .image, .text, .markdown, .csv, .workbook => {},
+        .image, .text, .text_partial, .markdown, .csv, .workbook => {},
         else => return false, // mesh: dati CPU già liberati dopo l'upload; err: inutile
     }
     if (layout.winKindFromExt(old_path) == .video or layout.isMidiPath(old_path)) return false; // il player è già fermato
-    if (d.* == .text and d.text.content.len == 0) return false;
+    if (d.* == .text and d.text.len == 0) return false;
     // `static_rgba` e `mips` restano sempre nell'orientamento nativo (anche se
     // `shared.rotation != 0`), quindi possiamo parcheggiarli nella cache in ogni caso.
     const img_ready = d.* == .image and state.shared.static_w != 0 and state.shared.static_rgba.len != 0;
@@ -1594,7 +1595,7 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
         return false;
     };
     // Il valore ora appartiene alla cache: il chiamante NON deve fare deinit.
-    d.* = .{ .text = .{ .content = "" } };
+    d.* = .{ .text = "" };
     return true;
 }
 
@@ -1817,7 +1818,7 @@ pub fn decodeInitial(state: *GuiAppState, path: []const u8, gen: u32) void {
         std.debug.print("[gui] caricamento fallito: {s}: {s}\n", .{ path, d.err });
         const msg: []const u8 = std.fmt.allocPrint(state.gpa, "Errore nel caricamento del file:\n{s}", .{d.err}) catch "";
         d.deinit(state.gpa);
-        awaitWindow(state, &.{ .text = .{ .content = "" } }); // il messaggio è un documento di testo
+        awaitWindow(state, &.{ .text = "" }); // il messaggio è un documento di testo
         applyMessage(state, msg, path, gen) catch {};
         return;
     }

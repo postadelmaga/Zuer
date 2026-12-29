@@ -40,7 +40,7 @@ pub fn build(gpa: std.mem.Allocator, content: *const decoder_mod.Decoded, name_i
             const dpi = @as(f32, @floatFromInt(rot.w)) / (dst.w / 72.0);
             try w.addImagePage(pw, ph, rot.px, rot.w, rot.h, dst, dpi < 300);
         },
-        .text => try buildText(gpa, &w, content, name),
+        .text, .text_partial => try buildText(gpa, &w, content, name),
         .markdown => |m| try buildMarkdown(gpa, &w, m.content, name),
         else => return error.UnsupportedContent,
     }
@@ -490,7 +490,7 @@ test "markdown e testo: pagine A4 senza perdite di memoria" {
     try std.testing.expect(std.mem.indexOf(u8, pdf, "/BaseFont /Hack-Regular") != null);
     try std.testing.expect(std.mem.indexOf(u8, pdf, " /W [") != null);
 
-    const code: decoder_mod.Decoded = .{ .text = .{ .content = "const x = \"stringa\"; // commento\n" } };
+    const code: decoder_mod.Decoded = .{ .text = "const x = \"stringa\"; // commento\n" };
     const pdf2 = try build(gpa, &code, "a.zig", 0);
     defer gpa.free(pdf2);
     // Testo vero, col font incorporato e la mappa per copiarlo.
@@ -501,7 +501,7 @@ test "markdown e testo: pagine A4 senza perdite di memoria" {
 
 test "nome di file non UTF-8 nel piè di pagina" {
     const gpa = std.testing.allocator;
-    const code: decoder_mod.Decoded = .{ .text = .{ .content = "x\n" } };
+    const code: decoder_mod.Decoded = .{ .text = "x\n" };
     const pdf = try build(gpa, &code, "caff\xe8.txt", 0);
     defer gpa.free(pdf);
     const md: decoder_mod.Decoded = .{ .markdown = .{ .content = "# x\n" } };

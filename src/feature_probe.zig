@@ -141,7 +141,8 @@ fn probeDoc(io: std.Io, gpa: std.mem.Allocator, path: []const u8, page: ?usize) 
     const base = std.fs.path.basename(full);
     switch (d) {
         .err => |e| report(false, "{s}: errore \"{s}\"", .{ base, e }),
-        .text => |t| report(t.content.len > 0, "{s}: testo, {d} byte", .{ base, t.content.len }),
+        .text => |t| report(t.len > 0, "{s}: testo, {d} byte", .{ base, t.len }),
+        .text_partial => |t| report(t.content.len > 0, "{s}: testo, {d} byte (troncato: {s})", .{ base, t.content.len, t.truncated }),
         .markdown => |m| report(m.content.len > 0, "{s}: markdown, {d} byte", .{ base, m.content.len }),
         // Righe di dati + intestazione (la prima riga del foglio): un foglio di una riga
         // sola ha zero righe di dati ma non è vuoto.
@@ -230,7 +231,8 @@ fn probeContains(io: std.Io, gpa: std.mem.Allocator, path: []const u8, want: []c
     defer d.deinit(gpa);
     const base = std.fs.path.basename(path);
     const found = switch (d) {
-        .text => |t| std.mem.indexOf(u8, t.content, want) != null,
+        .text => |t| std.mem.indexOf(u8, t, want) != null,
+        .text_partial => |t| std.mem.indexOf(u8, t.content, want) != null,
         .markdown => |m| std.mem.indexOf(u8, m.content, want) != null,
         .csv => |c_| blk: {
             for (c_.headers) |h| if (std.mem.indexOf(u8, h, want) != null) break :blk true;

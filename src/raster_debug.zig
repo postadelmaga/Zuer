@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
         break :blk if (std.mem.eql(u8, kind, "md"))
             .{ .markdown = .{ .content = content } }
         else
-            .{ .text = .{ .content = content } };
+            .{ .text = content };
     };
     defer decoded.deinit(gpa);
 

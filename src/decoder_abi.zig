@@ -232,7 +232,11 @@ pub const ImageData = struct {
 };
 
 pub const Decoded = union(enum) {
-    text: TextData,
+    text: []const u8,
+    /// Testo decodificato con motivo strutturato di troncamento (es. PPTX oltre
+    /// 200 slide). Sul confine C-ABI viaggia comunque col tag `.text` (`TextDataC`);
+    /// i testi integri restano `.text` (`[]const u8`).
+    text_partial: TextData,
     csv: CsvData,
     workbook: WorkbookData,
     markdown: MarkdownData,
@@ -240,22 +244,32 @@ pub const Decoded = union(enum) {
     image: ImageData,
     err: []const u8,
 
+    /// Contenuto testuale se il payload è `.text` o `.text_partial`, null altrimenti.
+    pub fn textSlice(self: Decoded) ?[]const u8 {
+        return switch (self) {
+            .text => |t| t,
+            .text_partial => |t| t.content,
+            else => null,
+        };
+    }
+
     /// Motivo strutturato del troncamento se un tetto ha tagliato davvero il
     /// contenuto; slice vuota se il documento è integro.
     pub fn truncationReason(self: *const Decoded) []const u8 {
         return switch (self.*) {
-            .text => |t| t.truncated,
+            .text_partial => |t| t.truncated,
             .csv => |c| c.truncated,
             .workbook => |*w| w.truncationReason(),
             .markdown => |m| m.truncated,
             .mesh => |m| m.truncated,
-            .image, .err => "",
+            .text, .image, .err => "",
         };
     }
 
     pub fn deinit(self: *Decoded, allocator: std.mem.Allocator) void {
         switch (self.*) {
-            .text => |*t| t.deinit(allocator),
+            .text => |t| allocator.free(t),
+            .text_partial => |*t| t.deinit(allocator),
             .csv => |*c| c.deinit(allocator),
             .workbook => |*w| w.deinit(allocator),
             .markdown => |*m| m.deinit(allocator),
@@ -272,6 +286,15 @@ pub const Decoded = union(enum) {
     pub fn toDecodedC(self: Decoded, allocator: std.mem.Allocator) !DecodedC {
         switch (self) {
             .text => |t| {
+                return .{
+                    .tag = .text,
+                    .payload = .{ .text = .{
+                        .content = SliceC.fromSlice(t),
+                        .truncated = SliceC.fromSlice(""),
+                    } },
+                };
+            },
+            .text_partial => |t| {
                 return .{
                     .tag = .text,
                     .payload = .{ .text = .{
@@ -750,10 +773,13 @@ pub const DecodedC = extern struct {
         switch (self.tag) {
             .text => {
                 const t = self.payload.text;
-                return .{ .text = .{
-                    .content = t.content.toSlice(),
-                    .truncated = t.truncated.toSlice(),
-                } };
+                if (t.truncated.len > 0) {
+                    return .{ .text_partial = .{
+                        .content = t.content.toSlice(),
+                        .truncated = t.truncated.toSlice(),
+                    } };
+                }
+                return .{ .text = t.content.toSlice() };
             },
             .csv => {
                 const csv = try csvBuildZig(allocator, self.payload.csv);
@@ -1308,7 +1334,7 @@ fn sampleDecodedForTest(a: std.mem.Allocator, kind: u8) !Decoded {
         }
     };
     switch (kind) {
-        0 => return .{ .text = .{ .content = try a.dupe(u8, "testo"), .truncated = try a.dupe(u8, "troncato a 200 slide") } },
+        0 => return .{ .text_partial = .{ .content = try a.dupe(u8, "testo"), .truncated = try a.dupe(u8, "troncato a 200 slide") } },
         1 => return .{ .markdown = .{ .content = try a.dupe(u8, "# titolo"), .truncated = try a.dupe(u8, "tabella oltre limite") } },
         2 => return .{ .err = try a.dupe(u8, "errore") },
         3 => {
