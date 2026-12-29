@@ -61,10 +61,12 @@ fn hasControlChars(s: []const u8) bool {
     return false;
 }
 
-/// True se `s` contiene spazi o caratteri di controllo ASCII.
-fn hasWhitespaceOrControl(s: []const u8) bool {
+/// True se `s` contiene spazi, controlli ASCII o virgolette doppie (`"`):
+/// su Windows `ShellExecute` può interpretare `"` nel comando, quindi gli
+/// indirizzi web con virgolette doppie non sono ammessi grezzi.
+fn hasUnsafeExternalChars(s: []const u8) bool {
     for (s) |ch| {
-        if (ch <= 0x20 or ch == 0x7f) return true;
+        if (ch <= 0x20 or ch == 0x7f or ch == '"') return true;
     }
     return false;
 }
@@ -104,13 +106,13 @@ pub fn classify(raw_url: []const u8) Destination {
         if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https")) {
             if (!std.mem.startsWith(u8, rest, "//")) return .{ .blocked = .invalid_external };
             const after = rest[2..];
-            if (after.len == 0 or after[0] == '/' or hasWhitespaceOrControl(trimmed)) {
+            if (after.len == 0 or after[0] == '/' or hasUnsafeExternalChars(trimmed)) {
                 return .{ .blocked = .invalid_external };
             }
             return .{ .external = trimmed };
         }
         if (std.ascii.eqlIgnoreCase(scheme, "mailto")) {
-            if (rest.len == 0 or hasWhitespaceOrControl(trimmed)) return .{ .blocked = .invalid_external };
+            if (rest.len == 0 or hasUnsafeExternalChars(trimmed)) return .{ .blocked = .invalid_external };
             return .{ .external = trimmed };
         }
         return .{ .blocked = .disallowed_scheme };
@@ -170,22 +172,26 @@ pub fn percentDecodeAlloc(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
 
 /// Normalizza e congiunge `base_dir` con `rel` (risolvendo `.` e `..` senza
 /// toccare il filesystem). Se `rel` inizia con `/` (percorso assoluto locale),
-/// ignora `base_dir`. I separatori `\` nei link relativi vengono trattati come `/`.
+/// ignora `base_dir`. Conserva il prefisso UNC `\\server\share` (e la lettera di
+/// unità Windows `C:\`) quando `base_dir` è già un percorso di rete/unità aperto
+/// dall'utente, impedendo a `..` di risalire oltre la radice.
 pub fn resolveRelativePathAlloc(gpa: std.mem.Allocator, base_dir: []const u8, rel: []const u8) ![]u8 {
-    const is_abs = rel.len > 0 and rel[0] == '/';
-    const base_abs = !is_abs and base_dir.len > 0 and base_dir[0] == '/';
-    const abs = is_abs or base_abs;
+    const rel_abs = rel.len > 0 and rel[0] == '/';
+    const base_unc = !rel_abs and base_dir.len >= 2 and base_dir[0] == '\\' and base_dir[1] == '\\';
+    const base_drive = !rel_abs and !base_unc and base_dir.len >= 2 and std.ascii.isAlphabetic(base_dir[0]) and base_dir[1] == ':';
+    const base_posix_abs = !rel_abs and !base_unc and !base_drive and base_dir.len > 0 and base_dir[0] == '/';
+    const abs = rel_abs or base_unc or base_drive or base_posix_abs;
 
     var parts: std.ArrayList([]const u8) = .empty;
     defer parts.deinit(gpa);
 
     const pushSegs = struct {
-        fn run(alloc: std.mem.Allocator, list: *std.ArrayList([]const u8), p: []const u8, is_absolute: bool) !void {
+        fn run(alloc: std.mem.Allocator, list: *std.ArrayList([]const u8), p: []const u8, is_absolute: bool, min_depth: usize) !void {
             var it = std.mem.tokenizeAny(u8, p, "/\\");
             while (it.next()) |seg| {
                 if (std.mem.eql(u8, seg, ".")) continue;
                 if (std.mem.eql(u8, seg, "..")) {
-                    if (list.items.len > 0 and !std.mem.eql(u8, list.items[list.items.len - 1], "..")) {
+                    if (list.items.len > min_depth and !std.mem.eql(u8, list.items[list.items.len - 1], "..")) {
                         _ = list.pop();
                     } else if (!is_absolute) {
                         try list.append(alloc, "..");
@@ -197,18 +203,33 @@ pub fn resolveRelativePathAlloc(gpa: std.mem.Allocator, base_dir: []const u8, re
         }
     }.run;
 
-    if (!is_abs and base_dir.len > 0 and !std.mem.eql(u8, base_dir, ".")) {
-        try pushSegs(gpa, &parts, base_dir, abs);
+    var min_depth: usize = 0;
+    if (base_unc) {
+        // Conserva `\\server\share` come radice non risalibile con `..`.
+        try pushSegs(gpa, &parts, base_dir[2..], true, 0);
+        min_depth = @min(parts.items.len, 2);
+    } else if (base_drive) {
+        try parts.append(gpa, base_dir[0..2]);
+        min_depth = 1;
+        if (base_dir.len > 2) try pushSegs(gpa, &parts, base_dir[2..], true, min_depth);
+    } else if (!rel_abs and base_dir.len > 0 and !std.mem.eql(u8, base_dir, ".")) {
+        try pushSegs(gpa, &parts, base_dir, abs, 0);
     }
-    try pushSegs(gpa, &parts, rel, abs);
+    try pushSegs(gpa, &parts, rel, abs, min_depth);
 
+    const sep: u8 = if (base_unc or base_drive) '\\' else '/';
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    if (abs) try out.append(gpa, '/');
+    if (base_unc) {
+        try out.appendSlice(gpa, "\\\\");
+    } else if (rel_abs or base_posix_abs) {
+        try out.append(gpa, '/');
+    }
     for (parts.items, 0..) |seg, i| {
-        if (i > 0) try out.append(gpa, '/');
+        if (i > 0) try out.append(gpa, sep);
         try out.appendSlice(gpa, seg);
     }
+    if (base_drive and parts.items.len == 1) try out.append(gpa, '\\');
     if (out.items.len == 0) try out.append(gpa, '.');
     return out.toOwnedSlice(gpa);
 }
@@ -499,6 +520,8 @@ test "classify: schemi ammessi (case-insensitive) e rifiutati" {
         "mailto:",
         "https://a.b/x\ny",
         "https://a.b/x y",
+        "https://a.b/?q=\"calc.exe\"",
+        "mailto:\"a\"@b.it",
         "locale\x07.md",
     };
     for (blocked_cases) |u| {
@@ -535,6 +558,24 @@ test "percentDecode e resolveRelativePath" {
     const p3 = try resolveRelativePathAlloc(gpa, "docs", "../../fuori.md");
     defer gpa.free(p3);
     try testing.expectEqualStrings("../fuori.md", p3);
+
+    // Base UNC Windows: conserva `\\server\share` e non risale oltre la radice.
+    const unc1 = try resolveRelativePathAlloc(gpa, "\\\\server\\cartella\\docs", "guida.md");
+    defer gpa.free(unc1);
+    try testing.expectEqualStrings("\\\\server\\cartella\\docs\\guida.md", unc1);
+
+    const unc2 = try resolveRelativePathAlloc(gpa, "\\\\server\\cartella\\docs", "../img/a.png");
+    defer gpa.free(unc2);
+    try testing.expectEqualStrings("\\\\server\\cartella\\img\\a.png", unc2);
+
+    const unc3 = try resolveRelativePathAlloc(gpa, "\\\\server\\cartella\\docs", "../../../../radice.md");
+    defer gpa.free(unc3);
+    try testing.expectEqualStrings("\\\\server\\cartella\\radice.md", unc3);
+
+    // Base con unità Windows `C:\...`: conserva la lettera di unità.
+    const win1 = try resolveRelativePathAlloc(gpa, "C:\\Users\\docs\\sub", "../intro.md");
+    defer gpa.free(win1);
+    try testing.expectEqualStrings("C:\\Users\\docs\\intro.md", win1);
 }
 
 test "headingSlugAlloc: regole GitHub, accenti, punteggiatura, doppioni" {
