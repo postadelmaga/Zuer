@@ -21,6 +21,7 @@ const yt_search = @import("yt_search.zig");
 // Esploratore file (overlay tasto `f`): stesso schema dell'overlay YouTube.
 const file_explorer = @import("file_explorer.zig");
 const search_bar = @import("search_bar.zig");
+const hud_mod = @import("hud.zig");
 const info_popup = @import("info_popup.zig");
 const compose = @import("compose.zig");
 const TabBarState = compose.TabBarState;
@@ -343,12 +344,25 @@ pub const GuiAppState = struct {
         /// (mai un puntatore dentro il layout).
         md_hover_link: ?u32 = null,
         /// Breve messaggio in basso a sinistra (schema rifiutato, file mancante,
-        /// link locale in archivio, sezione non trovata, copia immagine) e secondi residui.
+        /// link locale in archivio, sezione non trovata, copia immagine, zoom,
+        /// tonalità audio) e secondi residui. Uno alla volta, il più recente vince.
+        hud_kind: enum { none, status, pdf_page } = .none,
         link_msg: ?[]u8 = null,
         link_msg_s: f32 = 0,
         link_msg_warn: bool = true,
         /// Il puntatore è sopra l'etichetta nome file in alto a destra (#76).
         label_hover: bool = false,
+        /// Motivo strutturato del troncamento se un tetto ha tagliato davvero il
+        /// contenuto (vuoto se integro, #89). Posseduto, liberato in `deinitLinkState`.
+        truncation_reason: []u8 = &.{},
+        /// Il puntatore è sopra il badge «incompleto» accanto al nome file (#89).
+        trunc_hover: bool = false,
+        /// Il puntatore è sopra l'indicatore pagina PDF «N / Tot» (#89).
+        pdf_hud_hover: bool = false,
+        /// Modalità salto a pagina PDF attiva (clic sull'indicatore «N / Tot», #89).
+        page_jump_open: bool = false,
+        page_jump_buf: [10]u8 = undefined,
+        page_jump_len: u8 = 0,
         /// Cronologia dei salti da link Markdown (tasto `Backspace`, tetto 50).
         link_history: std.ArrayList(LinkHistoryEntry) = .empty,
         /// Azione differita legata a `nav.gen` / `load_seq` (ancora `#sezione`
@@ -810,24 +824,38 @@ pub fn clearPendingLinkNavLocked(state: *GuiAppState) void {
 /// Rettangolo dell'etichetta nome file cliccabile («Mostra nella cartella», #76)
 /// impacchettato in 4 × u16 `(x | y<<16 | w<<32 | h<<48)`; 0 = non cliccabile.
 pub var label_rect: std.atomic.Value(u64) = .init(0);
+/// Rettangolo del badge discreto «incompleto» accanto al nome file (#89).
+pub var trunc_badge_rect: hud_mod.RectAtom = .{};
+/// Rettangolo dell'indicatore pagina PDF «N / Tot» cliccabile (#89).
+pub var pdf_hud_rect: hud_mod.RectAtom = .{};
 
 pub fn packLabelRect(x: i32, y: i32, w: i32, h: i32) u64 {
-    if (w <= 0 or h <= 0) return 0;
-    const cx: u64 = @intCast(std.math.clamp(x, 0, 65535));
-    const cy: u64 = @intCast(std.math.clamp(y, 0, 65535));
-    const cw: u64 = @intCast(std.math.clamp(w, 1, 65535));
-    const ch: u64 = @intCast(std.math.clamp(h, 1, 65535));
-    return cx | (cy << 16) | (cw << 32) | (ch << 48);
+    return hud_mod.packRect(x, y, w, h);
 }
 
 pub fn labelRectHit(x: f32, y: f32) bool {
-    const v = label_rect.load(.monotonic);
-    if (v == 0) return false;
-    const rx: f32 = @floatFromInt(v & 0xFFFF);
-    const ry: f32 = @floatFromInt((v >> 16) & 0xFFFF);
-    const rw: f32 = @floatFromInt((v >> 32) & 0xFFFF);
-    const rh: f32 = @floatFromInt((v >> 48) & 0xFFFF);
-    return x >= rx and x < rx + rw and y >= ry and y < ry + rh;
+    return hud_mod.rectHit(label_rect.load(.monotonic), x, y);
+}
+
+/// Aggiorna il motivo strutturato di troncamento del contenuto corrente (#89).
+/// Slice vuota = documento integro (nessun badge). Con `shared.mutex`.
+pub fn setTruncationReasonLocked(state: *GuiAppState, reason: []const u8) void {
+    if (std.mem.eql(u8, state.shared.truncation_reason, reason)) return;
+    if (state.shared.truncation_reason.len > 0) state.gpa.free(state.shared.truncation_reason);
+    if (reason.len == 0) {
+        state.shared.truncation_reason = &.{};
+    } else {
+        state.shared.truncation_reason = state.gpa.dupe(u8, reason) catch &.{};
+    }
+    state.shared.file_changed = true;
+}
+
+/// Chiude la modalità salto a pagina PDF (se aperta). Con `shared.mutex`.
+pub fn closePageJumpLocked(state: *GuiAppState) void {
+    if (!state.shared.page_jump_open) return;
+    state.shared.page_jump_open = false;
+    state.shared.page_jump_len = 0;
+    state.shared.file_changed = true;
 }
 
 /// Mostra un breve messaggio in basso a sinistra (avviso in colore `warn`).
@@ -837,26 +865,68 @@ pub fn setLinkMsgLocked(state: *GuiAppState, msg: []const u8) void {
 }
 
 /// Come `setLinkMsgLocked`, scegliendo se usare tinta di avviso (`is_warn`) o
-/// informativa (`fg`) e la durata in secondi. Con `shared.mutex` acquisito.
+/// informativa (`fg`) e la durata in secondi. Uno alla volta: il più recente
+/// vince su qualunque indicatore precedente (anche «N / Tot»). Con `shared.mutex`.
 pub fn setStatusMsgLocked(state: *GuiAppState, msg: []const u8, is_warn: bool, dur_s: f32) void {
     if (state.shared.link_msg) |old| state.gpa.free(old);
     state.shared.link_msg = state.gpa.dupe(u8, msg) catch null;
-    state.shared.link_msg_s = if (state.shared.link_msg != null) dur_s else 0;
-    state.shared.link_msg_warn = is_warn;
+    if (state.shared.link_msg != null) {
+        state.shared.hud_kind = .status;
+        state.shared.link_msg_s = dur_s;
+        state.shared.link_msg_warn = is_warn;
+    } else {
+        state.shared.hud_kind = .none;
+        state.shared.link_msg_s = 0;
+    }
     state.shared.file_changed = true;
 }
 
-/// Spegne il messaggio di stato dei link. Con `shared.mutex`.
+/// Mostra l'indicatore di pagina PDF «N / Tot» se il documento corrente è un
+/// PDF con più di una pagina. Vince sull'indicatore precedente (latest-wins).
+/// Con `shared.mutex` acquisito.
+pub fn showPdfPageHudLocked(state: *GuiAppState) void {
+    const sh = &state.shared;
+    if (sh.decoded != .image or sh.decoded.image.total_pages <= 1 or !isPdfPath(sh.current_file_path)) return;
+    if (sh.link_msg) |old| {
+        state.gpa.free(old);
+        sh.link_msg = null;
+    }
+    sh.hud_kind = .pdf_page;
+    sh.link_msg_s = hud_mod.pdf_page_dur_s;
+    sh.link_msg_warn = false;
+    sh.file_changed = true;
+}
+
+/// Mostra lo zoom corrente nel micro-HUD. Con `shared.mutex`.
+pub fn showZoomHudLocked(state: *GuiAppState, zoom: f32) void {
+    var buf: [32]u8 = undefined;
+    const txt = hud_mod.formatZoom(&buf, zoom);
+    if (txt.len > 0) setStatusMsgLocked(state, txt, false, hud_mod.status_dur_s);
+}
+
+/// Mostra lo spostamento di tonalità audio nel micro-HUD. Con `shared.mutex`.
+pub fn showPitchHudLocked(state: *GuiAppState, semitones: i8) void {
+    var buf: [48]u8 = undefined;
+    const txt = hud_mod.formatPitch(&buf, semitones);
+    if (txt.len > 0) setStatusMsgLocked(state, txt, false, hud_mod.status_dur_s);
+}
+
+/// Spegne l'indicatore micro-HUD corrente. Con `shared.mutex`.
 pub fn clearLinkMsgLocked(state: *GuiAppState) void {
     if (state.shared.link_msg) |old| state.gpa.free(old);
     state.shared.link_msg = null;
     state.shared.link_msg_s = 0;
+    state.shared.hud_kind = .none;
 }
 
-/// Rilascia tutta la memoria della navigazione link allo shutdown.
+/// Rilascia tutta la memoria della navigazione link e degli indicatori allo shutdown.
 pub fn deinitLinkState(state: *GuiAppState) void {
     clearLinkHistoryLocked(state);
     state.shared.link_history.deinit(state.gpa);
     clearPendingLinkNavLocked(state);
     clearLinkMsgLocked(state);
+    if (state.shared.truncation_reason.len > 0) {
+        state.gpa.free(state.shared.truncation_reason);
+        state.shared.truncation_reason = &.{};
+    }
 }

@@ -743,6 +743,15 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
     {
+        // Indicatori micro-HUD, dissolvenza e salto a pagina PDF (#89).
+        const t = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hud.zig"),
+            .target = target,
+            .optimize = optimize,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+    {
         // Lo scrim dei controlli video: solo `paint` di zicro.
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("src/video_scrim.zig"),

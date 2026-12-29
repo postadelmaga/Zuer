@@ -189,6 +189,8 @@ pub const Options = struct {
 /// I blocchi di un documento: `parse(arena, sorgente)`. Puntano dentro il sorgente,
 /// che deve restare vivo quanto loro.
 pub const Block = md.Block;
+pub const ParseInfo = md.ParseInfo;
+pub const parseWithInfo = md.parseWithInfo;
 pub const parse = md.parse;
 
 /// Impagina i blocchi di un documento (`parse`). Tutta la memoria (righe, testi,

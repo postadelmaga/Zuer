@@ -22,6 +22,7 @@ const yt_search = @import("yt_search.zig");
 const file_explorer = @import("file_explorer.zig");
 const card_grid = @import("card_grid.zig");
 const search_bar = @import("search_bar.zig");
+const hud_mod = @import("hud.zig");
 const doc_search = @import("doc_search.zig");
 const print_mod = @import("print.zig");
 const pitch_shift = @import("pitch_shift.zig");
@@ -148,7 +149,7 @@ fn applyZoomAt(app_state: *GuiAppState, factor: f32, cx: f32, cy: f32, W: u32, H
     const oy = cy - @as(f32, @floatFromInt(H)) / 2.0;
     app_state.shared.pan_x = ox * (1.0 - f) + app_state.shared.pan_x * f;
     app_state.shared.pan_y = oy * (1.0 - f) + app_state.shared.pan_y * f;
-    app_state.shared.file_changed = true;
+    gui_state_mod.showZoomHudLocked(app_state, nz);
 }
 
 /// Zoom da rotella o da +/-: su un'immagine in finestra prima cresce (o cala) la
@@ -206,6 +207,9 @@ fn resizeForZoom(app_state: *GuiAppState, win: *zrame.Window, factor: f32) bool 
     win.requestResizeInPlace(@intFromFloat(@round(tw)), @intFromFloat(@round(th)));
     app_state.zoom_win_req = .{ @round(tw), @round(th) };
     app_state.zoom_win_req_ms = now;
+    app_state.shared.mutex.lockUncancelable(app_state.io);
+    gui_state_mod.showZoomHudLocked(app_state, tw / @as(f32, @floatFromInt(sw)));
+    app_state.shared.mutex.unlock(app_state.io);
     return true;
 }
 
@@ -238,7 +242,7 @@ fn resetView(app_state: *GuiAppState) void {
     app_state.shared.zoom = 1.0;
     app_state.shared.pan_x = 0;
     app_state.shared.pan_y = 0;
-    app_state.shared.file_changed = true;
+    gui_state_mod.showZoomHudLocked(app_state, 1.0);
 }
 
 /// Tasto R: ruota la vista di immagini e pagine PDF di un quarto di giro in senso
@@ -757,6 +761,17 @@ pub fn textCallback(win: *zrame.Window, bytes: [4]u8, len: u8, user: ?*anyopaque
         // digitata subito dopo non viene mangiata.
         if (app_state.ctrl_down or bytes[0] < 0x20) return;
     }
+    if (app_state.shared.page_jump_open and !app_state.shared.fx.isActive() and app_state.shared.print.phase == .none) {
+        // Campo salto a pagina PDF: accetta solo cifre decimali (max 7 cifre).
+        if (!app_state.ctrl_down and len == 1 and bytes[0] >= '0' and bytes[0] <= '9') {
+            if (app_state.shared.page_jump_len < 7) {
+                app_state.shared.page_jump_buf[app_state.shared.page_jump_len] = bytes[0];
+                app_state.shared.page_jump_len += 1;
+                app_state.shared.file_changed = true;
+            }
+        }
+        return;
+    }
     if (srch.open and !app_state.shared.fx.isActive() and app_state.shared.print.phase == .none) {
         // A barra aperta tutti i caratteri stampabili (inclusi `+`, `-`, `=`, `0`)
         // vanno al campo di ricerca e mai a `handleSymbol`.
@@ -902,11 +917,17 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
         if (search_bar.isSearchableLocked(app_state)) {
             app_state.shared.help = false;
             app_state.shared.info = false;
+            gui_state_mod.closePageJumpLocked(app_state);
             search_bar.openLocked(app_state);
         }
         app_state.shared.mutex.unlock(app_state.io);
         return;
     }
+
+    // Modalità salto a pagina PDF (aperta cliccando l'indicatore «N / Tot», #89):
+    // cifre gestite in `textCallback`, Invio salta (clampato a 1..Tot), Esc annulla,
+    // ogni altro tasto non-Ctrl consumato per non attivare scorciatoie.
+    if (handlePageJumpKey(app_state, key, ctrl)) return;
 
     // Barra di ricerca nel documento aperta: intercetta i tasti prima delle
     // scorciatoie a singolo tasto (`y`, `e`, `h`, `i`, `f`, `r`, `v`, `0`, …).
@@ -1125,9 +1146,60 @@ fn stepPitch(app_state: *GuiAppState, delta: i8) void {
     defer app_state.shared.mutex.unlock(app_state.io);
     const max = pitch_shift.max_semitones;
     const cur = app_state.shared.audio_pitch;
-    app_state.shared.audio_pitch = if (delta == 0) 0 else std.math.clamp(cur + delta, -max, max);
-    // I controlli la mostrano: ricomporli anche se sono già a schermo.
-    app_state.shared.file_changed = true;
+    const next = if (delta == 0) 0 else std.math.clamp(cur + delta, -max, max);
+    app_state.shared.audio_pitch = next;
+    // Mostra la tonalità nel micro-HUD (in alto a sinistra sul video) e ricompone i controlli.
+    gui_state_mod.showPitchHudLocked(app_state, next);
+}
+
+/// Gestione tastiera del salto a pagina PDF (cliccando l'indicatore «N / Tot»).
+/// Ritorna true se la modalità era aperta e ha consumato il tasto.
+fn handlePageJumpKey(app_state: *GuiAppState, key: u32, ctrl: bool) bool {
+    var target_req: ?[]u8 = null;
+    {
+        app_state.shared.mutex.lockUncancelable(app_state.io);
+        defer app_state.shared.mutex.unlock(app_state.io);
+        const sh = &app_state.shared;
+        if (!sh.page_jump_open) return false;
+        if (ctrl) return false;
+        switch (key) {
+            KEY_ESC => {
+                gui_state_mod.closePageJumpLocked(app_state);
+                gui_state_mod.showPdfPageHudLocked(app_state);
+                return true;
+            },
+            KEY_BACKSPACE => {
+                if (sh.page_jump_len > 0) {
+                    sh.page_jump_len -= 1;
+                    sh.file_changed = true;
+                }
+                return true;
+            },
+            KEY_ENTER, KEY_KPENTER => {
+                const digits = sh.page_jump_buf[0..sh.page_jump_len];
+                const total: u32 = if (sh.decoded == .image) sh.decoded.image.total_pages else 0;
+                const parsed = hud_mod.parseJumpPage(digits, total);
+                const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(sh.current_file_path).pageNumber());
+                gui_state_mod.closePageJumpLocked(app_state);
+                if (parsed) |target| {
+                    if (target != cur_page and isPdfPath(sh.current_file_path)) {
+                        const base = stripFragment(sh.current_file_path);
+                        target_req = std.fmt.allocPrint(app_state.gpa, "{s}#{d}", .{ base, target }) catch null;
+                    } else {
+                        gui_state_mod.showPdfPageHudLocked(app_state);
+                    }
+                } else {
+                    gui_state_mod.showPdfPageHudLocked(app_state);
+                }
+            },
+            else => return true, // consuma lettere/cifre/tasti per non attivare scorciatoie
+        }
+    }
+    if (target_req) |req| {
+        defer app_state.gpa.free(req);
+        nav.postLoad(app_state, req);
+    }
+    return true;
 }
 
 const Popup = enum { help, info };
@@ -1261,6 +1333,31 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             if (event.button == 0x110 and gui_state_mod.labelRectHit(app_state.last_x, app_state.last_y)) {
                 if (down) startRevealCurrentFile(app_state);
                 return true;
+            }
+            // Indicatore pagina PDF «N / Tot» (in basso a sinistra): clic apre
+            // il salto a pagina; clic altrove lo chiude (#89).
+            if (event.button == 0x110) {
+                const on_pdf_hud = gui_state_mod.pdf_hud_rect.hit(app_state.last_x, app_state.last_y);
+                if (on_pdf_hud) {
+                    if (down) {
+                        app_state.shared.mutex.lockUncancelable(app_state.io);
+                        if (app_state.shared.decoded == .image and app_state.shared.decoded.image.total_pages > 1 and isPdfPath(app_state.shared.current_file_path)) {
+                            app_state.shared.page_jump_open = true;
+                            app_state.shared.page_jump_len = 0;
+                            app_state.shared.pdf_hud_hover = false;
+                            app_state.shared.file_changed = true;
+                        }
+                        app_state.shared.mutex.unlock(app_state.io);
+                    }
+                    return true;
+                } else if (down) {
+                    app_state.shared.mutex.lockUncancelable(app_state.io);
+                    if (app_state.shared.page_jump_open) {
+                        gui_state_mod.closePageJumpLocked(app_state);
+                        gui_state_mod.showPdfPageHudLocked(app_state);
+                    }
+                    app_state.shared.mutex.unlock(app_state.io);
+                }
             }
             // Snapshot dei flag di tipo e stato video sotto lock.
             app_state.shared.mutex.lockUncancelable(app_state.io);
@@ -1429,6 +1526,7 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                                 app_state.shared.scroll_x = 0;
                                 resetScroll(&app_state.shared.sc);
                                 app_state.shared.load_seq +%= 1;
+                                gui_state_mod.setTruncationReasonLocked(app_state, wb.truncationReason());
                                 app_state.shared.file_changed = true;
                                 if (app_state.shared.search.open) search_bar.startSearchLocked(app_state, .from_viewport);
                             }
@@ -1537,6 +1635,30 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                 app_state.shared.label_hover = l_hov;
                 app_state.shared.file_changed = true;
             }
+            const t_hov = gui_state_mod.trunc_badge_rect.hit(event.x, event.y);
+            if (t_hov != app_state.shared.trunc_hover) {
+                app_state.shared.trunc_hover = t_hov;
+                app_state.shared.file_changed = true;
+            }
+            const p_hov = gui_state_mod.pdf_hud_rect.hit(event.x, event.y);
+            if (p_hov != app_state.shared.pdf_hud_hover) {
+                app_state.shared.pdf_hud_hover = p_hov;
+                app_state.shared.file_changed = true;
+            }
+            // Su un PDF multipagina, muovere il puntatore rivela l'indicatore
+            // cliccabile «N / Tot» (senza disturbare un HUD più recente né
+            // forzare ridisegni inutili se è già visibile a opacità 1).
+            if (!app_state.shared.page_jump_open and app_state.shared.decoded == .image and
+                app_state.shared.decoded.image.total_pages > 1 and isPdfPath(app_state.shared.current_file_path))
+            {
+                if (app_state.shared.hud_kind == .none) {
+                    gui_state_mod.showPdfPageHudLocked(app_state);
+                } else if (app_state.shared.hud_kind == .pdf_page) {
+                    const was_fading = app_state.shared.link_msg_s < hud_mod.fade_s;
+                    app_state.shared.link_msg_s = hud_mod.pdf_page_dur_s;
+                    if (was_fading) app_state.shared.file_changed = true;
+                }
+            }
             const sc_consumed = app_state.shared.sc.onMotion(event.x, event.y);
             if (sc_consumed) app_state.shared.file_changed = true;
             var sel_selecting = app_state.shared.sel_selecting;
@@ -1601,6 +1723,8 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             app_state.shared.mouse_y = -1;
             app_state.shared.md_hover_link = null;
             app_state.shared.label_hover = false;
+            app_state.shared.trunc_hover = false;
+            app_state.shared.pdf_hud_hover = false;
             app_state.shared.file_changed = true;
             app_state.shared.mutex.unlock(app_state.io);
             app_state.md_link_down_id = null;

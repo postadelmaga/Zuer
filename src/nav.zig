@@ -1052,6 +1052,16 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
     state.shared.ui_idle_s = 0;
     state.shared.loading = false;
     state.shared.file_changed = true;
+    gui_state_mod.closePageJumpLocked(state);
+    state.shared.trunc_hover = false;
+    state.shared.pdf_hud_hover = false;
+    gui_state_mod.setTruncationReasonLocked(state, state.shared.decoded.truncationReason());
+    // PDF multipagina: mostra l'indicatore «N / Tot» (latest-wins).
+    if (state.shared.decoded == .image and state.shared.decoded.image.total_pages > 1 and isPdfPath(state.shared.current_file_path)) {
+        gui_state_mod.showPdfPageHudLocked(state);
+    } else if (!same_file and state.shared.hud_kind == .pdf_page) {
+        gui_state_mod.clearLinkMsgLocked(state);
+    }
     // Promuove o annulla l'azione post-caricamento nella STESSA sezione critica
     // del bump di `load_seq`: il render worker la consumerà solo quando il layout
     // di questo `load_seq` sarà pronto (`text_doc_seq == load_seq`).

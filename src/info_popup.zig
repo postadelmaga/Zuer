@@ -180,6 +180,9 @@ pub fn build(state: *GuiAppState) void {
         },
         .err => card.add("Tipo", "Non leggibile", .{}),
     }
+    if (state.shared.truncation_reason.len > 0) {
+        card.add("Incompleto", "{s}", .{state.shared.truncation_reason});
+    }
     addFileRows(state, card, clean, in_archive, url);
 }
 

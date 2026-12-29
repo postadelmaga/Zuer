@@ -55,6 +55,7 @@ zuer tabella.csv         # nel terminale (solo Linux)
 | `Ctrl+C` (`⌘C` su macOS) | copia testo selezionato, immagine o pagina PDF come PNG (con rotazione e alpha), link YouTube o percorso |
 | `Ctrl+P` (`⌘P` su macOS) o l'icona in alto | stampa PDF, immagini, testi e markdown (come li mostra) |
 | clic sul nome del file in alto a destra | mostra il file nella cartella di sistema |
+| clic sull'indicatore pagina PDF | salta a una pagina (`Invio` conferma, `Esc` annulla) |
 | `Ctrl+F` (`⌘F` su macOS) | cerca in testo, codice, Markdown, tabelle e PDF (`Invio` / `Maiusc+Invio` per spostarsi) |
 | clic su link, `Backspace` | nei Markdown apre link web, file/cartelle locali e `#sezione`; `Backspace` torna indietro |
 | `e` `y` | esplora i file (`Ctrl+F`/`/` filtra, pulsante ordina), cerca su YouTube |

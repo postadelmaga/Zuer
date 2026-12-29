@@ -315,6 +315,7 @@ fn runScanDir(state: *GuiAppState, dir_path: []const u8, initial_target: ?[]cons
             state.gpa.free(e);
             fx.err = null;
         }
+        fx.truncated = truncated;
         if (truncated) setErr(state, "cartella molto grande: mostrate le prime 100000 voci");
         need_stat_all = fx.sort_mode != .name and fx.entries.len > 0 and !fx.meta_all_loaded;
         if (need_stat_all) fx.sorting = true;
@@ -1148,8 +1149,24 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
     if (cnt_x > hx + 40) {
         _ = ui.text(buf, W, H, small, cnt_x, head_base, cnt_txt, ui.dim, .{});
     }
+    // Badge discreto «incompleto» in colore warn quando la cartella supera max_entries.
+    var trunc_badge_x: i32 = if (cnt_x > hx + 40) cnt_x else sb[0];
+    if (fx.truncated) {
+        const btxt = "incompleto";
+        const bpad_x: i32 = 7;
+        const bw = ui.measure(small, .regular, btxt) + bpad_x * 2;
+        const bh = small_lh + 4;
+        const bx = trunc_badge_x - 10 - bw;
+        const by = lay.yp + pad + @divTrunc(header_h - bh, 2);
+        if (bx > hx + 48) {
+            canvas.fillRoundedRect(@floatFromInt(bx - 1), @floatFromInt(by - 1), @floatFromInt(bw + 2), @floatFromInt(bh + 2), 6.0, paint.Color.rgba(240, 179, 90, 0.55));
+            canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(by), @floatFromInt(bw), @floatFromInt(bh), 5.0, paint.Color.rgba(38, 28, 16, 0.85));
+            _ = ui.text(buf, W, H, small, bx + bpad_x, by + 2 + small.ascent, btxt, ui.warn, .{});
+            trunc_badge_x = bx;
+        }
+    }
     {
-        const right_edge = if (cnt_x > hx + 40) cnt_x - 16 else sb[0] - 12;
+        const right_edge = if (trunc_badge_x > hx + 40) trunc_badge_x - 16 else sb[0] - 12;
         const room = @max(right_edge - hx, 24);
         const name = std.fs.path.basename(fx.dir);
         const name_txt = if (name.len > 0) name else fx.dir;

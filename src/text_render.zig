@@ -1925,6 +1925,7 @@ fn layoutMarkdownDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, src: []c
 pub const MdParsed = struct {
     arena: ?std.heap.ArenaAllocator = null,
     blocks: []const md_layout.Block = &.{},
+    truncated: ?[]const u8 = null,
     seq: u32 = 0,
     src_ptr: usize = 0,
     src_len: usize = 0,
@@ -1937,9 +1938,9 @@ pub const MdParsed = struct {
         self.deinit();
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         errdefer arena_state.deinit();
-        const blocks = try md_layout.parse(arena_state.allocator(), src);
-        self.* = .{ .arena = arena_state, .blocks = blocks, .seq = seq, .src_ptr = @intFromPtr(src.ptr), .src_len = src.len };
-        return blocks;
+        const info = try md_layout.parseWithInfo(arena_state.allocator(), src);
+        self.* = .{ .arena = arena_state, .blocks = info.blocks, .truncated = info.truncated, .seq = seq, .src_ptr = @intFromPtr(src.ptr), .src_len = src.len };
+        return info.blocks;
     }
 
     pub fn deinit(self: *MdParsed) void {

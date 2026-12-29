@@ -41,6 +41,7 @@ const info_popup = @import("info_popup.zig");
 const print_mod = @import("print.zig");
 const file_explorer = @import("file_explorer.zig");
 const search_bar = @import("search_bar.zig");
+const hud_mod = @import("hud.zig");
 const unicode_path = @import("unicode_path.zig");
 const crash_log = @import("crash_log.zig");
 const crash_report = @import("crash_report.zig");
@@ -171,6 +172,9 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) std.ArrayList(
     state.shared.text_doc = new_doc;
     state.shared.text_doc_seq = seq0;
     state.shared.md_hover_link = null;
+    if (dec == .markdown and dec.truncationReason().len == 0) {
+        gui_state_mod.setTruncationReasonLocked(state, state.md_parsed.truncated orelse "");
+    }
     state.gpa.free(state.shared.tab_bar.rgba);
     state.shared.tab_bar = tb_local;
     // Dopo zoom o ridimensionamento, mantieni in vista il match attivo.
@@ -406,7 +410,10 @@ fn labelAlpha(idle_s: f32) f32 {
 /// pulsante di stampa) nel frame `W × H`, con 2 px di margine per l'AA dei
 /// bordi arrotondati: usato come dirty-rect in `presentRgbaRegion` durante la
 /// dissolvenza così il compositor aggiorna solo quell'angolo invece del frame intero.
-fn filenameLabelRect(W: u32, H: u32, raster: *glyph.Raster, name: []const u8, has_print_btn: bool) ?zrame.Rect {
+/// Rettangolo (in pixel del buffer `W×H`, con 2 px di margine per AA) occupato
+/// dall'etichetta nome file, dall'eventuale badge «incompleto» e dal pulsante di
+/// stampa. Usato per il solo dirty-rect durante la dissolvenza dell'etichetta.
+fn filenameLabelRect(W: u32, H: u32, raster: *glyph.Raster, name: []const u8, has_print_btn: bool, truncated_badge: bool) ?zrame.Rect {
     if (name.len == 0 or W == 0 or H == 0) return null;
     var view = std.unicode.Utf8View.init(name) catch return null;
     const cell = raster.advance;
@@ -432,6 +439,11 @@ fn filenameLabelRect(W: u32, H: u32, raster: *glyph.Raster, name: []const u8, ha
     var y0 = box_y;
     var x1 = x0 + box_w;
     var y1 = box_y + box_h;
+    if (truncated_badge) {
+        const badge_w = 10 * cell + pad_x * 2; // "incompleto" = 10 glifi ASCII
+        const bx = x0 - 6 - badge_w;
+        if (bx >= margin) x0 = bx;
+    }
     if (has_print_btn) {
         const bx = wi - margin - btn_s;
         const by = box_y + @divTrunc(box_h - btn_s, 2);
@@ -461,11 +473,46 @@ fn clearRectRgba(buf: []u8, W: u32, r: zrame.Rect) void {
     }
 }
 
+/// Disegna testo monospazio (con alpha) dentro `buf` alla baseline data.
+fn drawMonoLabelText(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, txt: []const u8, x_start: i32, baseline: i32, rgb: [3]u8, alpha: f32) void {
+    var view = std.unicode.Utf8View.init(txt) catch return;
+    const cell = raster.advance;
+    const wi: i32 = @intCast(W);
+    const hi: i32 = @intCast(H);
+    var pen_x = x_start;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        const gph = raster.getGlyph(.regular, cp) catch {
+            pen_x += cell;
+            continue;
+        };
+        if (gph.bitmap.len != 0) {
+            const gx0 = pen_x + gph.xoff;
+            const gy0 = baseline + gph.yoff;
+            var gy: i32 = 0;
+            while (gy < gph.h) : (gy += 1) {
+                const py = gy0 + gy;
+                if (py < 0 or py >= hi) continue;
+                var gx: i32 = 0;
+                while (gx < gph.w) : (gx += 1) {
+                    const px = gx0 + gx;
+                    if (px < 0 or px >= wi) continue;
+                    const cov0 = gph.bitmap[@intCast(gy * gph.w + gx)];
+                    if (cov0 == 0) continue;
+                    const cov: u8 = @intFromFloat(@as(f32, @floatFromInt(cov0)) * alpha);
+                    blendLabelPx(buf, @intCast((py * wi + px) * 4), rgb[0], rgb[1], rgb[2], cov);
+                }
+            }
+        }
+        pen_x += cell;
+    }
+}
+
 /// `print_btn`: il contenuto si può stampare; il pulsante della stampa sta
 /// all'estrema destra e l'etichetta gli si affianca a sinistra.
 /// `clickable`: file reale su disco → clic sull'etichetta apre la cartella
-/// («Mostra nella cartella»); `origin_x`/`origin_y` traslano `label_rect` nello
-/// spazio finestra quando `buf` è un frame centrato (video in aspect-fit).
+/// («Mostra nella cartella»); `truncated_badge`: mostra un badge discreto
+/// «incompleto» in colore `warn` subito a sinistra del nome file (#89).
 fn drawFilenameLabel(
     buf: []u8,
     W: u32,
@@ -476,11 +523,12 @@ fn drawFilenameLabel(
     print_btn: ?bool,
     clickable: bool,
     label_hover: bool,
-    origin_x: i32,
-    origin_y: i32,
+    truncated_badge: bool,
+    trunc_hover: bool,
 ) void {
     print_mod.button.store(0, .monotonic);
     gui_state_mod.label_rect.store(0, .monotonic);
+    gui_state_mod.trunc_badge_rect.clear();
     if (name.len == 0 or W == 0 or H == 0 or alpha <= 0.01) return;
     var view = std.unicode.Utf8View.init(name) catch return;
 
@@ -509,7 +557,7 @@ fn drawFilenameLabel(
     if (box_x < margin) box_x = margin;
 
     if (clickable and box_w > 0 and box_h > 0) {
-        gui_state_mod.label_rect.store(gui_state_mod.packLabelRect(box_x + origin_x, box_y + origin_y, box_w, box_h), .monotonic);
+        gui_state_mod.label_rect.store(gui_state_mod.packLabelRect(box_x, box_y, box_w, box_h), .monotonic);
     }
 
     // Sfondo pill scuro via il Canvas straight di zicro (buffer 4-allineato).
@@ -528,35 +576,22 @@ fn drawFilenameLabel(
         canvas.fillRoundedRect(@floatFromInt(box_x), @floatFromInt(box_y), @floatFromInt(box_w), @floatFromInt(box_h), 6.0, paint.Color.rgba(16, 18, 26, 0.62 * alpha));
     }
 
-    // Testo monospazio bianco.
-    const hi: i32 = @intCast(H);
     const baseline = box_y + pad_y + asc;
-    var pen_x = box_x + pad_x;
-    var it = view.iterator();
-    while (it.nextCodepoint()) |cp| {
-        const gph = raster.getGlyph(.regular, cp) catch {
-            pen_x += cell;
-            continue;
-        };
-        if (gph.bitmap.len != 0) {
-            const gx0 = pen_x + gph.xoff;
-            const gy0 = baseline + gph.yoff;
-            var gy: i32 = 0;
-            while (gy < gph.h) : (gy += 1) {
-                const py = gy0 + gy;
-                if (py < 0 or py >= hi) continue;
-                var gx: i32 = 0;
-                while (gx < gph.w) : (gx += 1) {
-                    const px = gx0 + gx;
-                    if (px < 0 or px >= wi) continue;
-                    const cov0 = gph.bitmap[@intCast(gy * gph.w + gx)];
-                    if (cov0 == 0) continue;
-                    const cov: u8 = @intFromFloat(@as(f32, @floatFromInt(cov0)) * alpha);
-                    blendLabelPx(buf, @intCast((py * wi + px) * 4), 235, 238, 245, cov);
-                }
-            }
+    drawMonoLabelText(buf, W, H, raster, name, box_x + pad_x, baseline, .{ 235, 238, 245 }, alpha);
+
+    // Badge discreto «incompleto» in colore warn a sinistra del nome (#89).
+    if (truncated_badge) {
+        const btxt = "incompleto";
+        const bw = @as(i32, @intCast(btxt.len)) * cell + pad_x * 2;
+        const bx = box_x - 6 - bw;
+        if (bx >= margin) {
+            gui_state_mod.trunc_badge_rect.store(bx, box_y, bw, box_h);
+            const border_a: f32 = if (trunc_hover) 0.85 else 0.55;
+            const fill_a: f32 = if (trunc_hover) 0.90 else 0.78;
+            canvas.fillRoundedRect(@floatFromInt(bx - 1), @floatFromInt(box_y - 1), @floatFromInt(bw + 2), @floatFromInt(box_h + 2), 7.0, paint.Color.rgba(overlay_ui.warn[0], overlay_ui.warn[1], overlay_ui.warn[2], border_a * alpha));
+            canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(box_y), @floatFromInt(bw), @floatFromInt(box_h), 6.0, paint.Color.rgba(38, 28, 16, fill_a * alpha));
+            drawMonoLabelText(buf, W, H, raster, btxt, bx + pad_x, baseline, overlay_ui.warn, alpha);
         }
-        pen_x += cell;
     }
 }
 
@@ -600,6 +635,7 @@ fn recomputeMdHoverLocked(state: *GuiAppState, W: u32, H: u32) bool {
         if (sh.search.open and sh.search.last_rect.hit(sh.mouse_x, sh.mouse_y)) break :blk null;
         if (print_mod.buttonHit(sh.mouse_x, sh.mouse_y)) break :blk null;
         if (gui_state_mod.labelRectHit(sh.mouse_x, sh.mouse_y)) break :blk null;
+        if (gui_state_mod.trunc_badge_rect.hit(sh.mouse_x, sh.mouse_y)) break :blk null;
         if (sh.sc.dragging != null or sh.sc.over_bar[0] or sh.sc.over_bar[1]) break :blk null;
         const doc = if (sh.text_doc) |*d| d else break :blk null;
         if (doc.md == null) break :blk null;
@@ -612,24 +648,48 @@ fn recomputeMdHoverLocked(state: *GuiAppState, W: u32, H: u32) bool {
     return new != old;
 }
 
-/// Pillola compatta in basso a sinistra nello stile di `overlay_ui`: mostra il
-/// breve messaggio d'avviso (schema rifiutato, file mancante, ecc.) oppure la
-/// destinazione sanitizzata del link sotto il puntatore, troncata con ellissi.
+/// Pillola micro-HUD nello stile di `overlay_ui` (#89): uno alla volta, il più
+/// recente vince — salto a pagina PDF, indicatori con dissolvenza (zoom,
+/// tonalità, «Copiato», pagina PDF «N / Tot» cliccabile), avvisi e destinazione
+/// link Markdown. Sul video sta in alto a sinistra per non coprire mai controlli
+/// o sottotitoli; altrove in basso a sinistra (sopra le linguette dei workbook).
 /// Con `shared.mutex` acquisito.
-fn drawLinkPillLocked(state: *GuiAppState, buf: []u8, W: u32, H: u32, small: *glyph.Raster) void {
+fn drawLinkPillLocked(state: *GuiAppState, buf: []u8, W: u32, H: u32, small: *glyph.Raster, in_video: bool) void {
+    gui_state_mod.pdf_hud_rect.clear();
     if (W < 120 or H < 60) return;
     const sh = &state.shared;
     var disp_buf: [512]u8 = undefined;
     var msg_txt: []const u8 = "";
     var fg_rgb = overlay_ui.fg;
     var alpha: f32 = 1.0;
+    var is_pdf_clickable = false;
+    var is_jump_input = false;
+    var caret_after_prefix: ?[]const u8 = null;
 
-    if (sh.link_msg) |m| {
-        if (sh.link_msg_s > 0) {
+    if (sh.page_jump_open and sh.decoded == .image and sh.decoded.image.total_pages > 1 and gui_state_mod.isPdfPath(sh.current_file_path)) {
+        const digits = sh.page_jump_buf[0..sh.page_jump_len];
+        msg_txt = hud_mod.formatPdfJump(&disp_buf, digits, sh.decoded.image.total_pages);
+        // Caret subito dopo `"Pag. " ++ digits`
+        caret_after_prefix = disp_buf[0 .. "Pag. ".len + digits.len];
+        is_pdf_clickable = true;
+        is_jump_input = true;
+        alpha = 1.0;
+    } else if (sh.hud_kind == .status and sh.link_msg_s > 0) {
+        if (sh.link_msg) |m| {
             msg_txt = md_link.sanitizeDisplayUrl(&disp_buf, m);
             fg_rgb = if (sh.link_msg_warn) overlay_ui.warn else overlay_ui.fg;
-            alpha = std.math.clamp(sh.link_msg_s / 0.5, 0.0, 1.0);
+            alpha = hud_mod.fadeAlpha(sh.link_msg_s);
         }
+    } else if (sh.hud_kind == .pdf_page and sh.link_msg_s > 0 and
+        sh.decoded == .image and sh.decoded.image.total_pages > 1 and gui_state_mod.isPdfPath(sh.current_file_path))
+    {
+        const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(sh.current_file_path).pageNumber());
+        msg_txt = hud_mod.formatPdfPage(&disp_buf, cur_page, sh.decoded.image.total_pages);
+        alpha = hud_mod.fadeAlpha(sh.link_msg_s);
+        is_pdf_clickable = alpha > 0.05;
+    } else if (sh.trunc_hover and sh.truncation_reason.len > 0) {
+        msg_txt = md_link.sanitizeDisplayUrl(&disp_buf, sh.truncation_reason);
+        fg_rgb = overlay_ui.warn;
     }
     if (msg_txt.len == 0) {
         const hover = sh.md_hover_link orelse return;
@@ -638,7 +698,7 @@ fn drawLinkPillLocked(state: *GuiAppState, buf: []u8, W: u32, H: u32, small: *gl
         if (hover >= mdv.doc.links.len) return;
         msg_txt = md_link.sanitizeDisplayUrl(&disp_buf, mdv.doc.links[hover].url);
     }
-    if (msg_txt.len == 0) return;
+    if (msg_txt.len == 0 or alpha <= 0.01) return;
 
     const margin: i32 = 10;
     const pad_x: i32 = 10;
@@ -649,17 +709,35 @@ fn drawLinkPillLocked(state: *GuiAppState, buf: []u8, W: u32, H: u32, small: *gl
     if (max_pill_w <= pad_x * 2 + 12) return;
     const max_text_w = max_pill_w - pad_x * 2;
     const tw = @min(overlay_ui.measure(small, .regular, msg_txt), max_text_w);
-    const pill_w = @min(max_pill_w, tw + pad_x * 2);
-    const px: i32 = margin;
-    const py: i32 = @as(i32, @intCast(H)) - margin - pill_h;
+    const pill_w = @min(max_pill_w, tw + pad_x * 2 + (if (is_jump_input) @as(i32, 4) else 0));
+    const px: i32 = if (in_video) 12 else margin;
+    const tab_h: i32 = if (!in_video and sh.is_text and sh.tab_bar.count > 0) @intCast(sh.tab_bar.h) else 0;
+    const py: i32 = if (in_video) 12 else @as(i32, @intCast(H)) - margin - pill_h - tab_h;
     if (py < 0) return;
+
+    if (is_pdf_clickable) {
+        gui_state_mod.pdf_hud_rect.store(px, py, pill_w, pill_h);
+    }
 
     const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
-    canvas.fillRoundedRect(@floatFromInt(px - 1), @floatFromInt(py - 1), @floatFromInt(pill_w + 2), @floatFromInt(pill_h + 2), 8.0, paint.Color.rgba(255, 255, 255, 0.14 * alpha));
-    canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pill_w), @floatFromInt(pill_h), 7.0, paint.Color.rgba(15, 17, 25, 0.94 * alpha));
+    const hi_border = is_jump_input or (is_pdf_clickable and sh.pdf_hud_hover);
+    const border_col = if (hi_border)
+        paint.Color.rgba(128, 178, 255, (if (is_jump_input) @as(f32, 0.78) else 0.55) * alpha)
+    else
+        paint.Color.rgba(255, 255, 255, 0.14 * alpha);
+    const bg_col = if (hi_border)
+        paint.Color.rgba(28, 34, 52, 0.94 * alpha)
+    else
+        paint.Color.rgba(15, 17, 25, 0.94 * alpha);
+    canvas.fillRoundedRect(@floatFromInt(px - 1), @floatFromInt(py - 1), @floatFromInt(pill_w + 2), @floatFromInt(pill_h + 2), 8.0, border_col);
+    canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pill_w), @floatFromInt(pill_h), 7.0, bg_col);
     const base = py + pad_y + small.ascent;
     _ = overlay_ui.text(buf, W, H, small, px + pad_x, base, msg_txt, fg_rgb, .{ .max_w = max_text_w, .alpha = alpha });
+    if (caret_after_prefix) |pref| {
+        const cx = px + pad_x + overlay_ui.measure(small, .regular, pref) + 1;
+        canvas.fillRoundedRect(@floatFromInt(cx), @floatFromInt(py + pad_y + 1), 1.5, @floatFromInt(@max(lh - 2, 8)), 0.5, paint.Color.rgba(128, 178, 255, 0.95));
+    }
 }
 
 /// Disegna gli overlay comuni (esploratore file, ricerca YouTube e popup) sopra
@@ -676,19 +754,23 @@ fn drawOverlaysLocked(
     draw_popups: bool,
     win_fullscreen: bool,
     scale: f32,
+    in_video: bool,
 ) void {
     if (state.shared.search.open or state.shared.fx.isActive() or state.shared.yt.isActive() or
         (draw_popups and (state.shared.help or state.shared.info or state.shared.print.phase != .none)))
     {
         // Barra di ricerca, overlay o popup coprono l'etichetta in alto a destra:
-        // le aree cliccabili dell'icona di stampa e del nome file non restano attive sotto.
+        // le aree cliccabili dell'icona di stampa, del nome e del badge non restano attive sotto.
         print_mod.button.store(0, .monotonic);
         gui_state_mod.label_rect.store(0, .monotonic);
+        gui_state_mod.trunc_badge_rect.clear();
     }
     if (!state.shared.fx.isActive() and !state.shared.yt.isActive() and
         !(draw_popups and (state.shared.help or state.shared.info or state.shared.print.phase != .none)))
     {
-        if (ui_small.*) |*sm| drawLinkPillLocked(state, buf, W, H, sm);
+        if (ui_small.*) |*sm| drawLinkPillLocked(state, buf, W, H, sm, in_video);
+    } else {
+        gui_state_mod.pdf_hud_rect.clear();
     }
     if (state.shared.search.open and !state.shared.fx.isActive() and !state.shared.yt.isActive()) {
         if (uiFonts(ui_body, ui_small)) |f| search_bar.draw(buf, W, H, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0, win_fullscreen);
@@ -874,6 +956,8 @@ fn renderWorker(
         if (now_loading and load_elapsed >= 0.12) {
             print_mod.button.store(0, .monotonic);
             gui_state_mod.label_rect.store(0, .monotonic);
+            gui_state_mod.trunc_badge_rect.clear();
+            gui_state_mod.pdf_hud_rect.clear();
             // Fuori dal lock: lo spinner tocca solo il framebuffer del worker (che
             // ne è l'unico proprietario) e `presentRgba` COPIA subito il frame nel
             // mailbox di zrame (`chrome.stageFrame`, thread-safe) — nessuno stato
@@ -897,7 +981,7 @@ fn renderWorker(
                 loader_clean_w = 0;
                 full_frame_w = 0;
                 var ov_spin = spin_frame;
-                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &ov_spin, false, win.fullscreen, win.scaleFactor());
+                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &ov_spin, false, win.fullscreen, win.scaleFactor(), false);
                 state.shared.mutex.unlock(state.io);
             } else {
                 loader_clean_w = cur_w;
@@ -917,6 +1001,8 @@ fn renderWorker(
         if (has_video and state.video.isActive()) {
             print_mod.button.store(0, .monotonic);
             gui_state_mod.label_rect.store(0, .monotonic);
+            gui_state_mod.trunc_badge_rect.clear();
+            gui_state_mod.pdf_hud_rect.clear();
             loader_clean_w = 0;
             full_frame_w = 0;
             const vs = &state.video;
@@ -987,27 +1073,25 @@ fn renderWorker(
             // 8 Hz — su un video lungo il cursore si muove di rado.
             const ovl_key: u64 = if (vs.dur_s > 0) @as(u64, @intFromFloat(@max(0, vs.pos_s))) << 32 | @as(u64, @intFromFloat(@max(0, vs.pos_s / vs.dur_s) * @as(f64, @floatFromInt(cur_w)))) else 0;
             const ovl_tick = gpu_video and vs.controls > 0.01 and vid_ovl_acc >= 1.0 / 8.0 and ovl_key != vid_ovl_key;
-            const do_present = new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch or ovl_tick;
-            const vid_clickable = state.shared.source == .file and state.shared.current_file_path.len > 0;
-            const vid_label_hover = state.shared.label_hover;
-            // Temporizzatore del breve messaggio di stato (es. «Mostra nella cartella»).
-            if (state.shared.link_msg != null) {
+            // Temporizzatore del micro-HUD sul video (tonalità, «Copiato», ecc.):
+            // nessun ridisegno finché è fermo opaco; ridisegna solo nel fade e allo scadere.
+            var vid_hud_ch = false;
+            if (state.shared.hud_kind != .none) {
                 state.shared.link_msg_s -= frame_dt;
                 if (state.shared.link_msg_s <= 0) {
                     gui_state_mod.clearLinkMsgLocked(state);
-                    state.shared.file_changed = true;
-                } else if (state.shared.link_msg_s < 0.5) {
-                    state.shared.file_changed = true;
+                    vid_hud_ch = true;
+                } else if (hud_mod.isFading(state.shared.link_msg_s)) {
+                    vid_hud_ch = true;
                 }
             }
-            // Sul piano dmabuf, quando avanza SOLO la timeline (nessun altro overlay):
-            // si ridisegna e si consegna solo la fascia dei controlli — prima ogni tick
-            // ricomponeva l'intera finestra trasparente (~30% di un core a controlli
-            // visibili, misurato).
-            const only_tick = ovl_tick and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch);
+            const do_present = new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch or ovl_tick or vid_hud_ch;
+            const vid_clickable = state.shared.source == .file and state.shared.current_file_path.len > 0;
+            const vid_label_hover = state.shared.label_hover;
+            const only_tick = ovl_tick and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch or vid_hud_ch);
             const band_only = only_tick and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info;
-            const only_label = label_ch and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or gpu_ch or ovl_tick);
-            const label_only_vid = gpu_video and only_label and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info and state.shared.print.phase == .none;
+            const only_label = label_ch and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or gpu_ch or ovl_tick or vid_hud_ch);
+            const label_only_vid = gpu_video and only_label and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info and state.shared.print.phase == .none and state.shared.hud_kind == .none;
             var pres_dirty: ?zrame.Rect = null;
             if (do_present) last_label_alpha = label_alpha;
             var pres_w: u32 = 0;
@@ -1018,20 +1102,18 @@ fn renderWorker(
                 // gli angoli col solito content_radius — stesso frame di ogni altro tipo
                 // di file (nessun percorso speciale per il video).
                 const fr = videomod.videoFitRect(cur_w, cur_h, state.shared.static_w, state.shared.static_h);
-                const vid_ox: i32 = @divTrunc(@as(i32, @intCast(cur_w)) - @as(i32, @intCast(fr.w)), 2);
-                const vid_oy: i32 = @divTrunc(@as(i32, @intCast(cur_h)) - @as(i32, @intCast(fr.h)), 2);
                 var label_only_done = false;
                 if (label_only_vid and fr.w == vid_full_w and fr.h == vid_full_h) {
                     if (name_raster) |*r| {
                         const lname = gui_state_mod.labelName(state);
-                        if (filenameLabelRect(fr.w, fr.h, r, lname, false)) |lr| {
+                        if (filenameLabelRect(fr.w, fr.h, r, lname, false, false)) |lr| {
                             // Se il frame video è basso e il riquadro dell'etichetta
                             // invade la fascia dei controlli visibili, ridisegna il
                             // frame intero per non cancellare un pezzo dei controlli.
                             const ctrl_top = if (vs.controls > 0.01) fr.h -| videomod.controlsBandRows(fr.h) else fr.h;
                             if (lr.y + lr.h <= ctrl_top) {
                                 clearRectRgba(composited_rgba.*, fr.w, lr);
-                                drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, lname, label_alpha, null, vid_clickable, vid_label_hover, vid_ox, vid_oy);
+                                drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, lname, label_alpha, null, vid_clickable, vid_label_hover, false, false);
                                 pres_dirty = lr;
                                 label_only_done = true;
                             }
@@ -1069,11 +1151,11 @@ fn renderWorker(
                     videomod.drawVideoControls(composited_rgba.*, fr.w, fr.h, vs, raster, gpu_video and !state.shared.yt.subs_on);
                     // Fuori dalla fascia dei controlli il buffer è già quello buono.
                     if (pres_dirty == null) {
-                        if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, gui_state_mod.labelName(state), label_alpha, null, vid_clickable, vid_label_hover, vid_ox, vid_oy);
+                        if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, gui_state_mod.labelName(state), label_alpha, null, vid_clickable, vid_label_hover, false, false);
                         vid_full_w = fr.w;
                         vid_full_h = fr.h;
                     }
-                    drawOverlaysLocked(state, composited_rgba.*, fr.w, fr.h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor());
+                    drawOverlaysLocked(state, composited_rgba.*, fr.w, fr.h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor(), true);
                 }
                 vid_pw = cur_w;
                 vid_ph = cur_h;
@@ -1135,6 +1217,8 @@ fn renderWorker(
         var mesh_name_len: usize = 0;
         var mesh_clickable = false;
         var mesh_label_hover = false;
+        var mesh_truncated = false;
+        var mesh_trunc_hover = false;
         var mesh_reuse = false;
         const size_changed = (cur_w != last_w or cur_h != last_h);
         // La mesh va ridisegnata solo se la camera è cambiata (drag/zoom).
@@ -1158,13 +1242,15 @@ fn renderWorker(
             need_render = true;
             text_animating = true;
         }
-        // Temporizzatore del breve messaggio di stato dei link Markdown (fade-out).
-        if (state.shared.link_msg != null) {
+        // Temporizzatore del micro-HUD (zoom, tonalità, «Copiato», pagina PDF,
+        // avvisi): fermo opaco non ridisegna; anima solo nel fade finale (0.5 s)
+        // e poi azzera in un solo frame → zero ridisegni a riposo (#89).
+        if (state.shared.hud_kind != .none and !state.shared.page_jump_open) {
             state.shared.link_msg_s -= frame_dt;
             if (state.shared.link_msg_s <= 0) {
                 gui_state_mod.clearLinkMsgLocked(state);
                 need_render = true;
-            } else if (state.shared.link_msg_s < 0.5) {
+            } else if (hud_mod.isFading(state.shared.link_msg_s)) {
                 need_render = true;
                 text_animating = true;
             }
@@ -1347,7 +1433,7 @@ fn renderWorker(
                 !state.shared.search.open and !state.shared.help and !state.shared.info and state.shared.print.phase == .none)
             {
                 if (name_raster) |*r| {
-                    frame_dirty = filenameLabelRect(cur_w, cur_h, r, gui_state_mod.labelName(state), !state.shared.is_mesh and print_mod.printable(state));
+                    frame_dirty = filenameLabelRect(cur_w, cur_h, r, gui_state_mod.labelName(state), !state.shared.is_mesh and print_mod.printable(state), state.shared.truncation_reason.len > 0);
                 }
             }
 
@@ -1376,6 +1462,8 @@ fn renderWorker(
                 @memcpy(mesh_name_buf[0..mesh_name_len], bn[0..mesh_name_len]);
                 mesh_clickable = state.shared.source == .file and state.shared.current_file_path.len > 0;
                 mesh_label_hover = state.shared.label_hover;
+                mesh_truncated = state.shared.truncation_reason.len > 0;
+                mesh_trunc_hover = state.shared.trunc_hover;
                 last_yaw = state.shared.yaw;
                 last_pitch = state.shared.pitch;
                 last_zoom = state.shared.zoom;
@@ -1503,16 +1591,18 @@ fn renderWorker(
                 if (!state.shared.search.open) {
                     if (name_raster) |*r| {
                         const clickable = state.shared.source == .file and state.shared.current_file_path.len > 0;
-                        drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, gui_state_mod.labelName(state), label_alpha, if (print_mod.printable(state)) state.shared.print.hover else null, clickable, state.shared.label_hover, 0, 0);
+                        drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, gui_state_mod.labelName(state), label_alpha, if (print_mod.printable(state)) state.shared.print.hover else null, clickable, state.shared.label_hover, state.shared.truncation_reason.len > 0, state.shared.trunc_hover);
                     } else {
                         print_mod.button.store(0, .monotonic);
                         gui_state_mod.label_rect.store(0, .monotonic);
+                        gui_state_mod.trunc_badge_rect.clear();
                     }
                 } else {
                     print_mod.button.store(0, .monotonic);
                     gui_state_mod.label_rect.store(0, .monotonic);
+                    gui_state_mod.trunc_badge_rect.clear();
                 }
-                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor());
+                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor(), false);
                 did_compose = true;
             }
         }
@@ -1605,15 +1695,16 @@ fn renderWorker(
                     compose.composeFrame(composited_rgba.*, cur_w, cur_h, mr, cur_w, cur_h, 0, 1.0, 0.0, 0.0, null, false, .checker);
                 }
                 if (name_raster) |*r| {
-                    drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, mesh_name_buf[0..mesh_name_len], label_alpha, null, mesh_clickable, mesh_label_hover, 0, 0);
+                    drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, mesh_name_buf[0..mesh_name_len], label_alpha, null, mesh_clickable, mesh_label_hover, mesh_truncated, mesh_trunc_hover);
                 } else {
                     print_mod.button.store(0, .monotonic);
                     gui_state_mod.label_rect.store(0, .monotonic);
+                    gui_state_mod.trunc_badge_rect.clear();
                 }
                 // Overlay (esploratore file + YouTube) anche sulle mesh: qui il frame
                 // è composto fuori dal lock, quindi lo stato va riletto sotto mutex.
                 state.shared.mutex.lockUncancelable(state.io);
-                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor());
+                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor(), false);
                 const mesh_fx_kick = state.shared.fx.need_kick;
                 state.shared.mutex.unlock(state.io);
                 if (mesh_fx_kick) file_explorer.kickWorkers(state);

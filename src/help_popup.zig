@@ -42,6 +42,7 @@ pub const sections = [_]Section{
     } },
     .{ .title = "Immagini, testo, PDF, 3D", .entries = &.{
         .{ .k = "PagSu PagGiù", .d = "scorri / pagina" },
+        .{ .k = "clic su pagina PDF", .d = "salta a una pagina" },
         .{ .k = mod ++ "F", .d = "cerca nel documento" },
         .{ .k = "Invio  Maiusc+Invio", .d = "occorrenza succ. / prec." },
         .{ .k = mod ++ "A", .d = "seleziona tutto il testo" },

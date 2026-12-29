@@ -171,6 +171,8 @@ pub const FxState = struct {
     /// visibile ha ancora metadati o miniature da caricare (dopo filtro,
     /// ordinamento, scorrimento o ridimensionamento).
     need_kick: bool = false,
+    /// La cartella supera `max_entries` e l'elenco mostrato è troncato (#89).
+    truncated: bool = false,
     /// Messaggio di stato (posseduto), sotto l'header. null = nessuno.
     err: ?[]u8 = null,
 
