@@ -43,7 +43,19 @@ azione).
   prende solo lo staging della geometria verso la GPU (`GpuStage`: memfd zero-copy su
   Linux, buffer CPU altrove).
 - **`input.zig`** — i tre callback di zrame (tastiera, rotella, mouse), doppio click,
-  selezione del testo e comandi di vista (zoom, pan, scorrimento, pagina PDF).
+  selezione del testo, comandi di vista (zoom, pan, scorrimento, pagina PDF), copia
+  PNG negli appunti (`png_encode.zig` + `clipboard.zig` su thread dedicato fuori da
+  `shared.mutex`, con rotazione applicata, trasparenza conservata e tetto 64 MP),
+  «Mostra nella cartella» al clic sul nome file (`reveal.zig` + `portal_print.zig`:
+  D-Bus `org.freedesktop.FileManager1.ShowItems` con ripiego `xdg-open`, `open -R`
+  su macOS, `explorer.exe /select` su Windows, senza mai passare da una shell) e
+  salto a pagina PDF al clic sull'indicatore «N / Tot» (`hud.zig`).
+- **`hud.zig`** — logica pura del micro-HUD con dissolvenza (zoom, tonalità audio,
+  «Copiato», pagina PDF «N / Tot», uno alla volta con priorità al più recente, zero
+  ridisegni a riposo e durante la permanenza opaca, posizionato in alto a sinistra
+  sul video per non coprire controlli o sottotitoli), parsing/clamp `[1, Tot]` del
+  salto a pagina e rettangoli cliccabili atomici (`label_rect`, `trunc_badge_rect`,
+  `pdf_hud_rect`).
 - **`layout.zig`** — dal percorso o dal contenuto decodificato al tipo di finestra
   (`WinKind`), e da lì a zoom e dimensione iniziale.
 - **`compose.zig`** — composizione CPU dei frame (immagini adattate con zoom, pan e
@@ -111,8 +123,12 @@ in `android_decode.zig` con `decoder.linkedPlugin`, e il decode passa dallo stes
   Un test in `zig build test` verifica la biiezione 1-a-1 fra plugin e metadati.
 - **`decoder_abi.zig`** — i tipi del risultato (`Decoded`), il loro layout C
   (`DecodedC`) con i convertitori nelle due direzioni, la versione dell'ABI (`abi_contract`
-  e impronta a comptime della versione di Zig: host e plugin incompatibili non si
-  caricano) e `exportPlugin`. `ImageData.pixels` trasporta direttamente **RGBA32 a 8 bit**
+  = 11 e impronta a comptime della versione di Zig: host e plugin incompatibili non si
+  caricano) e `exportPlugin`. `TextData`, `CsvData`, `WorkbookData`, `MarkdownData` e
+  `MeshData` portano il campo strutturato `truncated` (slice vuota se integro, motivo
+  leggibile quando un tetto taglia davvero il contenuto: la GUI mostra il badge
+  discreto «incompleto» in colore `warn` accanto al nome e il motivo completo nella
+  scheda `i`). `ImageData.pixels` trasporta direttamente **RGBA32 a 8 bit**
   non premoltiplicato (`[]align(4) const u8`, `Slice4C` sul confine C per preservare
   l'allineamento verificato da `SafeAllocator` in `free`) insieme al flag `has_alpha`:
   i decoder (immagini, PDF, poster video, testo) scrivono RGBA direttamente e la GUI ne
@@ -129,9 +145,10 @@ nella lista di `build.zig`. Facoltativi: `pluginDecodeCoarse` (prima fase veloce
 `pluginReleaseCache` (`zuer_release_cache(wait: bool)`, per rilasciare cache in RAM
 del plugin quando l'host cambia tipo di contenuto senza bloccare la finestra, o con
 attesa esplicita prima del `dlclose`) e `pluginPdfSearchPage`
-(`zuer_pdf_search_page`, ABI v9: ricerca testuale su singola pagina PDF con
-rettangoli normalizzati `0..1` già ruotati/croppati; implementata su Poppler e
-PDFium con simboli opzionali, disattivata esplicitamente su macOS CoreGraphics).
+(`zuer_pdf_search_page`, con `match_id` per raggruppare i risultati PDFium spezzati
+su più rettangoli: ricerca testuale su singola pagina PDF con rettangoli normalizzati
+`0..1` già ruotati/croppati; implementata su Poppler e PDFium con simboli opzionali,
+disattivata esplicitamente su macOS CoreGraphics).
 
 Dentro un plugin l'`io` dell'host non funziona (non attraversa il confine della
 libreria dinamica): file e processi passano da chiamate grezze, raccolte in due file.
