@@ -16,6 +16,7 @@ const print_mod = @import("print.zig");
 const text_render = @import("text_render.zig");
 // Player video nativo (libav): puntato da `GuiAppState.video`.
 const videomod = @import("video.zig");
+const anim_ctrl = @import("anim_ctrl.zig");
 // Ricerca YouTube (overlay tasto `y`): stato dentro `Shared`, logica nel modulo.
 const yt_search = @import("yt_search.zig");
 // Esploratore file (overlay tasto `f`): stesso schema dell'overlay YouTube.
@@ -231,6 +232,11 @@ pub const GuiAppState = struct {
         /// Vero se `static_rgba` proviene da un'immagine con pixel trasparenti
         /// (`ImageData.has_alpha`): abilita la composizione su sfondo e il tasto `v`.
         static_has_alpha: bool = false,
+        /// Immagine animata attiva (GIF/WebP/APNG, #72): `Spazio` mette in pausa,
+        /// `anim_frame` conta i fotogrammi mostrati. Zero lavoro sulle immagini ferme.
+        anim_active: bool = false,
+        anim_paused: bool = false,
+        anim_frame: u32 = 0,
         /// Sfondo di presentazione per le immagini con trasparenza (tasto `v`):
         /// inizia sulla scacchiera neutra e si mantiene fra immagini nella sessione.
         alpha_bg: compose.AlphaBg = .checker,
@@ -472,6 +478,9 @@ pub const GuiAppState = struct {
     // interno del player è condiviso col worker sotto `shared.mutex`
     // (`isActive()` è letto anche senza lock dal thread finestra — storico).
     video: videomod.VideoState = .{},
+    // Controller del thread per immagini animate (GIF/WebP/APNG, #72): avviato
+    // pigramente solo sulle immagini candidate, fermo a 0% CPU in pausa o nascosto.
+    anim: anim_ctrl.Controller = .{},
     // Motore di resa testo: false = CPU (composizione diretta), true = atlante
     // GPU (ZUER_TEXT_ENGINE=gpu). Stessa resa, percorso diverso. Immutabile post-init.
     text_gpu: bool,

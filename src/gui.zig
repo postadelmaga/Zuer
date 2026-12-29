@@ -908,7 +908,7 @@ fn emitTestStateLocked(state: *const GuiAppState, prev: *[1024]u8, prev_len: *us
         },
     ) catch return;
     w.print(
-        "srch={d}:{d}:{d}:{d}:{d} fx={d}:{d}:{d}:{d}:{s}:{s} print={s} pjump={d} trunc={d} hov={d} static={d}x{d} hit={s}\n",
+        "srch={d}:{d}:{d}:{d}:{d} fx={d}:{d}:{d}:{d}:{s}:{s} print={s} pjump={d} trunc={d} hov={d} anim={d}:{d} static={d}x{d} hit={s}\n",
         .{
             @intFromBool(srch.open),
             @intFromBool(srch.searching or srch.pending_restart),
@@ -925,6 +925,8 @@ fn emitTestStateLocked(state: *const GuiAppState, prev: *[1024]u8, prev_len: *us
             @intFromBool(sh.page_jump_open),
             @intFromBool(sh.truncation_reason.len > 0),
             if (sh.md_hover_link) |h| @as(i32, @intCast(h)) else @as(i32, -1),
+            sh.anim_frame,
+            @intFromBool(sh.anim_paused),
             sh.static_w,
             sh.static_h,
             hit_str,
@@ -1739,6 +1741,7 @@ fn renderWorker(
         }
 
         if (test_state_on) emitTestStateLocked(state, &last_state_buf, &last_state_len);
+        const anim_running = state.shared.anim_active and !state.shared.anim_paused;
         const fx_need_kick = state.shared.fx.need_kick;
         state.shared.mutex.unlock(state.io);
         if (fx_need_kick) file_explorer.kickWorkers(state);
@@ -1858,6 +1861,12 @@ fn renderWorker(
         // backend finestra ricompone e danneggia solo quel rettangolo (o tutto se null).
         if (did_compose) {
             win.presentRgbaRegion(cur_w, cur_h, composited_rgba.*, frame_dirty);
+            if (anim_running) {
+                // Hand-off al worker animazioni solo quando il compositor conferma
+                // il frame: a finestra nascosta/occlusa waitFrame ritorna false e
+                // il decoder non avanza (CPU a riposo).
+                if (win.waitFrame(250)) state.anim.notePresented(state.io);
+            }
             if (last_mesh_dmabuf) {
                 full_frame_w = 0;
             } else if (frame_dirty == null) {
@@ -1886,7 +1895,7 @@ fn renderWorker(
         // installato dal thread di decode viene composto entro ~16 ms invece
         // che fino a 50 ms dopo — pesa proprio sui file veloci, sotto la soglia
         // dello spinner.
-        frame_dt = @min(0.1, @as(f32, @floatCast(if (mesh_moved or text_animating or present_pulse > 0 or now_loading)
+        frame_dt = @min(0.1, @as(f32, @floatCast(if (mesh_moved or text_animating or present_pulse > 0 or now_loading or anim_running)
             pacer_60.tick()
         else
             pacer_20.tick())));
@@ -2428,6 +2437,8 @@ pub fn main(init: std.process.Init) !void {
     // quindi niente distruttori.
     // Unica attesa: una copia negli appunti appena chiesta (Ctrl+C e subito Esc).
     clipboard.waitCopies(io);
+    // Ferma il thread di eventuali immagini animate prima di chiudere il processo.
+    gui_state.anim.stop(io, gpa);
     // Un decode ancora in corso può avere un processo esterno vivo: non deve
     // sopravvivere alla finestra.
     decoder_mod.proc.killAll();

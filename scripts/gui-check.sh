@@ -272,6 +272,28 @@ with lzma.open(os.path.join(root, "pack.tar.xz"), "wb") as xzf:
             ti.size = len(body)
             ti.mode = 0o644
             tf.addfile(ti, _io.BytesIO(body))
+
+# GIF animata 4x4 a 2 frame (50 ms, loop infinito, trasparenza) per #72
+gif_anim = bytearray()
+gif_anim.extend(b"GIF89a")
+gif_anim.extend(bytes([4, 0, 4, 0, 0x91, 0, 0]))
+gif_anim.extend(bytes([255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255])) # 0=R,1=G,2=trans,3=B
+gif_anim.extend(bytes([0x21, 0xFF, 11]) + b"NETSCAPE2.0" + bytes([3, 1, 0, 0, 0]))
+# LZW 4x4 tutto idx 0 (16 pixel): min_code=2 (clear=4,eoi=5): 4,0,0,0... semplice con 1x1x16 -> usiamo 2x1 per LZW corto e certo!
+gif_anim = bytearray(b"GIF89a" + bytes([
+    2, 0, 1, 0, 0x91, 0, 0,
+    255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255,
+    0x21, 0xFF, 11,
+]) + b"NETSCAPE2.0" + bytes([
+    3, 1, 0, 0, 0, # loop infinito
+    0x21, 0xF9, 4, 0x08, 5, 0, 0, 0, # frame 0: 50ms, dispose=background
+    0x2C, 0, 0, 0, 0, 2, 0, 1, 0, 0, 2, 2, 0x44, 0x0A, 0,
+    0x21, 0xF9, 4, 0x05, 5, 0, 2, 0, # frame 1: 50ms, trans=2
+    0x2C, 0, 0, 0, 0, 2, 0, 1, 0, 0, 2, 2, 0xD4, 0x0A, 0,
+    0x3B,
+]))
+with open(os.path.join(root, "anim.gif"), "wb") as f:
+    f.write(gif_anim)
 PY
 
 # ── 4. Avvia dbus-daemon isolato + mock FileManager1 ─────────────────────────
@@ -947,6 +969,57 @@ case_archive_bsdtar_entry() {
     finish_app 3
 }
 
+# 10. Immagine animata (#72): avanzamento frame, Spazio pausa/riprendi, r/v/Ctrl+C
+case_animated_image() {
+    start_app animated_image "$WORK/fixtures/anim.gif" || return 1
+    # Verifica che i fotogrammi avanzino oltre il 3° frame
+    wait_state 'load=0 file=anim\.gif .*anim=([3-9]|[1-9][0-9]+):0 ' 4000 || {
+        echo "    l'animazione GIF non sta avanzando" >&2
+        return 1
+    }
+    # Spazio mette in pausa
+    kb "k 57"
+    wait_state 'anim=[0-9]+:1 ' 2000 || { echo "    Spazio non ha messo in pausa l'animazione" >&2; return 1; }
+    local f_paused f_later
+    f_paused="$(sed -nE 's/.*anim=([0-9]+):1.*/\1/p' <<<"$(last_state_line)")"
+    sleep 0.25
+    f_later="$(sed -nE 's/.*anim=([0-9]+):1.*/\1/p' <<<"$(last_state_line)")"
+    if [[ "$f_paused" != "$f_later" ]]; then
+        echo "    in pausa il fotogramma è avanzato: $f_paused -> $f_later" >&2
+        return 1
+    fi
+    # Rotazione (r), sfondo trasparenza (v) e copia PNG del fotogramma corrente (Ctrl+C)
+    kb "k 19" # r
+    kb "k 47" # v
+    ctrl_key 46 # Ctrl+C
+    # Riprendi con Spazio e verifica che il fotogramma riparta
+    kb "k 57"
+    wait_state 'anim=[0-9]+:0 ' 2000 || return 1
+    local target=$(( f_paused + 2 ))
+    local ok_resume=0 i cur_f
+    for i in $(seq 1 30); do
+        cur_f="$(sed -nE 's/.*anim=([0-9]+):0.*/\1/p' <<<"$(last_state_line)")"
+        if [[ -n "$cur_f" ]] && (( cur_f >= target )); then
+            ok_resume=1
+            break
+        fi
+        sleep 0.05
+    done
+    if (( ok_resume == 0 )); then
+        echo "    dopo Spazio l'animazione non è ripartita (ferma a $cur_f)" >&2
+        return 1
+    fi
+    finish_app 2
+    # Verifica che Ctrl+C abbia davvero prodotto un PNG valido
+    local magic
+    magic="$(od -An -tx1 -N4 "$WORK/clip.bin" 2>/dev/null | tr -d ' \n' || true)"
+    if [[ "$magic" != "89504e47" ]]; then
+        echo "    Ctrl+C su immagine animata non ha copiato un PNG valido (magic='$magic')" >&2
+        return 1
+    fi
+    return 0
+}
+
 # ── 8. Esecuzione ────────────────────────────────────────────────────────────
 echo "gui-check: avvio suite su $BIN"
 run_case "drag_release_search_bar"     case_drag_release_search_bar
@@ -962,6 +1035,7 @@ run_case "explorer_filter_thumbs"      case_explorer_filter_thumbs
 run_case "explorer_sort_dirs_date"     case_explorer_sort_dirs_date
 run_case "workbook_sheet_switch_search" case_workbook_sheet_switch_search
 run_case "archive_bsdtar_entry"        case_archive_bsdtar_entry
+run_case "animated_image"              case_animated_image
 
 TOTAL_S=$(( $(date +%s) - START_ALL ))
 echo "gui-check: $PASS ok, $FAIL falliti (${TOTAL_S}s)"

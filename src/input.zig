@@ -22,6 +22,7 @@ const yt_search = @import("yt_search.zig");
 const file_explorer = @import("file_explorer.zig");
 const card_grid = @import("card_grid.zig");
 const search_bar = @import("search_bar.zig");
+const anim_ctrl = @import("anim_ctrl.zig");
 const hud_mod = @import("hud.zig");
 const doc_search = @import("doc_search.zig");
 const print_mod = @import("print.zig");
@@ -1055,6 +1056,14 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
         // Esc: prima esce dallo schermo intero, poi chiude.
         KEY_ESC => if (win.fullscreen) win.toggleFullscreen() else win.close(),
         KEY_F, KEY_F11 => win.toggleFullscreen(),
+        KEY_SPACE => {
+            if (!is_text and !is_mesh and !video_active) {
+                app_state.shared.mutex.lockUncancelable(app_state.io);
+                const is_anim = app_state.shared.anim_active;
+                app_state.shared.mutex.unlock(app_state.io);
+                if (is_anim) anim_ctrl.togglePause(app_state);
+            }
+        },
         // ↑/↓ cambiano SEMPRE file, per ogni tipo di contenuto (anche testo, PDF
         // e video): un solo gesto per scorrere la cartella.
         KEY_DOWN, KEY_UP => nav.navigate(app_state, if (key == KEY_DOWN) 1 else -1),

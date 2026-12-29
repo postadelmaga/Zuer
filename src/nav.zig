@@ -17,6 +17,8 @@ const text_render = @import("text_render.zig");
 const videomod = @import("video.zig");
 const yt_search = @import("yt_search.zig");
 const search_bar = @import("search_bar.zig");
+const anim_image = @import("anim_image.zig");
+const anim_ctrl = @import("anim_ctrl.zig");
 // Content-kind classification (path/decode → WinKind) + geometria iniziale finestra.
 const layout = @import("layout.zig");
 const gui_state_mod = @import("gui_state.zig");
@@ -777,6 +779,9 @@ fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_p
     }
     state.shared.decoded = .{ .text = "" };
     state.shared.decoded_is_coarse = false;
+    state.shared.anim_active = false;
+    state.shared.anim_paused = false;
+    state.shared.anim_frame = 0;
 
     if (state.shared.stage_opt) |*s| {
         if (native) {
@@ -1109,17 +1114,38 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
 }
 
 /// Acquisisce `shared.mutex`, esegue il commit, rilascia il lock e poi (fuori
-/// lock) libera eventuali risorse non consumate e la cache PDF.
+/// lock) libera eventuali risorse non consumate, la cache PDF e sincronizza
+/// l'eventuale riproduzione di immagini animate (#72).
 pub fn commitInstall(state: *GuiAppState, install_in: PreparedInstall, gen: ?u32) CommitResult {
     var install = install_in;
     var release_pdf = false;
+    var anim_path: ?[]u8 = null;
+    var anim_seq: u32 = 0;
+    var stop_anim = false;
     const res = blk: {
         state.shared.mutex.lockUncancelable(state.io);
         defer state.shared.mutex.unlock(state.io);
-        break :blk commitInstallLocked(state, &install, gen, &release_pdf);
+        const r = commitInstallLocked(state, &install, gen, &release_pdf);
+        if (r == .committed) {
+            if (state.shared.decoded == .image and !state.shared.decoded_is_coarse and
+                state.shared.source == .file and anim_image.isCandidatePath(decoder_mod.stripFragment(state.shared.current_file_path)))
+            {
+                anim_path = state.gpa.dupe(u8, state.shared.current_file_path) catch null;
+                anim_seq = state.shared.load_seq;
+            } else {
+                stop_anim = true;
+            }
+        }
+        break :blk r;
     };
     install.deinit(state);
     if (release_pdf) decoder_mod.releasePluginCache("pdf", state.io);
+    if (anim_path) |p| {
+        defer state.gpa.free(p);
+        anim_ctrl.syncForImage(state, p, anim_seq);
+    } else if (stop_anim) {
+        state.anim.stop(state.io, state.gpa);
+    }
     return res;
 }
 

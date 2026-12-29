@@ -33,7 +33,7 @@ pub const sections = [_]Section{
         .{ .k = "Esc", .d = "chiudi" },
     } },
     .{ .title = "Video e audio", .entries = &.{
-        .{ .k = "Spazio", .d = "play / pausa" },
+        .{ .k = "Spazio", .d = "play / pausa (anche animazioni)" },
         .{ .k = "← →", .d = "∓5 s (con Maiusc ∓30 s)" },
         .{ .k = "+ -", .d = "tonalità ± 1 semitono" },
         .{ .k = "0", .d = "tonalità originale" },

@@ -50,7 +50,7 @@ zuer tabella.csv         # nel terminale (solo Linux)
 | `Home` `Fine` | inizio e fine del documento, altrove primo e ultimo file |
 | `+` `-` `0` | zoom; `0` alterna vista adattata e pixel reali |
 | `v` | sfondo delle immagini trasparenti (scacchiera, vetro, bianco, scuro); solo audio nei video; voxel nei 3D |
-| `Spazio` | play e pausa di video e audio |
+| `Spazio` | play e pausa di video, audio e immagini animate |
 | `+` `-` `0` durante video e audio | tonalità un semitono su, giù, originale (anche su YouTube) |
 | `i` | informazioni sul file |
 | `Ctrl+C` (`⌘C` su macOS) | copia testo selezionato, immagine o pagina PDF come PNG (con rotazione e alpha), link YouTube o percorso |

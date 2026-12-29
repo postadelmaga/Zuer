@@ -248,6 +248,7 @@ pub fn build(b: *std.Build) void {
     gui_exe.root_module.addImport("zrame", dep_zicro.module("zrame"));
     gui_exe.root_module.addOptions("build_options", build_opts);
     shaders.addTo(gui_exe.root_module);
+    addWebpAnim(b, gui_exe.root_module);
     // Vulkan mesh/text renderer: Linux + Windows (vendored import lib). On Windows this
     // presents through zrame's GDI backend after an offscreen render+readback.
     if (ffmpeg_enabled) {
@@ -556,6 +557,19 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }) });
         t.root_module.addImport("zicro", dep_zicro.module("zicro")); // via card_grid
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+    {
+        // Immagini animate (GIF, WebP via libwebp WebPAnimDecoder, APNG, #72).
+        const t = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/anim_image.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        addWebpAnim(b, t.root_module);
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
     {
@@ -1091,31 +1105,52 @@ fn addImageCodecs(b: *std.Build, mod: *std.Build.Module) void {
     }
 }
 
+/// Decoder WebP animato in streaming (src/c/webp_anim.c + libwebp) per la GUI
+/// e per i test unitari di `src/anim_image.zig` (#72).
+fn addWebpAnim(b: *std.Build, mod: *std.Build.Module) void {
+    const flags: []const []const u8 = &.{ "-O2", "-fno-sanitize=undefined" };
+    const webp = b.lazyDependency("libwebp", .{}) orelse return;
+    mod.addIncludePath(webp.path(""));
+    mod.addIncludePath(webp.path("src"));
+    const x86_64 = if (mod.resolved_target) |t| t.result.cpu.arch == .x86_64 else false;
+    const webp_flags: []const []const u8 = if (x86_64) &.{ "-O2", "-fno-sanitize=undefined", "-DWEBP_HAVE_SSE41" } else flags;
+    mod.addCSourceFiles(.{ .root = webp.path("src"), .files = &webp_dec_sources, .flags = webp_flags });
+    mod.addCSourceFiles(.{
+        .root = webp.path("src"),
+        .files = &webp_sse41_sources,
+        .flags = if (x86_64) &.{ "-O2", "-fno-sanitize=undefined", "-DWEBP_HAVE_SSE41", "-msse4.1" } else flags,
+    });
+    mod.addCSourceFile(.{ .file = b.path("src/c/webp_anim.c"), .flags = flags });
+    if (mod.resolved_target) |t| {
+        if (t.result.os.tag != .windows) mod.linkSystemLibrary("m", .{});
+    }
+}
+
 /// Decoder WebP: src/dec, src/dsp e src/utils del ramo "decode" (le liste
 /// `WEBP_DEC_SRCS`/`WEBP_DSP_DEC_SRCS`/`WEBP_UTILS_DEC_SRCS` del CMakeLists di
-/// libwebp 1.5.0) più il demux per i WebP animati. Le varianti SIMD di altre
-/// architetture si compilano vuote.
+/// libwebp 1.5.0) più il demux e `anim_decode.c` per i WebP animati. Le varianti
+/// SIMD di altre architetture si compilano vuote.
 const webp_dec_sources = [_][]const u8{
-    "dec/alpha_dec.c",                    "dec/buffer_dec.c",           "dec/frame_dec.c",
-    "dec/idec_dec.c",                     "dec/io_dec.c",               "dec/quant_dec.c",
-    "dec/tree_dec.c",                     "dec/vp8_dec.c",              "dec/vp8l_dec.c",
-    "dec/webp_dec.c",                     "demux/demux.c",              "dsp/alpha_processing.c",
-    "dsp/cpu.c",                          "dsp/dec.c",                  "dsp/dec_clip_tables.c",
-    "dsp/filters.c",                      "dsp/lossless.c",             "dsp/rescaler.c",
-    "dsp/upsampling.c",                   "dsp/yuv.c",                  "dsp/alpha_processing_sse2.c",
-    "dsp/dec_sse2.c",                     "dsp/filters_sse2.c",         "dsp/lossless_sse2.c",
-    "dsp/rescaler_sse2.c",                "dsp/upsampling_sse2.c",      "dsp/yuv_sse2.c",
-    "dsp/alpha_processing_neon.c",        "dsp/dec_neon.c",             "dsp/filters_neon.c",
-    "dsp/lossless_neon.c",                "dsp/rescaler_neon.c",        "dsp/upsampling_neon.c",
-    "dsp/yuv_neon.c",                     "dsp/dec_msa.c",              "dsp/filters_msa.c",
-    "dsp/lossless_msa.c",                 "dsp/rescaler_msa.c",         "dsp/upsampling_msa.c",
-    "dsp/dec_mips32.c",                   "dsp/rescaler_mips32.c",      "dsp/yuv_mips32.c",
-    "dsp/alpha_processing_mips_dsp_r2.c", "dsp/dec_mips_dsp_r2.c",      "dsp/filters_mips_dsp_r2.c",
-    "dsp/lossless_mips_dsp_r2.c",         "dsp/rescaler_mips_dsp_r2.c", "dsp/upsampling_mips_dsp_r2.c",
-    "dsp/yuv_mips_dsp_r2.c",              "utils/bit_reader_utils.c",   "utils/color_cache_utils.c",
-    "utils/filters_utils.c",              "utils/huffman_utils.c",      "utils/palette.c",
-    "utils/quant_levels_dec_utils.c",     "utils/rescaler_utils.c",     "utils/random_utils.c",
-    "utils/thread_utils.c",               "utils/utils.c",
+    "dec/alpha_dec.c",              "dec/buffer_dec.c",                   "dec/frame_dec.c",
+    "dec/idec_dec.c",               "dec/io_dec.c",                       "dec/quant_dec.c",
+    "dec/tree_dec.c",               "dec/vp8_dec.c",                      "dec/vp8l_dec.c",
+    "dec/webp_dec.c",               "demux/demux.c",                      "demux/anim_decode.c",
+    "dsp/alpha_processing.c",       "dsp/cpu.c",                          "dsp/dec.c",
+    "dsp/dec_clip_tables.c",        "dsp/filters.c",                      "dsp/lossless.c",
+    "dsp/rescaler.c",               "dsp/upsampling.c",                   "dsp/yuv.c",
+    "dsp/alpha_processing_sse2.c",  "dsp/dec_sse2.c",                     "dsp/filters_sse2.c",
+    "dsp/lossless_sse2.c",          "dsp/rescaler_sse2.c",                "dsp/upsampling_sse2.c",
+    "dsp/yuv_sse2.c",               "dsp/alpha_processing_neon.c",        "dsp/dec_neon.c",
+    "dsp/filters_neon.c",           "dsp/lossless_neon.c",                "dsp/rescaler_neon.c",
+    "dsp/upsampling_neon.c",        "dsp/yuv_neon.c",                     "dsp/dec_msa.c",
+    "dsp/filters_msa.c",            "dsp/lossless_msa.c",                 "dsp/rescaler_msa.c",
+    "dsp/upsampling_msa.c",         "dsp/dec_mips32.c",                   "dsp/rescaler_mips32.c",
+    "dsp/yuv_mips32.c",             "dsp/alpha_processing_mips_dsp_r2.c", "dsp/dec_mips_dsp_r2.c",
+    "dsp/filters_mips_dsp_r2.c",    "dsp/lossless_mips_dsp_r2.c",         "dsp/rescaler_mips_dsp_r2.c",
+    "dsp/upsampling_mips_dsp_r2.c", "dsp/yuv_mips_dsp_r2.c",              "utils/bit_reader_utils.c",
+    "utils/color_cache_utils.c",    "utils/filters_utils.c",              "utils/huffman_utils.c",
+    "utils/palette.c",              "utils/quant_levels_dec_utils.c",     "utils/rescaler_utils.c",
+    "utils/random_utils.c",         "utils/thread_utils.c",               "utils/utils.c",
 };
 
 const webp_sse41_sources = [_][]const u8{
