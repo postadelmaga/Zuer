@@ -843,7 +843,9 @@ pub fn pluginError(allocator: std.mem.Allocator, comptime fmt: []const u8, args:
 /// v8: `ImageData.pixels` / `ImageDataC.pixels` passano da RGB24 (`[]const u8`)
 ///     a RGBA32 non premoltiplicato allineato a 4 (`[]align(4) const u8` /
 ///     `Slice4C`) con campo esplicito `has_alpha: bool`.
-pub const abi_contract: u32 = 8;
+/// v9: aggiunto l'export opzionale `zuer_pdf_search_page` (`PdfSearchPageFn`,
+///     `PdfSearchRect`, `PdfSearchResultC`) per la ricerca testuale nei PDF (#70).
+pub const abi_contract: u32 = 9;
 
 /// Versione effettiva confrontata al caricamento: `abi_contract` + versione di
 /// Zig + layout dei tipi std che attraversano il confine (`io_ptr` e
@@ -869,7 +871,8 @@ pub const abi_version: u32 = blk: {
         @offsetOf(std.mem.Allocator.VTable, "free"), @sizeOf(std.Io),
         @alignOf(std.Io),                            @sizeOf(std.Io.VTable),
         @sizeOf(DecodedC),                           @alignOf(DecodedC),
-        @sizeOf(HostServices),
+        @sizeOf(HostServices),                       @sizeOf(PdfSearchRect),
+        @sizeOf(PdfSearchResultC),
     }) |n| {
         const v: u64 = n;
         h.update(std.mem.asBytes(&v));
@@ -936,6 +939,96 @@ pub const ContentPrefixFn = *const fn () callconv(.c) usize;
 /// prima del `dlclose` (deve attendere la chiusura e il join dei thread del plugin).
 pub const ReleaseCacheFn = *const fn (wait: bool) callconv(.c) void;
 
+/// Rettangolo di una corrispondenza di ricerca su una pagina PDF, normalizzato
+/// in `[0, 1]`, origine in alto a sinistra, già nell'orientamento della pagina
+/// renderizzata (`/Rotate` e `CropBox` già applicati).
+pub const PdfSearchRect = extern struct {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+};
+
+/// Esito lato Zig di `pluginPdfSearchPage` e `decoder.searchPdfPage`:
+/// - `.ok`: slice di rettangoli allocata con `allocator` (posseduta dall'host,
+///   che la libera con `allocator.free`).
+/// - `.unsupported`: ricerca non supportata dal plugin o dalla libreria di
+///   sistema (simboli mancanti, macOS); i PDF si aprono comunque normalmente.
+/// - `.err`: messaggio di errore allocato con `allocator` tramite `pluginError`
+///   (o `""` su OOM); posseduto e liberato dall'host.
+pub const PdfSearchOutcome = union(enum) {
+    ok: []PdfSearchRect,
+    unsupported,
+    err: []const u8,
+
+    pub fn deinit(self: *PdfSearchOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .ok => |r| if (r.len > 0) allocator.free(r),
+            .err => |e| if (e.len > 0) allocator.free(e),
+            .unsupported => {},
+        }
+        self.* = .unsupported;
+    }
+
+    pub fn toC(self: PdfSearchOutcome) PdfSearchResultC {
+        return switch (self) {
+            .ok => |r| .{
+                .status = 0,
+                .rects_ptr = r.ptr,
+                .rects_len = r.len,
+                .err = SliceC.fromSlice(""),
+            },
+            .unsupported => .{
+                .status = 1,
+                .rects_ptr = @as([]const PdfSearchRect, &.{}).ptr,
+                .rects_len = 0,
+                .err = SliceC.fromSlice(""),
+            },
+            .err => |e| .{
+                .status = 2,
+                .rects_ptr = @as([]const PdfSearchRect, &.{}).ptr,
+                .rects_len = 0,
+                .err = SliceC.fromSlice(e),
+            },
+        };
+    }
+};
+
+/// Rappresentazione C di `PdfSearchOutcome` sul confine ABI (`zuer_pdf_search_page`).
+/// Contratto di ownership:
+/// - `status == 0`: il plugin ha allocato `rects_ptr[0..rects_len]` con
+///   `allocator_ptr`; l'host ne prende possesso e lo libera con `gpa.free`.
+/// - `status == 1`: ricerca non supportata; nulla da liberare.
+/// - `status == 2`: il plugin ha allocato `err` con `allocator_ptr` (tramite
+///   `pluginError`, mai un letterale statico); l'host ne prende possesso e lo
+///   libera con `gpa.free`.
+pub const PdfSearchResultC = extern struct {
+    status: u32,
+    rects_ptr: [*]const PdfSearchRect,
+    rects_len: usize,
+    err: SliceC,
+
+    pub fn toOutcome(self: PdfSearchResultC) PdfSearchOutcome {
+        return switch (self.status) {
+            0 => .{ .ok = if (self.rects_len > 0) @constCast(self.rects_ptr[0..self.rects_len]) else &.{} },
+            1 => .unsupported,
+            else => .{ .err = self.err.toSlice() },
+        };
+    }
+};
+
+/// Opzionale (`zuer_pdf_search_page`): cerca `query` (UTF-8) nella singola
+/// pagina `page_1based` (1-based) del PDF `path` (percorso puro, senza `#…`).
+/// `case_sensitive` riflette lo smart-case dell'host. Chi alloca: il plugin, con
+/// `allocator_ptr`. Chi libera: l'host, tramite `PdfSearchOutcome.deinit`.
+pub const PdfSearchPageFn = *const fn (
+    path: SliceC,
+    page_1based: u32,
+    query: SliceC,
+    case_sensitive: bool,
+    allocator_ptr: *const anyopaque,
+) callconv(.c) PdfSearchResultC;
+
 /// Ciò che un plugin riceve per un decode, già nei tipi di Zig.
 pub const PluginRequest = struct {
     /// Percorso come l'ha chiesto l'utente, frammento `#…` compreso.
@@ -975,6 +1068,7 @@ pub fn exportPlugin(comptime Impl: type) void {
     if (@hasDecl(Impl, "pluginDecodeCoarse")) @export(&G.decodeCoarse, .{ .name = "zuer_decode_coarse", .linkage = .strong });
     if (@hasDecl(Impl, "plugin_content_prefix")) @export(&G.contentPrefix, .{ .name = "zuer_content_prefix", .linkage = .strong });
     if (@hasDecl(Impl, "pluginReleaseCache")) @export(&G.releaseCache, .{ .name = "zuer_release_cache", .linkage = .strong });
+    if (@hasDecl(Impl, "pluginPdfSearchPage")) @export(&G.pdfSearchPage, .{ .name = "zuer_pdf_search_page", .linkage = .strong });
     @export(&G.setHost, .{ .name = "zuer_set_host", .linkage = .strong });
 }
 
@@ -991,6 +1085,7 @@ pub const LinkedPlugin = struct {
     /// Come `zuer_content_prefix`; maxInt = file intero.
     content_prefix: usize,
     release_cache_fn: ?ReleaseCacheFn = null,
+    pdf_search_page_fn: ?PdfSearchPageFn = null,
 };
 
 /// La voce di tabella del decoder `Impl` (vedi `LinkedPlugin`). Niente `pluginSetHost`:
@@ -1006,6 +1101,7 @@ pub fn linkedPlugin(comptime Impl: type) LinkedPlugin {
         .decode_coarse_fn = if (@hasDecl(Impl, "pluginDecodeCoarse")) &G.decodeCoarse else null,
         .content_prefix = if (@hasDecl(Impl, "plugin_content_prefix")) Impl.plugin_content_prefix else std.math.maxInt(usize),
         .release_cache_fn = if (@hasDecl(Impl, "pluginReleaseCache")) &G.releaseCache else null,
+        .pdf_search_page_fn = if (@hasDecl(Impl, "pluginPdfSearchPage")) &G.pdfSearchPage else null,
     };
 }
 
@@ -1048,6 +1144,17 @@ fn Glue(comptime Impl: type) type {
 
         fn releaseCache(wait: bool) callconv(.c) void {
             Impl.pluginReleaseCache(wait);
+        }
+
+        fn pdfSearchPage(
+            path: SliceC,
+            page_1based: u32,
+            query: SliceC,
+            case_sensitive: bool,
+            allocator_ptr: *const anyopaque,
+        ) callconv(.c) PdfSearchResultC {
+            const alloc = @as(*const std.mem.Allocator, @ptrCast(@alignCast(allocator_ptr))).*;
+            return Impl.pluginPdfSearchPage(path.toSlice(), page_1based, query.toSlice(), case_sensitive, alloc).toC();
         }
 
         fn setHost(services: *const HostServices) callconv(.c) void {
@@ -1277,4 +1384,32 @@ test "intoC: senza memoria libera il risultato e ritorna un errore" {
         }
         try std.testing.expect(failures > 0);
     }
+}
+
+test "PdfSearchOutcome: roundtrip C e ownership zero-leak" {
+    const gpa = std.testing.allocator;
+
+    // 1. Risultato .ok con rettangoli allocati dal plugin e liberati dall'host.
+    const rects = try gpa.alloc(PdfSearchRect, 2);
+    rects[0] = .{ .x0 = 0.1, .y0 = 0.2, .x1 = 0.4, .y1 = 0.25 };
+    rects[1] = .{ .x0 = 0.5, .y0 = 0.7, .x1 = 0.9, .y1 = 0.75 };
+    const c_ok = (PdfSearchOutcome{ .ok = rects }).toC();
+    var out_ok = c_ok.toOutcome();
+    defer out_ok.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), out_ok.ok.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), out_ok.ok[0].x0, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), out_ok.ok[1].y1, 1e-6);
+
+    // 2. Risultato .unsupported: nulla da liberare.
+    const c_unsup = (@as(PdfSearchOutcome, .unsupported)).toC();
+    var out_unsup = c_unsup.toOutcome();
+    defer out_unsup.deinit(gpa);
+    try std.testing.expect(out_unsup == .unsupported);
+
+    // 3. Risultato .err tramite pluginError: liberato dall'host.
+    const msg = pluginError(gpa, "Errore ricerca: {s}", .{"cifrato"}).err;
+    const c_err = (PdfSearchOutcome{ .err = msg }).toC();
+    var out_err = c_err.toOutcome();
+    defer out_err.deinit(gpa);
+    try std.testing.expectEqualStrings("Errore ricerca: cifrato", out_err.err);
 }

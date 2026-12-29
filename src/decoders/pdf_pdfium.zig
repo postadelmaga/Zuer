@@ -16,8 +16,10 @@
 
 const std = @import("std");
 const doc_cache_mod = @import("pdf_doc_cache.zig");
+const decoder = @import("decoder");
 
 pub const Stamp = doc_cache_mod.Stamp;
+pub const SearchRect = decoder.PdfSearchRect;
 
 /// Oltre 128 MiB non carichiamo il PDF in RAM per la cache: ripieghiamo su
 /// `FPDF_LoadDocument` aperto e chiuso nella singola chiamata, così il file su
@@ -36,6 +38,9 @@ pub const Raster = struct { width: usize, height: usize, pixels: []align(4) u8 }
 const FPDF_DOCUMENT = *opaque {};
 const FPDF_PAGE = *opaque {};
 const FPDF_BITMAP = *opaque {};
+const FPDF_TEXTPAGE = *opaque {};
+const FPDF_SCHHANDLE = *opaque {};
+const FPDF_MATCHCASE: c_ulong = 0x00000001;
 
 /// FPDF_LIBRARY_CONFIG versione 2: niente percorsi font extra (si usano i font di
 /// sistema), niente V8 (la build distribuita è senza JavaScript né XFA).
@@ -70,6 +75,21 @@ const Api = struct {
     FPDF_RenderPageBitmap: *const fn (FPDF_BITMAP, FPDF_PAGE, c_int, c_int, c_int, c_int, c_int, c_int) callconv(.c) void,
 };
 
+/// Simboli opzionali di PDFium per la ricerca testuale (`fpdf_text.h`): se uno
+/// manca nella DLL, `pdfium.dll` resta usabile per aprire e renderizzare i PDF.
+const SearchApi = struct {
+    FPDFText_LoadPage: *const fn (FPDF_PAGE) callconv(.c) ?FPDF_TEXTPAGE,
+    FPDFText_ClosePage: *const fn (FPDF_TEXTPAGE) callconv(.c) void,
+    FPDFText_FindStart: *const fn (FPDF_TEXTPAGE, [*:0]const u16, c_ulong, c_int) callconv(.c) ?FPDF_SCHHANDLE,
+    FPDFText_FindNext: *const fn (FPDF_SCHHANDLE) callconv(.c) c_int,
+    FPDFText_FindClose: *const fn (FPDF_SCHHANDLE) callconv(.c) void,
+    FPDFText_GetSchResultIndex: *const fn (FPDF_SCHHANDLE) callconv(.c) c_int,
+    FPDFText_GetSchCount: *const fn (FPDF_SCHHANDLE) callconv(.c) c_int,
+    FPDFText_CountRects: *const fn (FPDF_TEXTPAGE, c_int, c_int) callconv(.c) c_int,
+    FPDFText_GetRect: *const fn (FPDF_TEXTPAGE, c_int, *f64, *f64, *f64, *f64) callconv(.c) c_int,
+    FPDF_PageToDevice: *const fn (FPDF_PAGE, c_int, c_int, c_int, c_int, c_int, f64, f64, *c_int, *c_int) callconv(.c) void,
+};
+
 extern "kernel32" fn LoadLibraryExW(name: [*:0]const u16, file: ?*anyopaque, flags: u32) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn GetProcAddress(module: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn CreateFileW(
@@ -93,6 +113,7 @@ const OPEN_EXISTING: u32 = 3;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
 var api: ?Api = null;
+var search_api: ?SearchApi = null;
 var api_failed = false;
 
 /// Nome della DLL: sovrascrivibile solo per le prove (`ZUER_PDFIUM=none` simula il
@@ -117,6 +138,15 @@ fn getApi() !*const Api {
     }
     const cfg: LibraryConfig = .{};
     a.FPDF_InitLibraryWithConfig(&cfg);
+    // Simboli opzionali di ricerca testuale: l'assenza non fa fallire getApi.
+    search_api = blk: {
+        var sa: SearchApi = undefined;
+        inline for (@typeInfo(SearchApi).@"struct".field_names, @typeInfo(SearchApi).@"struct".field_types) |fname, T| {
+            const p = GetProcAddress(mod, fname) orelse break :blk null;
+            @field(sa, fname) = @as(T, @ptrCast(@alignCast(p)));
+        }
+        break :blk sa;
+    };
     api = a;
     api_failed = false;
     return &api.?;
@@ -230,7 +260,12 @@ pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page: 
     defer if (doc_invalid) doc_cache.invalidateLeaseLocked(lease) else doc_cache.releaseLeaseLocked(lease);
 
     const a = lease.handle.a;
-    const total: usize = @intCast(@max(0, a.FPDF_GetPageCount(lease.handle.doc)));
+    const total_c = a.FPDF_GetPageCount(lease.handle.doc);
+    if (total_c <= 0) {
+        doc_invalid = true;
+        return error.PdfNoPages;
+    }
+    const total: usize = @intCast(total_c);
     if (page < 1 or page > total) return error.NoPagesRendered;
     const pg = a.FPDF_LoadPage(lease.handle.doc, @intCast(page - 1)) orelse return error.NoPagesRendered;
     defer a.FPDF_ClosePage(pg);
@@ -273,4 +308,85 @@ pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page: 
     // Garantisce A = 255 anche su pagine con blend mode insoliti.
     for (0..w * h) |i| rgba[i * 4 + 3] = 255;
     return .{ .width = w, .height = h, .pixels = rgba };
+}
+
+/// Cerca `query` (UTF-8) nella singola pagina `page` (1-based) acquisendo e
+/// rilasciando il lock PDFium per questa sola pagina, così il rendering di una
+/// pagina richiesta dall'utente può inserirsi fra una pagina cercata e l'altra.
+/// Le coordinate di `FPDFText_GetRect` (spazio pagina PDF) sono trasformate via
+/// `FPDF_PageToDevice(..., rotate=0)` nello stesso spazio della pagina
+/// renderizzata (con `/Rotate` e `CropBox` già applicati), normalizzate in `[0, 1]`.
+pub fn searchPage(
+    gpa: std.mem.Allocator,
+    abs_path: []const u8,
+    stamp: Stamp,
+    page: usize,
+    query: []const u8,
+    case_sensitive: bool,
+) ![]SearchRect {
+    if (query.len == 0) return &.{};
+    const q16 = try std.unicode.utf8ToUtf16LeAllocZ(gpa, query);
+    defer gpa.free(q16);
+
+    defer doc_cache.ensureReaper();
+    doc_cache.lock();
+    defer doc_cache.unlock();
+
+    _ = try getApi();
+    const sa = search_api orelse return error.Unsupported;
+
+    const lease = try acquireDocLocked(gpa, abs_path, stamp);
+    var doc_invalid = false;
+    defer if (doc_invalid) doc_cache.invalidateLeaseLocked(lease) else doc_cache.releaseLeaseLocked(lease);
+
+    const a = lease.handle.a;
+    const total_c = a.FPDF_GetPageCount(lease.handle.doc);
+    if (total_c <= 0) {
+        doc_invalid = true;
+        return error.PdfNoPages;
+    }
+    const total: usize = @intCast(total_c);
+    if (page < 1 or page > total) return &.{};
+    const pg = a.FPDF_LoadPage(lease.handle.doc, @intCast(page - 1)) orelse return &.{};
+    defer a.FPDF_ClosePage(pg);
+
+    const tp = sa.FPDFText_LoadPage(pg) orelse return &.{};
+    defer sa.FPDFText_ClosePage(tp);
+
+    const flags: c_ulong = if (case_sensitive) FPDF_MATCHCASE else 0;
+    const sch = sa.FPDFText_FindStart(tp, q16.ptr, flags, 0) orelse return &.{};
+    defer sa.FPDFText_FindClose(sch);
+
+    var out: std.ArrayList(SearchRect) = .empty;
+    errdefer out.deinit(gpa);
+    const dev_scale: c_int = 10_000;
+    const inv_scale: f32 = 1.0 / @as(f32, @floatFromInt(dev_scale));
+    while (sa.FPDFText_FindNext(sch) != 0) {
+        const idx = sa.FPDFText_GetSchResultIndex(sch);
+        const cnt = sa.FPDFText_GetSchCount(sch);
+        if (cnt <= 0) continue;
+        const n_rects = sa.FPDFText_CountRects(tp, idx, cnt);
+        if (n_rects <= 0) continue;
+        var ri: c_int = 0;
+        while (ri < n_rects) : (ri += 1) {
+            var left: f64 = 0;
+            var top: f64 = 0;
+            var right: f64 = 0;
+            var bottom: f64 = 0;
+            if (sa.FPDFText_GetRect(tp, ri, &left, &top, &right, &bottom) == 0) continue;
+            var dx0: c_int = 0;
+            var dy0: c_int = 0;
+            var dx1: c_int = 0;
+            var dy1: c_int = 0;
+            sa.FPDF_PageToDevice(pg, 0, 0, dev_scale, dev_scale, 0, left, top, &dx0, &dy0);
+            sa.FPDF_PageToDevice(pg, 0, 0, dev_scale, dev_scale, 0, right, bottom, &dx1, &dy1);
+            const x0 = std.math.clamp(@as(f32, @floatFromInt(@min(dx0, dx1))) * inv_scale, 0.0, 1.0);
+            const x1 = std.math.clamp(@as(f32, @floatFromInt(@max(dx0, dx1))) * inv_scale, 0.0, 1.0);
+            const y0 = std.math.clamp(@as(f32, @floatFromInt(@min(dy0, dy1))) * inv_scale, 0.0, 1.0);
+            const y1 = std.math.clamp(@as(f32, @floatFromInt(@max(dy0, dy1))) * inv_scale, 0.0, 1.0);
+            if (x1 <= x0 or y1 <= y0) continue;
+            try out.append(gpa, .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1 });
+        }
+    }
+    return out.toOwnedSlice(gpa);
 }

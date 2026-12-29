@@ -11,8 +11,10 @@
 
 const std = @import("std");
 const doc_cache_mod = @import("pdf_doc_cache.zig");
+const decoder = @import("decoder");
 
 pub const Stamp = doc_cache_mod.Stamp;
+pub const SearchRect = decoder.PdfSearchRect;
 
 pub const Scale = union(enum) {
     /// Punti per pollice (`-r` di pdftoppm).
@@ -217,4 +219,18 @@ pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page: 
     // `NoneSkipLast` lascia il 4° byte indefinito: garantiamo A = 255 sul posto.
     for (0..w * h) |i| rgba[i * 4 + 3] = 255;
     return .{ .width = w, .height = h, .pixels = rgba };
+}
+
+/// CoreGraphics non offre un'API di ricerca testuale (servirebbe PDFKit via
+/// runtime Objective-C, non verificabile in cross-compilazione senza un Mac).
+/// La ricerca PDF su macOS resta quindi disattivata in modo esplicito.
+pub fn searchPage(
+    _: std.mem.Allocator,
+    _: []const u8,
+    _: Stamp,
+    _: usize,
+    _: []const u8,
+    _: bool,
+) ![]SearchRect {
+    return error.Unsupported;
 }

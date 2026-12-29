@@ -47,6 +47,10 @@ pub const DecodeFn = abi.DecodeFn;
 pub const ExtensionsFn = abi.ExtensionsFn;
 pub const ContentPrefixFn = abi.ContentPrefixFn;
 pub const ReleaseCacheFn = abi.ReleaseCacheFn;
+pub const PdfSearchRect = abi.PdfSearchRect;
+pub const PdfSearchOutcome = abi.PdfSearchOutcome;
+pub const PdfSearchResultC = abi.PdfSearchResultC;
+pub const PdfSearchPageFn = abi.PdfSearchPageFn;
 pub const PluginRequest = abi.PluginRequest;
 pub const exportPlugin = abi.exportPlugin;
 pub const LinkedPlugin = abi.LinkedPlugin;
@@ -82,6 +86,8 @@ const LoadedPlugin = struct {
     content_prefix: usize = std.math.maxInt(usize),
     /// Opzionale: rilascia le cache in-memory del plugin (es. handle PDF aperti).
     release_cache_fn: ?ReleaseCacheFn = null,
+    /// Opzionale: ricerca testuale per pagina (plugin PDF, `zuer_pdf_search_page`).
+    pdf_search_page_fn: ?PdfSearchPageFn = null,
 };
 
 var plugin_registry: std.ArrayList(LoadedPlugin) = .empty;
@@ -117,6 +123,7 @@ fn registerLinkedLocked(name: []const u8, allocator: std.mem.Allocator) void {
             .decode_coarse_fn = lp.decode_coarse_fn,
             .content_prefix = lp.content_prefix,
             .release_cache_fn = lp.release_cache_fn,
+            .pdf_search_page_fn = lp.pdf_search_page_fn,
         }) catch {
             allocator.free(type_name);
             for (exts) |e| allocator.free(e);
@@ -206,6 +213,39 @@ pub fn releasePluginCache(name: []const u8, io: std.Io) void {
     const fn_ptr: ?ReleaseCacheFn = if (findPluginByName(name)) |p| p.release_cache_fn else null;
     plugin_cache_mutex.unlock(io);
     if (fn_ptr) |f| f(false);
+}
+
+/// Cerca `query` (UTF-8) nella singola pagina `page_1based` (1-based) del PDF
+/// `path` (eventuali frammenti `#…` vengono rimossi) tramite l'export opzionale
+/// `zuer_pdf_search_page` del plugin `pdf`. Un plugin PDF privo di quell'export
+/// continua a funzionare per il rendering e qui restituisce `.unsupported`.
+/// Il chiamante possiede il risultato e deve chiamare `outcome.deinit(allocator)`.
+pub fn searchPdfPage(
+    path: []const u8,
+    page_1based: u32,
+    query: []const u8,
+    case_sensitive: bool,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+) PdfSearchOutcome {
+    const clean = stripFragment(path);
+    const fn_ptr: ?PdfSearchPageFn = blk: {
+        plugin_cache_mutex.lockUncancelable(io);
+        defer plugin_cache_mutex.unlock(io);
+        plugin_cache_io = io;
+        loadPluginByNameLocked("pdf", io, allocator);
+        break :blk if (findPluginByName("pdf")) |p| p.pdf_search_page_fn else null;
+    };
+    const search_fn = fn_ptr orelse return .unsupported;
+    var alloc_copy = allocator;
+    const res_c = search_fn(
+        SliceC.fromSlice(clean),
+        page_1based,
+        SliceC.fromSlice(query),
+        case_sensitive,
+        &alloc_copy,
+    );
+    return res_c.toOutcome();
 }
 
 /// Chiude i plugin caricati e libera il registro. Da chiamare a fine processo,
@@ -348,6 +388,7 @@ fn registerPluginFile(dir_path: []const u8, file_name: []const u8, type_name: []
     };
     const decode_coarse_fn = lib.lookup(DecodeFn, "zuer_decode_coarse");
     const release_cache_fn = lib.lookup(ReleaseCacheFn, "zuer_release_cache");
+    const pdf_search_page_fn = lib.lookup(PdfSearchPageFn, "zuer_pdf_search_page");
     if (lib.lookup(SetHostFn, "zuer_set_host")) |set_host| set_host(&host_services);
     const content_prefix: usize = if (lib.lookup(ContentPrefixFn, "zuer_content_prefix")) |f| f() else std.math.maxInt(usize);
 
@@ -372,6 +413,7 @@ fn registerPluginFile(dir_path: []const u8, file_name: []const u8, type_name: []
         .decode_coarse_fn = decode_coarse_fn,
         .content_prefix = content_prefix,
         .release_cache_fn = release_cache_fn,
+        .pdf_search_page_fn = pdf_search_page_fn,
     }) catch {
         allocator.free(type_name_dup);
         for (exts_owned) |e| allocator.free(e);

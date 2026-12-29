@@ -32,6 +32,9 @@
 //!   feature-probe contains <file> <testo>  il testo/la tabella decodificati contengono <testo>
 //!   feature-probe dump <file> <out.ppm> immagine decodificata in un PPM (confronti fra
 //!                                       motori, es. poppler contro PDFium)
+//!   feature-probe pdf-search <pdf> <N> <query> [0|1]
+//!                                       ricerca testuale pagina N via plugin PDF
+//!                                       (rettangoli normalizzati 0..1 alto-sinistra)
 //!
 //! Va lanciato dove zuer-gui troverebbe plugin e librerie: accanto all'eseguibile
 //! del bundle (Contents/MacOS) o nella cartella dell'installazione Windows.
@@ -114,6 +117,12 @@ pub fn main(init: std.process.Init) !u8 {
     } else if (std.mem.eql(u8, cmd, "dump")) {
         const path = args.next() orelse return usage();
         probeDump(io, gpa, path, args.next() orelse return usage());
+    } else if (std.mem.eql(u8, cmd, "pdf-search")) {
+        const path = args.next() orelse return usage();
+        const page = std.fmt.parseInt(u32, args.next() orelse return usage(), 10) catch return usage();
+        const query = args.next() orelse return usage();
+        const cs = if (args.next()) |s| std.mem.eql(u8, s, "1") else false;
+        probePdfSearch(io, gpa, path, page, query, cs);
     } else return usage();
     decoder.closePluginCache(gpa);
     return if (failed) 1 else 0;
@@ -474,4 +483,19 @@ fn probeGpu(gpa: std.mem.Allocator) void {
         if (rgba[i + 3] != 0) covered += 1;
     }
     report(covered > 256 * 256 / 20, "gpu: cubo renderizzato offscreen, {d} pixel coperti su {d}", .{ covered, 256 * 256 });
+}
+
+fn probePdfSearch(io: std.Io, gpa: std.mem.Allocator, path: []const u8, page: u32, query: []const u8, case_sensitive: bool) void {
+    var res = decoder.searchPdfPage(path, page, query, case_sensitive, io, gpa);
+    defer res.deinit(gpa);
+    switch (res) {
+        .ok => |rects| {
+            report(true, "pdf-search {s} p.{d} \"{s}\" (cs={d}): {d} risultati", .{ std.fs.path.basename(path), page, query, @intFromBool(case_sensitive), rects.len });
+            for (rects, 0..) |r, i| {
+                std.debug.print("  [{d}] x0={d:.4} y0={d:.4} x1={d:.4} y1={d:.4}\n", .{ i, r.x0, r.y0, r.x1, r.y1 });
+            }
+        },
+        .unsupported => report(true, "pdf-search {s}: non supportato", .{std.fs.path.basename(path)}),
+        .err => |e| report(false, "pdf-search {s}: errore \"{s}\"", .{ std.fs.path.basename(path), e }),
+    }
 }

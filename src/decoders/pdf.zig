@@ -739,6 +739,49 @@ pub fn pluginReleaseCache(wait: bool) void {
     }
 }
 
+/// Export opzionale `zuer_pdf_search_page` (#70): cerca `query` nella singola
+/// pagina `page_1based` usando il lease `DocCache` del backend nativo.
+/// Ownership: i rettangoli (`.ok`) o il messaggio (`.err`, prodotto sempre con
+/// `decoder.pluginError`) sono allocati con `allocator` e liberati dall'host.
+pub fn pluginPdfSearchPage(
+    path: []const u8,
+    page_1based: u32,
+    query: []const u8,
+    case_sensitive: bool,
+    allocator: std.mem.Allocator,
+) decoder.PdfSearchOutcome {
+    if (query.len == 0 or page_1based == 0) return .{ .ok = &.{} };
+    const clean_path = decoder.stripFragment(path);
+    const abs_path = absPath(allocator, clean_path) catch |err| {
+        return .{ .err = decoder.pluginError(allocator, "Errore ricerca PDF: {s}", .{@errorName(err)}).err };
+    };
+    defer allocator.free(abs_path);
+    const stamp = fileStamp(abs_path);
+    if (!stamp.valid) {
+        return .{ .err = decoder.pluginError(allocator, "Errore ricerca PDF: file non accessibile", .{}).err };
+    }
+    const res = switch (engine) {
+        .poppler => pop_inproc.searchPage(allocator, abs_path, stamp, page_1based, query, case_sensitive),
+        .pdfium => pf.searchPage(allocator, abs_path, stamp, page_1based, query, case_sensitive),
+        .coregraphics => cg.searchPage(allocator, abs_path, stamp, page_1based, query, case_sensitive),
+    };
+    return if (res) |rects|
+        .{ .ok = rects }
+    else |err| blk: {
+        const e: anyerror = err;
+        if (e == error.Unsupported) break :blk .unsupported;
+        const hint = if (e == error.PdfEncrypted)
+            "documento protetto da password"
+        else if (e == error.PdfiumUnavailable)
+            "pdfium.dll assente o non valida"
+        else if (e == error.PdfOpenFailed)
+            "file PDF danneggiato o non valido"
+        else
+            @errorName(err);
+        break :blk .{ .err = decoder.pluginError(allocator, "Errore ricerca PDF: {s}", .{hint}).err };
+    };
+}
+
 comptime {
     decoder.exportPlugin(@This());
 }

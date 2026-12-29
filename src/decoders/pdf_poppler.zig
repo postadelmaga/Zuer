@@ -6,8 +6,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const doc_cache_mod = @import("pdf_doc_cache.zig");
+const decoder = @import("decoder");
 
 pub const Stamp = doc_cache_mod.Stamp;
+pub const SearchRect = decoder.PdfSearchRect;
 const enabled = builtin.os.tag == .linux and builtin.abi != .android;
 
 pub const Scale = union(enum) { dpi: u32, fit: u32 };
@@ -18,6 +20,22 @@ const GError = extern struct {
     code: c_int,
     message: ?[*:0]const u8,
 };
+
+const GList = extern struct {
+    data: ?*anyopaque,
+    next: ?*GList,
+    prev: ?*GList,
+};
+
+const PopplerRectangle = extern struct {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+};
+
+const POPPLER_FIND_DEFAULT: c_uint = 0;
+const POPPLER_FIND_CASE_SENSITIVE: c_uint = 1 << 0;
 
 const POPPLER_ERROR_ENCRYPTED: c_int = 1;
 const CAIRO_FORMAT_RGB24: c_int = 1;
@@ -33,6 +51,11 @@ const Api = struct {
     popplerErrorQuark: *const fn () callconv(.c) u32,
     gObjectUnref: *const fn (*anyopaque) callconv(.c) void,
     gErrorFree: *const fn (*GError) callconv(.c) void,
+    /// Simboli opzionali per la ricerca testuale (#70): se assenti nella
+    /// libreria di sistema i PDF si aprono comunque, solo la ricerca è disattivata.
+    pageFindTextWithOptions: ?*const fn (*anyopaque, [*:0]const u8, c_uint) callconv(.c) ?*GList,
+    rectangleFree: ?*const fn (*PopplerRectangle) callconv(.c) void,
+    gListFree: ?*const fn (*GList) callconv(.c) void,
 
     cairoSurfaceCreate: *const fn (c_int, c_int, c_int) callconv(.c) ?*anyopaque,
     cairoSurfaceDestroy: *const fn (*anyopaque) callconv(.c) void,
@@ -87,6 +110,9 @@ fn getApi() ?*const Api {
                             .popplerErrorQuark = dlSym(@TypeOf(api_table.popplerErrorQuark), pop, "poppler_error_quark") orelse break :blk false,
                             .gObjectUnref = dlSym(@TypeOf(api_table.gObjectUnref), pop, "g_object_unref") orelse break :blk false,
                             .gErrorFree = dlSym(@TypeOf(api_table.gErrorFree), pop, "g_error_free") orelse break :blk false,
+                            .pageFindTextWithOptions = dlSym(@TypeOf(api_table.pageFindTextWithOptions.?), pop, "poppler_page_find_text_with_options"),
+                            .rectangleFree = dlSym(@TypeOf(api_table.rectangleFree.?), pop, "poppler_rectangle_free"),
+                            .gListFree = dlSym(@TypeOf(api_table.gListFree.?), pop, "g_list_free"),
                             .cairoSurfaceCreate = dlSym(@TypeOf(api_table.cairoSurfaceCreate), cai, "cairo_image_surface_create") orelse break :blk false,
                             .cairoSurfaceDestroy = dlSym(@TypeOf(api_table.cairoSurfaceDestroy), cai, "cairo_surface_destroy") orelse break :blk false,
                             .cairoSurfaceFlush = dlSym(@TypeOf(api_table.cairoSurfaceFlush), cai, "cairo_surface_flush") orelse break :blk false,
@@ -247,4 +273,111 @@ pub fn render(gpa: std.mem.Allocator, abs_path: []const u8, stamp: Stamp, page_1
         }
     }
     return .{ .width = w, .height = h, .pixels = rgba, .total_pages = total };
+}
+
+/// Normalizza un rettangolo in coordinate pagina Poppler (punti PDF, origine
+/// in basso a sinistra, nello spazio `pw × ph` già ruotato e croppato da
+/// `poppler_page_get_size`) in `[0, 1]` con origine in alto a sinistra.
+pub fn normalizePopplerRect(x1: f64, y1: f64, x2: f64, y2: f64, pw: f64, ph: f64) ?SearchRect {
+    if (!(pw > 0 and ph > 0) or !std.math.isFinite(pw) or !std.math.isFinite(ph)) return null;
+    if (!std.math.isFinite(x1) or !std.math.isFinite(y1) or !std.math.isFinite(x2) or !std.math.isFinite(y2)) return null;
+    const lx0 = std.math.clamp(@min(x1, x2) / pw, 0.0, 1.0);
+    const lx1 = std.math.clamp(@max(x1, x2) / pw, 0.0, 1.0);
+    const ly0 = std.math.clamp((ph - @max(y1, y2)) / ph, 0.0, 1.0);
+    const ly1 = std.math.clamp((ph - @min(y1, y2)) / ph, 0.0, 1.0);
+    if (lx1 <= lx0 or ly1 <= ly0) return null;
+    return .{
+        .x0 = @floatCast(lx0),
+        .y0 = @floatCast(ly0),
+        .x1 = @floatCast(lx1),
+        .y1 = @floatCast(ly1),
+    };
+}
+
+/// Cerca `query` (UTF-8) nella singola pagina `page_1based` usando il lease
+/// `DocCache` (rilasciato prima del ritorno, così non blocca il rendering di
+/// altre pagine). Ritorna i rettangoli normalizzati `0..1` (origine in alto a
+/// sinistra, già nell'orientamento renderizzato); il chiamante li libera con
+/// `gpa.free`. Se i simboli di ricerca mancano nella libreria ritorna
+/// `error.Unsupported` senza compromettere il rendering.
+pub fn searchPage(
+    gpa: std.mem.Allocator,
+    abs_path: []const u8,
+    stamp: Stamp,
+    page_1based: usize,
+    query: []const u8,
+    case_sensitive: bool,
+) ![]SearchRect {
+    if (query.len == 0) return &.{};
+    const api = getApi() orelse return error.Unsupported;
+    const find_fn = api.pageFindTextWithOptions orelse return error.Unsupported;
+    const rect_free = api.rectangleFree orelse return error.Unsupported;
+    const list_free = api.gListFree orelse return error.Unsupported;
+
+    const query_z = try gpa.dupeSentinel(u8, query, 0);
+    defer gpa.free(query_z);
+
+    const lease = try doc_cache.acquire(abs_path, stamp, openDoc, .{ api, gpa, abs_path });
+    var doc_invalid = false;
+    defer if (doc_invalid) doc_cache.invalidateLease(lease) else doc_cache.releaseLease(lease);
+
+    const n_pages_c = api.docGetNPages(lease.handle.doc);
+    if (n_pages_c <= 0) {
+        doc_invalid = true;
+        return error.PdfOpenFailed;
+    }
+    const total: usize = @intCast(n_pages_c);
+    if (page_1based == 0 or page_1based > total) return &.{};
+    const page = api.docGetPage(lease.handle.doc, @intCast(page_1based - 1)) orelse return &.{};
+    defer api.gObjectUnref(page);
+
+    var pw: f64 = 0;
+    var ph: f64 = 0;
+    api.pageGetSize(page, &pw, &ph);
+    if (pw <= 0 or ph <= 0 or !std.math.isFinite(pw) or !std.math.isFinite(ph)) {
+        doc_invalid = true;
+        return error.PdfOpenFailed;
+    }
+
+    const flags: c_uint = if (case_sensitive) POPPLER_FIND_CASE_SENSITIVE else POPPLER_FIND_DEFAULT;
+    const head = find_fn(page, query_z.ptr, flags) orelse return &.{};
+    defer {
+        var cur: ?*GList = head;
+        while (cur) |node| : (cur = node.next) {
+            if (node.data) |raw| rect_free(@ptrCast(@alignCast(raw)));
+        }
+        list_free(head);
+    }
+
+    var out: std.ArrayList(SearchRect) = .empty;
+    errdefer out.deinit(gpa);
+    var cur: ?*GList = head;
+    while (cur) |node| : (cur = node.next) {
+        const raw = node.data orelse continue;
+        const r: *const PopplerRectangle = @ptrCast(@alignCast(raw));
+        if (normalizePopplerRect(r.x1, r.y1, r.x2, r.y2, pw, ph)) |nr| {
+            try out.append(gpa, nr);
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "normalizePopplerRect: converte coordinate PDF basso-sinistra in 0..1 alto-sinistra" {
+    // Pagina 600x800: box in alto a sinistra in punti PDF = y in [700, 740], x in [60, 180].
+    const r = normalizePopplerRect(60, 700, 180, 740, 600, 800).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), r.x0, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.30), r.x1, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.075), r.y0, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.125), r.y1, 1e-5);
+
+    // Coordinate invertite o leggermente fuori pagina vengono clampate senza NaN.
+    const c = normalizePopplerRect(620, 10, 540, -5, 600, 800).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.90), c.x0, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.00), c.x1, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9875), c.y0, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.00), c.y1, 1e-5);
+
+    // Rettangoli degeneri o dimensioni non valide ritornano null.
+    try std.testing.expect(normalizePopplerRect(10, 10, 10, 20, 600, 800) == null);
+    try std.testing.expect(normalizePopplerRect(10, 10, 20, 20, 0, 800) == null);
 }
