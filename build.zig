@@ -738,6 +738,17 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
     {
+        // Preferenza tema su disco e decodifica risposta D-Bus del portale (#86).
+        const t = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/theme_pref.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }) });
+        t.root_module.addImport("zicro", dep_zicro.module("zicro"));
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+    {
         // Codifica PNG / DIB ruotata per copia immagini negli appunti (#76).
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("src/png_encode.zig"),
