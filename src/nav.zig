@@ -731,6 +731,8 @@ fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_p
     state.shared.mips.release(state.gpa);
     freeTextLines(state);
     gui_state_mod.freeTextDoc(state);
+    state.shared.md_hover_link = null;
+    gui_state_mod.clearLinkMsgLocked(state);
     state.shared.text_layout_w = 0;
     state.shared.text_center_min_w = 0;
     state.gpa.free(state.shared.tab_bar.rgba);
@@ -1279,6 +1281,9 @@ fn navigateTo(state: *GuiAppState, next_idx: usize) void {
     // L'indice è letto da `schedulePrefetchAround` (thread loader) sotto
     // `shared.mutex`: scriverlo qui, nella stessa sezione critica, evita il
     // prefetch dei vicini sbagliati durante uno spam di frecce.
+    // Cambiare file con le frecce (o Home/Fine) svuota la cronologia Backspace.
+    gui_state_mod.clearLinkHistoryLocked(state);
+    gui_state_mod.clearPendingLinkNavLocked(state);
     state.current_file_index = next_idx;
     state.shared.mutex.unlock(state.io);
     defer state.gpa.free(new_path);

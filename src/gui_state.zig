@@ -54,6 +54,23 @@ pub const Prefetched = struct {
     }
 };
 
+/// Tetto della cronologia di navigazione tramite link Markdown (Backspace).
+pub const max_link_history: usize = 50;
+
+/// Voce della cronologia link: documento e posizione di scorrimento da ripristinare.
+pub const LinkHistoryEntry = struct {
+    path: []u8,
+    scroll_y: f32,
+    scroll_x: f32,
+};
+
+/// Ripristino differito dello scorrimento dopo `Backspace` verso un altro file.
+pub const PendingScroll = struct {
+    path: []u8,
+    y: f32,
+    x: f32,
+};
+
 /// Il decode iniziale gira mentre main aspetta di creare la finestra: pubblica
 /// la forma del contenuto (così la finestra nasce già della taglia giusta) e poi
 /// aspetta la finestra prima di installare (player video e presenter la usano).
@@ -284,6 +301,28 @@ pub const GuiAppState = struct {
         // del worker asincrono. Ogni accesso sotto `mutex`.
         search: search_bar.State = .{},
 
+        // Link cliccabili nei Markdown (#76): posizione puntatore rispecchiata
+        // sotto lock così `renderWorker` ricalcola l'hover dopo scorrimento, zoom
+        // e nuovo layout senza mai conservare puntatori al `Doc` precedente.
+        mouse_x: f32 = -1,
+        mouse_y: f32 = -1,
+        /// Indice in `text_doc.?.md.?.doc.links` del link sotto il puntatore
+        /// (mai un puntatore dentro il layout).
+        md_hover_link: ?u32 = null,
+        /// Breve messaggio in basso a sinistra (schema rifiutato, file mancante,
+        /// link locale in archivio, sezione non trovata) e secondi residui.
+        link_msg: ?[]u8 = null,
+        link_msg_s: f32 = 0,
+        /// Cronologia dei salti da link Markdown (tasto `Backspace`, tetto 50).
+        link_history: std.ArrayList(LinkHistoryEntry) = .empty,
+        /// Ancora `#sezione` da raggiungere appena il file `pending_md_anchor_path`
+        /// ha completato l'impaginazione (`altro.md#sezione`).
+        pending_md_anchor: ?[]u8 = null,
+        pending_md_anchor_path: ?[]u8 = null,
+        /// Posizione di scorrimento da ripristinare appena il file di `Backspace`
+        /// ha completato l'impaginazione.
+        pending_restore_scroll: ?PendingScroll = null,
+
         // Sorgenti A/V del player corrente (percorso locale o URL yt), possedute:
         // servono al toggle 'v' (video ↔ solo audio) per riaprire il container
         // video. `av_has_video` = la sorgente HA uno stream video (per gli mp3 il
@@ -420,6 +459,11 @@ pub const GuiAppState = struct {
     dragging: bool = false,
     last_x: f32 = -1,
     last_y: f32 = -1,
+    // Stato pressione/trascinamento su un link Markdown (solo thread finestra).
+    md_link_down_id: ?u32 = null,
+    md_link_down_x: f32 = 0,
+    md_link_down_y: f32 = 0,
+    md_link_dragged: bool = false,
     // Stato del tasto Ctrl (per Ctrl+C = copia negli appunti). Solo thread finestra.
     ctrl_down: bool = false,
     // Stato del tasto Shift (Shift+rotella = scroll orizzontale). Solo thread finestra.
@@ -693,4 +737,67 @@ pub fn unpinDecodedTakeRetiredLocked(state: *GuiAppState) std.ArrayList(decoder_
 pub fn freeRetiredDecoded(gpa: std.mem.Allocator, list: *std.ArrayList(decoder_mod.Decoded)) void {
     for (list.items) |*d| d.deinit(gpa);
     list.deinit(gpa);
+}
+
+/// Accoda `(path, scroll_y, scroll_x)` nella cronologia Backspace (tetto 50).
+/// Con `shared.mutex` acquisito.
+pub fn pushLinkHistoryLocked(state: *GuiAppState, path: []const u8, scroll_y: f32, scroll_x: f32) void {
+    if (path.len == 0) return;
+    const dup = state.gpa.dupe(u8, path) catch return;
+    const h = &state.shared.link_history;
+    if (h.items.len >= max_link_history) {
+        const oldest = h.orderedRemove(0);
+        state.gpa.free(oldest.path);
+    }
+    h.append(state.gpa, .{ .path = dup, .scroll_y = scroll_y, .scroll_x = scroll_x }) catch {
+        state.gpa.free(dup);
+    };
+}
+
+/// Estrae l'ultimo salto dalla cronologia Backspace (il chiamante libera `path`).
+/// Con `shared.mutex` acquisito.
+pub fn popLinkHistoryLocked(state: *GuiAppState) ?LinkHistoryEntry {
+    return state.shared.link_history.pop();
+}
+
+/// Svuota la cronologia Backspace (es. al cambio file con le frecce).
+/// Con `shared.mutex` acquisito.
+pub fn clearLinkHistoryLocked(state: *GuiAppState) void {
+    const h = &state.shared.link_history;
+    for (h.items) |e| state.gpa.free(e.path);
+    h.clearRetainingCapacity();
+}
+
+/// Libera eventuali ancora o ripristino scroll pendenti. Con `shared.mutex`.
+pub fn clearPendingLinkNavLocked(state: *GuiAppState) void {
+    if (state.shared.pending_md_anchor) |a| state.gpa.free(a);
+    state.shared.pending_md_anchor = null;
+    if (state.shared.pending_md_anchor_path) |p| state.gpa.free(p);
+    state.shared.pending_md_anchor_path = null;
+    if (state.shared.pending_restore_scroll) |ps| state.gpa.free(ps.path);
+    state.shared.pending_restore_scroll = null;
+}
+
+/// Mostra un breve messaggio in basso a sinistra (schema non consentito, file
+/// mancante, sezione non trovata, link locale in archivio). Con `shared.mutex`.
+pub fn setLinkMsgLocked(state: *GuiAppState, msg: []const u8) void {
+    if (state.shared.link_msg) |old| state.gpa.free(old);
+    state.shared.link_msg = state.gpa.dupe(u8, msg) catch null;
+    state.shared.link_msg_s = if (state.shared.link_msg != null) 3.5 else 0;
+    state.shared.file_changed = true;
+}
+
+/// Spegne il messaggio di stato dei link. Con `shared.mutex`.
+pub fn clearLinkMsgLocked(state: *GuiAppState) void {
+    if (state.shared.link_msg) |old| state.gpa.free(old);
+    state.shared.link_msg = null;
+    state.shared.link_msg_s = 0;
+}
+
+/// Rilascia tutta la memoria della navigazione link allo shutdown.
+pub fn deinitLinkState(state: *GuiAppState) void {
+    clearLinkHistoryLocked(state);
+    state.shared.link_history.deinit(state.gpa);
+    clearPendingLinkNavLocked(state);
+    clearLinkMsgLocked(state);
 }

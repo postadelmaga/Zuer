@@ -2043,6 +2043,36 @@ pub fn mdHit(dl: *const DocLayout, x: f32, y: f32) [2]i32 {
     return .{ @intCast(row), @intCast(col) };
 }
 
+/// Indice del link Markdown sotto il punto documento (`x`, `y`), o null se il
+/// punto cade fuori dal testo del link (es. nel vuoto a destra della riga).
+/// Costo: O(log L + log K_riga), delegato a `md_layout.hitLink`.
+pub fn mdLinkAt(dl: *const DocLayout, x: f32, y: f32) ?u32 {
+    const mdv = dl.md orelse return null;
+    return md_layout.hitLink(&mdv.doc, x, y);
+}
+
+/// Sottolinea tutti i tratti (anche su più righe) del link `link_idx` visibili
+/// nel viewport corrente: visita solo le righe `[first_line, end_line)` del link.
+pub fn drawMdLinkHover(dl: *const DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, link_idx: u32) void {
+    const mdv = dl.md orelse return;
+    const doc = &mdv.doc;
+    if (link_idx >= doc.links.len) return;
+    const lnk = doc.links[link_idx];
+    if (lnk.end_line <= lnk.first_line) return;
+    const oy: f32 = @floatFromInt(off_y);
+    const dx: f32 = @as(f32, @floatFromInt(x_dst)) - @as(f32, @floatFromInt(x_src));
+    const hf: f32 = @floatFromInt(H);
+    const start: usize = @min(lnk.first_line, doc.lines.len);
+    const end: usize = @min(lnk.end_line, doc.lines.len);
+    for (doc.lines[start..end]) |ln| {
+        if (ln.y + ln.h < oy or ln.y > oy + hf) continue;
+        for (ln.links) |ls| {
+            if (ls.link != link_idx) continue;
+            fillRectWords(buf, W, H, ls.x0 + dx, ls.underline_y - oy, ls.x1 - ls.x0, ls.underline_h, c_md_link);
+        }
+    }
+}
+
 const md_sel_color = [3]u8{ 70, 110, 190 };
 
 /// Evidenzia la selezione (`a`..`b`, in righe e colonne) sul markdown.

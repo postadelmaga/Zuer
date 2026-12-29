@@ -9,6 +9,9 @@ const builtin = @import("builtin");
 // CPU frame compositor: qui servono la geometria del blit testo (hit-test) e cpLen.
 const compose = @import("compose.zig");
 const text_render = @import("text_render.zig");
+const md_layout = @import("md_layout.zig");
+const md_link = @import("md_link.zig");
+const crash_report = @import("crash_report.zig");
 const clipboard = @import("clipboard.zig");
 // Player video nativo: hit-test dei controlli overlay e seek da tastiera/mouse.
 const videomod = @import("video.zig");
@@ -997,6 +1000,7 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
         },
         // Home/Fine: inizio/fine del documento (testo, PDF), altrove primo/ultimo
         // file della cartella.
+        KEY_BACKSPACE => navigateLinkBack(app_state),
         KEY_HOME, KEY_END => {
             const last = key == KEY_END;
             if (is_pdf) {
@@ -1207,12 +1211,14 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             // Doppio-click sinistro: video → fullscreen; immagine → fit ↔ 100% (verso
             // il cursore). Standard e comodo. Rilevato a orologio (gli eventi button
             // di zrame non portano timestamp).
+            var is_dbl = false;
             if (down and event.button == 0x110) {
                 const now = nowMs();
                 const cxp = app_state.last_x;
                 const cyp = app_state.last_y;
                 const near = (cxp - last_click_x) * (cxp - last_click_x) + (cyp - last_click_y) * (cyp - last_click_y) < 36.0;
                 const dbl = (now - last_click_ms) < 350 and near;
+                is_dbl = dbl;
                 last_click_ms = now;
                 last_click_x = cxp;
                 last_click_y = cyp;
@@ -1269,9 +1275,40 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                 }
             }
             if (!down) {
+                const link_down = app_state.md_link_down_id;
+                const link_dragged = app_state.md_link_dragged;
+                const dx_click = app_state.last_x - app_state.md_link_down_x;
+                const dy_click = app_state.last_y - app_state.md_link_down_y;
+                const click_dist2 = dx_click * dx_click + dy_click * dy_click;
+                app_state.md_link_down_id = null;
+                app_state.md_link_dragged = false;
+
+                var activate_url: ?[]u8 = null;
+                var activate_cur_path: ?[]u8 = null;
+                var activate_sy: f32 = 0;
+                var activate_sx: f32 = 0;
+                const cpx = win.contentPx();
+
                 app_state.shared.mutex.lockUncancelable(app_state.io);
                 _ = app_state.shared.sc.onButtonUp();
                 app_state.shared.sel_selecting = false;
+                if (link_down != null and !link_dragged and click_dist2 <= 25.0) {
+                    const up_id = mdLinkAtWindowLocked(app_state, cpx.w, cpx.h, app_state.last_x, app_state.last_y);
+                    if (up_id == link_down) {
+                        if (app_state.shared.text_doc) |*doc| {
+                            if (doc.md) |*mdv| {
+                                if (link_down.? < mdv.doc.links.len) {
+                                    activate_url = app_state.gpa.dupe(u8, mdv.doc.links[link_down.?].url) catch null;
+                                    activate_cur_path = app_state.gpa.dupe(u8, app_state.shared.current_file_path) catch null;
+                                    activate_sy = app_state.shared.scroll_y;
+                                    activate_sx = app_state.shared.scroll_x;
+                                }
+                            }
+                        }
+                        app_state.shared.sel_active = false;
+                        app_state.shared.file_changed = true;
+                    }
+                }
                 // Click senza trascinamento (ancora == estremo) → deseleziona.
                 if (app_state.shared.sel_a[0] == app_state.shared.sel_b[0] and app_state.shared.sel_a[1] == app_state.shared.sel_b[1]) {
                     app_state.shared.sel_active = false;
@@ -1279,6 +1316,15 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                 }
                 app_state.dragging = false;
                 app_state.shared.mutex.unlock(app_state.io);
+
+                if (activate_url) |u| {
+                    defer app_state.gpa.free(u);
+                    const cp = activate_cur_path orelse "";
+                    defer if (activate_cur_path) |p| app_state.gpa.free(p);
+                    activateMdLink(app_state, u, cp, activate_sy, activate_sx, cpx.h);
+                } else if (activate_cur_path) |p| {
+                    app_state.gpa.free(p);
+                }
                 return true;
             }
             // Click sinistro sulla barra delle linguette (in fondo): cambia foglio.
@@ -1366,6 +1412,14 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                 }
                 app_state.shared.mutex.lockUncancelable(app_state.io);
                 if (selectableRowCount(app_state) > 0) {
+                    // Registra l'eventuale link Markdown sotto la pressione: un
+                    // rilascio sullo stesso link senza trascinamento lo apre, mentre
+                    // un trascinamento continua a selezionare testo normalmente.
+                    app_state.md_link_down_id = if (!is_dbl) mdLinkAtWindowLocked(app_state, W, H, app_state.last_x, app_state.last_y) else null;
+                    app_state.md_link_down_x = app_state.last_x;
+                    app_state.md_link_down_y = app_state.last_y;
+                    app_state.md_link_dragged = false;
+
                     const hit = textHit(app_state, W, H, app_state.last_x, app_state.last_y);
                     app_state.shared.sel_a = hit;
                     app_state.shared.sel_b = hit;
@@ -1409,6 +1463,13 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             // trascinando il cursore, muove l'offset. Se lo consuma (sopra la barra o
             // in drag), non facciamo selezione/pan.
             app_state.shared.ui_idle_s = 0; // mostra l'etichetta nome file
+            app_state.shared.mouse_x = event.x;
+            app_state.shared.mouse_y = event.y;
+            if (app_state.md_link_down_id != null and !app_state.md_link_dragged) {
+                const dxm = event.x - app_state.md_link_down_x;
+                const dym = event.y - app_state.md_link_down_y;
+                if (dxm * dxm + dym * dym > 25.0) app_state.md_link_dragged = true;
+            }
             print_mod.onMotion(&app_state.shared, event.x, event.y);
             const sc_consumed = app_state.shared.sc.onMotion(event.x, event.y);
             if (sc_consumed) app_state.shared.file_changed = true;
@@ -1417,6 +1478,14 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                 const cpx = win.contentPx();
                 app_state.shared.sel_b = textHit(app_state, cpx.w, cpx.h, event.x, event.y);
                 app_state.shared.file_changed = true;
+            } else if (app_state.shared.is_text) {
+                const cpx = win.contentPx();
+                const new_hover = if (sc_consumed) null else mdLinkAtWindowLocked(app_state, cpx.w, cpx.h, event.x, event.y);
+                if (new_hover != app_state.shared.md_hover_link) {
+                    app_state.shared.md_hover_link = new_hover;
+                    if (new_hover != null) gui_state_mod.clearLinkMsgLocked(app_state);
+                    app_state.shared.file_changed = true;
+                }
             }
             app_state.shared.mutex.unlock(app_state.io);
             if (sc_consumed) {
@@ -1462,8 +1531,13 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             // coordinate stantie.
             app_state.shared.mutex.lockUncancelable(app_state.io);
             app_state.shared.sc.onLeave();
+            app_state.shared.mouse_x = -1;
+            app_state.shared.mouse_y = -1;
+            app_state.shared.md_hover_link = null;
             app_state.shared.file_changed = true;
             app_state.shared.mutex.unlock(app_state.io);
+            app_state.md_link_down_id = null;
+            app_state.md_link_dragged = false;
             app_state.last_x = -1;
             app_state.last_y = -1;
             return false;
@@ -1531,4 +1605,154 @@ fn buildSelectedText(state: *GuiAppState, gpa: std.mem.Allocator) ?[]u8 {
         if (row < b[0]) out.append(gpa, '\n') catch return null;
     }
     return out.toOwnedSlice(gpa) catch null;
+}
+
+// ── Link cliccabili nei Markdown (#76) ───────────────────────────────────────
+
+/// Indice del link Markdown sotto le coordinate finestra `(mx, my)`, rispettando
+/// la precedenza di overlay, barra di ricerca, popup, stampa e scrollbar.
+/// Da chiamare con `state.shared.mutex` acquisito.
+fn mdLinkAtWindowLocked(state: *GuiAppState, W: u32, H: u32, mx: f32, my: f32) ?u32 {
+    const sh = &state.shared;
+    if (!sh.is_text or sh.loading) return null;
+    if (mx < 0 or my < 0) return null;
+    if (sh.fx.isActive() or sh.yt.isActive() or sh.help or sh.info or sh.print.phase != .none) return null;
+    if (sh.search.open and sh.search.last_rect.hit(mx, my)) return null;
+    if (print_mod.buttonHit(mx, my)) return null;
+    if (sh.sc.dragging != null or sh.sc.over_bar[0] or sh.sc.over_bar[1]) return null;
+    const doc = if (sh.text_doc) |*d| d else return null;
+    if (doc.md == null) return null;
+    const geom = compose.textBlitGeom(W, H, sh.static_w, sh.static_h, sh.scroll_y, sh.scroll_x, sh.text_layout_w, sh.text_center_min_w);
+    const dx: f32 = @as(f32, @floatFromInt(geom.x_dst)) - @as(f32, @floatFromInt(geom.x_src));
+    const oy: f32 = @floatFromInt(geom.off_y);
+    return text_render.mdLinkAt(doc, mx - dx, my + oy);
+}
+
+fn openBrowserWorker(gpa: std.mem.Allocator, url: []u8) void {
+    defer gpa.free(url);
+    // Doppia guardia: a `openBrowser` (ShellExecute su Windows) non deve mai
+    // arrivare nulla che non sia http, https o mailto.
+    if (!md_link.isAllowedExternal(url)) return;
+    _ = crash_report.openBrowser(gpa, url);
+}
+
+/// Esegue l'azione associata a un link Markdown cliccato (FUORI da `shared.mutex`).
+fn activateMdLink(state: *GuiAppState, raw_url: []const u8, cur_path: []const u8, scroll_y: f32, scroll_x: f32, vp_h: u32) void {
+    switch (md_link.classify(raw_url)) {
+        .external => |ext_url| {
+            const dup = state.gpa.dupe(u8, ext_url) catch return;
+            const t = std.Thread.spawn(.{}, openBrowserWorker, .{ state.gpa, dup }) catch {
+                state.gpa.free(dup);
+                return;
+            };
+            t.detach();
+        },
+        .blocked => |reason| {
+            state.shared.mutex.lockUncancelable(state.io);
+            gui_state_mod.setLinkMsgLocked(state, reason.message());
+            state.shared.mutex.unlock(state.io);
+        },
+        .anchor => |raw_frag| {
+            const norm = md_link.normalizeAnchorAlloc(state.gpa, raw_frag) catch return;
+            defer state.gpa.free(norm);
+            state.shared.mutex.lockUncancelable(state.io);
+            defer state.shared.mutex.unlock(state.io);
+            const doc = if (state.shared.text_doc) |*d| d else return;
+            const mdv = if (doc.md) |*m| m else return;
+            if (md_layout.findAnchorY(&mdv.doc, norm)) |ay| {
+                gui_state_mod.pushLinkHistoryLocked(state, cur_path, scroll_y, scroll_x);
+                const max_y = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(vp_h)));
+                state.shared.sc.offset[1] = std.math.clamp(@max(0.0, ay - 16.0), 0.0, max_y);
+                state.shared.sc.vel[1] = 0;
+                state.shared.sc.unprocessed[1] = 0;
+                state.shared.file_changed = true;
+            } else {
+                gui_state_mod.setLinkMsgLocked(state, "Sezione non trovata");
+            }
+        },
+        .local => |raw_local| {
+            if (gui_state_mod.isInsideArchive(cur_path)) {
+                state.shared.mutex.lockUncancelable(state.io);
+                gui_state_mod.setLinkMsgLocked(state, "Link locali non supportati dentro un archivio");
+                state.shared.mutex.unlock(state.io);
+                return;
+            }
+            const base_dir = std.fs.path.dirname(cur_path) orelse ".";
+            var target = md_link.resolveLocalTarget(state.io, state.gpa, base_dir, raw_local) catch {
+                state.shared.mutex.lockUncancelable(state.io);
+                gui_state_mod.setLinkMsgLocked(state, "Impossibile risolvere il percorso");
+                state.shared.mutex.unlock(state.io);
+                return;
+            };
+            defer target.deinit(state.gpa);
+            switch (target) {
+                .missing => {
+                    state.shared.mutex.lockUncancelable(state.io);
+                    gui_state_mod.setLinkMsgLocked(state, "File non trovato");
+                    state.shared.mutex.unlock(state.io);
+                },
+                .dir => |dir_path| {
+                    if (!file_explorer.openDir(state, dir_path)) {
+                        state.shared.mutex.lockUncancelable(state.io);
+                        gui_state_mod.setLinkMsgLocked(state, "Cartella non accessibile");
+                        state.shared.mutex.unlock(state.io);
+                    }
+                },
+                .file => |f| {
+                    state.shared.mutex.lockUncancelable(state.io);
+                    gui_state_mod.pushLinkHistoryLocked(state, cur_path, scroll_y, scroll_x);
+                    gui_state_mod.clearPendingLinkNavLocked(state);
+                    if (f.anchor) |anc| {
+                        const a_dup = state.gpa.dupe(u8, anc) catch null;
+                        const p_dup = if (a_dup != null) (state.gpa.dupe(u8, f.path) catch null) else null;
+                        if (a_dup != null and p_dup != null) {
+                            state.shared.pending_md_anchor = a_dup;
+                            state.shared.pending_md_anchor_path = p_dup;
+                        } else {
+                            if (a_dup) |a| state.gpa.free(a);
+                            if (p_dup) |p| state.gpa.free(p);
+                        }
+                    }
+                    state.shared.mutex.unlock(state.io);
+                    nav.postLoad(state, f.path);
+                },
+            }
+        },
+    }
+}
+
+/// Tasto `Backspace`: torna al documento (e alla stessa altezza di scorrimento)
+/// da cui si era seguito un link Markdown (anche `#sezione`). No-op a cronologia
+/// vuota o con un popup aperto.
+fn navigateLinkBack(state: *GuiAppState) void {
+    var load_path: ?[]u8 = null;
+    {
+        state.shared.mutex.lockUncancelable(state.io);
+        defer state.shared.mutex.unlock(state.io);
+        if (state.shared.help or state.shared.info or state.shared.print.phase != .none or state.shared.loading) return;
+        const entry = gui_state_mod.popLinkHistoryLocked(state) orelse return;
+        if (std.mem.eql(u8, entry.path, state.shared.current_file_path)) {
+            // Stesso documento (salto precedente a `#sezione`): ripristino immediato.
+            state.shared.sc.offset[1] = @max(0.0, entry.scroll_y);
+            state.shared.sc.offset[0] = @max(0.0, entry.scroll_x);
+            state.shared.sc.vel = .{ 0, 0 };
+            state.shared.sc.unprocessed = .{ 0, 0 };
+            state.shared.file_changed = true;
+            state.gpa.free(entry.path);
+            return;
+        }
+        gui_state_mod.clearPendingLinkNavLocked(state);
+        if (state.gpa.dupe(u8, entry.path)) |p_copy| {
+            state.shared.pending_restore_scroll = .{
+                .path = p_copy,
+                .y = entry.scroll_y,
+                .x = entry.scroll_x,
+            };
+        } else |_| {}
+        load_path = entry.path;
+    }
+    if (load_path) |p| {
+        defer state.gpa.free(p);
+        nav.postLoad(state, p);
+    }
 }

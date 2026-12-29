@@ -12,6 +12,7 @@ const decoder_mod = @import("decoder.zig");
 const scheduler = @import("scheduler.zig");
 const text_render = @import("text_render.zig");
 const md_layout = @import("md_layout.zig");
+const md_link = @import("md_link.zig");
 // The native video player (libav container/decoding + overlay controls) lives in its own
 // module, imported as `videomod` (the local name `vid` is taken by a VideoState pointer in
 // the input handler). It owns the conditional libav import; gui.zig calls into it only
@@ -168,6 +169,7 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32) std.ArrayList(
     state.shared.text_layout_w = width;
     state.shared.text_center_min_w = new_doc.?.center_min_w;
     state.shared.text_doc = new_doc;
+    state.shared.md_hover_link = null;
     state.gpa.free(state.shared.tab_bar.rgba);
     state.shared.tab_bar = tb_local;
     // Dopo zoom o ridimensionamento, mantieni in vista il match attivo.
@@ -558,6 +560,80 @@ fn ensureFramebuffer(gpa: std.mem.Allocator, composited_rgba: *[]align(4) u8, cu
     return true;
 }
 
+/// Ricalcola l'indice del link Markdown sotto il puntatore rispetto al layout e
+/// allo scorrimento correnti (mai puntatori al `Doc` precedente). Con `shared.mutex`.
+/// Ritorna true se il link evidenziato è cambiato.
+fn recomputeMdHoverLocked(state: *GuiAppState, W: u32, H: u32) bool {
+    const sh = &state.shared;
+    const old = sh.md_hover_link;
+    const new: ?u32 = blk: {
+        if (!sh.is_text or sh.loading or sh.sel_selecting) break :blk null;
+        if (sh.mouse_x < 0 or sh.mouse_y < 0) break :blk null;
+        if (sh.fx.isActive() or sh.yt.isActive() or sh.help or sh.info or sh.print.phase != .none) break :blk null;
+        if (sh.search.open and sh.search.last_rect.hit(sh.mouse_x, sh.mouse_y)) break :blk null;
+        if (print_mod.buttonHit(sh.mouse_x, sh.mouse_y)) break :blk null;
+        if (sh.sc.dragging != null or sh.sc.over_bar[0] or sh.sc.over_bar[1]) break :blk null;
+        const doc = if (sh.text_doc) |*d| d else break :blk null;
+        if (doc.md == null) break :blk null;
+        const geom = compose.textBlitGeom(W, H, sh.static_w, sh.static_h, sh.scroll_y, sh.scroll_x, sh.text_layout_w, sh.text_center_min_w);
+        const dx: f32 = @as(f32, @floatFromInt(geom.x_dst)) - @as(f32, @floatFromInt(geom.x_src));
+        const oy: f32 = @floatFromInt(geom.off_y);
+        break :blk text_render.mdLinkAt(doc, sh.mouse_x - dx, sh.mouse_y + oy);
+    };
+    sh.md_hover_link = new;
+    return new != old;
+}
+
+/// Pillola compatta in basso a sinistra nello stile di `overlay_ui`: mostra il
+/// breve messaggio d'avviso (schema rifiutato, file mancante, ecc.) oppure la
+/// destinazione sanitizzata del link sotto il puntatore, troncata con ellissi.
+/// Con `shared.mutex` acquisito.
+fn drawLinkPillLocked(state: *GuiAppState, buf: []u8, W: u32, H: u32, small: *glyph.Raster) void {
+    if (W < 120 or H < 60) return;
+    const sh = &state.shared;
+    var disp_buf: [512]u8 = undefined;
+    var msg_txt: []const u8 = "";
+    var fg_rgb = overlay_ui.fg;
+    var alpha: f32 = 1.0;
+
+    if (sh.link_msg) |m| {
+        if (sh.link_msg_s > 0) {
+            msg_txt = md_link.sanitizeDisplayUrl(&disp_buf, m);
+            fg_rgb = overlay_ui.warn;
+            alpha = std.math.clamp(sh.link_msg_s / 0.5, 0.0, 1.0);
+        }
+    }
+    if (msg_txt.len == 0) {
+        const hover = sh.md_hover_link orelse return;
+        const doc = if (sh.text_doc) |*d| d else return;
+        const mdv = if (doc.md) |*m| m else return;
+        if (hover >= mdv.doc.links.len) return;
+        msg_txt = md_link.sanitizeDisplayUrl(&disp_buf, mdv.doc.links[hover].url);
+    }
+    if (msg_txt.len == 0) return;
+
+    const margin: i32 = 10;
+    const pad_x: i32 = 10;
+    const pad_y: i32 = 5;
+    const lh = overlay_ui.Fonts.lineH(small);
+    const pill_h = lh + pad_y * 2;
+    const max_pill_w = @min(@as(i32, @intCast(W)) - margin * 2, 680);
+    if (max_pill_w <= pad_x * 2 + 12) return;
+    const max_text_w = max_pill_w - pad_x * 2;
+    const tw = @min(overlay_ui.measure(small, .regular, msg_txt), max_text_w);
+    const pill_w = @min(max_pill_w, tw + pad_x * 2);
+    const px: i32 = margin;
+    const py: i32 = @as(i32, @intCast(H)) - margin - pill_h;
+    if (py < 0) return;
+
+    const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
+    var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
+    canvas.fillRoundedRect(@floatFromInt(px - 1), @floatFromInt(py - 1), @floatFromInt(pill_w + 2), @floatFromInt(pill_h + 2), 8.0, paint.Color.rgba(255, 255, 255, 0.14 * alpha));
+    canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pill_w), @floatFromInt(pill_h), 7.0, paint.Color.rgba(15, 17, 25, 0.94 * alpha));
+    const base = py + pad_y + small.ascent;
+    _ = overlay_ui.text(buf, W, H, small, px + pad_x, base, msg_txt, fg_rgb, .{ .max_w = max_text_w, .alpha = alpha });
+}
+
 /// Disegna gli overlay comuni (esploratore file, ricerca YouTube e popup) sopra
 /// il frame `W × H`. Con `shared.mutex` acquisito.
 fn drawOverlaysLocked(
@@ -577,6 +653,11 @@ fn drawOverlaysLocked(
         // Barra di ricerca, overlay o popup coprono l'etichetta in alto a destra:
         // l'area cliccabile dell'icona di stampa non deve restare attiva sotto.
         print_mod.button.store(0, .monotonic);
+    }
+    if (!state.shared.fx.isActive() and !state.shared.yt.isActive() and
+        !(draw_popups and (state.shared.help or state.shared.info or state.shared.print.phase != .none)))
+    {
+        if (ui_small.*) |*sm| drawLinkPillLocked(state, buf, W, H, sm);
     }
     if (state.shared.search.open and !state.shared.fx.isActive() and !state.shared.yt.isActive()) {
         if (uiFonts(ui_body, ui_small)) |f| search_bar.draw(buf, W, H, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
@@ -1023,6 +1104,17 @@ fn renderWorker(
             need_render = true;
             text_animating = true;
         }
+        // Temporizzatore del breve messaggio di stato dei link Markdown (fade-out).
+        if (state.shared.link_msg != null) {
+            state.shared.link_msg_s -= frame_dt;
+            if (state.shared.link_msg_s <= 0) {
+                gui_state_mod.clearLinkMsgLocked(state);
+                need_render = true;
+            } else if (state.shared.link_msg_s < 0.5) {
+                need_render = true;
+                text_animating = true;
+            }
+        }
         // Eventuali `Decoded` ritirati da liberare DOPO l'unlock di `shared.mutex`.
         var retired_to_free: std.ArrayList(decoder_mod.Decoded) = .empty;
         // Se il solo motivo del ridisegno è la dissolvenza dell'etichetta nome-file,
@@ -1118,6 +1210,52 @@ fn renderWorker(
                 need_render = true;
                 non_label_render = true;
             }
+            // Ripristino posizione di scorrimento dopo Backspace su altro file.
+            if (!state.shared.loading) {
+                if (state.shared.pending_restore_scroll) |pr| {
+                    if (std.mem.eql(u8, pr.path, state.shared.current_file_path)) {
+                        const max_y = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
+                        const max_x = @max(0.0, @as(f32, @floatFromInt(sc_content_w)) - @as(f32, @floatFromInt(cur_w)));
+                        state.shared.sc.offset[1] = std.math.clamp(pr.y, 0.0, max_y);
+                        state.shared.sc.offset[0] = std.math.clamp(pr.x, 0.0, max_x);
+                        state.shared.sc.vel = .{ 0, 0 };
+                        state.shared.sc.unprocessed = .{ 0, 0 };
+                        need_render = true;
+                        non_label_render = true;
+                    }
+                    state.gpa.free(pr.path);
+                    state.shared.pending_restore_scroll = null;
+                }
+                // Ancora `#sezione` pendente dopo apertura di `altro.md#sezione`.
+                if (state.shared.pending_md_anchor) |raw_anc| {
+                    const path_ok = if (state.shared.pending_md_anchor_path) |ap|
+                        std.mem.eql(u8, ap, state.shared.current_file_path)
+                    else
+                        false;
+                    if (path_ok) {
+                        if (state.shared.text_doc) |*doc| {
+                            if (doc.md) |*mdv| {
+                                if (md_link.normalizeAnchorAlloc(state.gpa, raw_anc)) |norm| {
+                                    defer state.gpa.free(norm);
+                                    if (md_layout.findAnchorY(&mdv.doc, norm)) |ay| {
+                                        const max_y = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
+                                        state.shared.sc.offset[1] = std.math.clamp(@max(0.0, ay - 16.0), 0.0, max_y);
+                                        state.shared.sc.vel[1] = 0;
+                                        state.shared.sc.unprocessed[1] = 0;
+                                    } else {
+                                        gui_state_mod.setLinkMsgLocked(state, "Sezione non trovata");
+                                    }
+                                } else |_| {}
+                                gui_state_mod.clearPendingLinkNavLocked(state);
+                                need_render = true;
+                                non_label_render = true;
+                            }
+                        }
+                    } else {
+                        gui_state_mod.clearPendingLinkNavLocked(state);
+                    }
+                }
+            }
             if (state.shared.sc.tick(frame_dt)) {
                 need_render = true;
                 non_label_render = true;
@@ -1126,6 +1264,12 @@ fn renderWorker(
             }
             state.shared.scroll_y = state.shared.sc.scrollY();
             state.shared.scroll_x = state.shared.sc.scrollX();
+            if (recomputeMdHoverLocked(state, cur_w, cur_h)) {
+                need_render = true;
+                non_label_render = true;
+            }
+        } else if (state.shared.md_hover_link != null) {
+            state.shared.md_hover_link = null;
         }
 
         var frame_dirty: ?zrame.Rect = null;
@@ -1201,6 +1345,9 @@ fn renderWorker(
                         text_render.paintMdViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst) catch |e| {
                             std.debug.print("[gui] paintMdViewport fallito: {s}\n", .{@errorName(e)});
                         };
+                        if (state.shared.md_hover_link) |hlink| {
+                            text_render.drawMdLinkHover(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, hlink);
+                        }
                     } else {
                         text_render.paintDocViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst) catch |e| {
                             std.debug.print("[gui] paintDocViewport fallito: {s}\n", .{@errorName(e)});
@@ -1747,6 +1894,7 @@ pub fn main(init: std.process.Init) !void {
     defer gui_state.shared.decoded.deinit(gpa);
     defer gui_state_mod.freeRetiredDecoded(gpa, &gui_state.shared.decoded_retired);
     defer search_bar.deinit(&gui_state);
+    defer gui_state_mod.deinitLinkState(&gui_state);
     defer gpa.free(gui_state.shared.tab_bar.rgba);
     defer if (gui_state.shared.stage_opt) |*s| s.buffer.deinit(gpa);
 

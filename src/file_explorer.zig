@@ -257,6 +257,12 @@ fn enterDir(state: *GuiAppState, dir_path: []const u8) bool {
     return true;
 }
 
+/// Apre l'esploratore interno direttamente su `dir_path` (usato dai link
+/// Markdown verso una cartella). Ritorna false se la cartella non è apribile.
+pub fn openDir(state: *GuiAppState, dir_path: []const u8) bool {
+    return enterDir(state, dir_path);
+}
+
 /// Apre l'esploratore sulla cartella del file corrente, con fallback su $HOME
 /// e infine sulla cwd (il "file corrente" può essere un titolo YouTube).
 fn openExplorerFrom(state: *GuiAppState, cur_path: []const u8) void {
