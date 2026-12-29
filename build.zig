@@ -728,9 +728,9 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
     {
-        // La serializzazione D-Bus del dialogo di stampa (portale, Linux).
+        // Client D-Bus condiviso (stampa via portale, FileManager1, tema sistema).
         const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/portal_print.zig"),
+            .root_source_file = b.path("src/dbus.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
