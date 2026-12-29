@@ -664,7 +664,7 @@ fn drawOverlaysLocked(
     }
     if (state.shared.search.open and !state.shared.fx.isActive() and !state.shared.yt.isActive()) {
         if (uiFonts(ui_body, ui_small)) |f| search_bar.draw(buf, W, H, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0, win_fullscreen);
-        if (state.shared.search.searching) spin_frame.* +%= 1;
+        if (state.shared.search.searching or state.shared.search.pending_restart) spin_frame.* +%= 1;
     }
     if (state.shared.fx.isActive()) {
         if (uiFonts(ui_body, ui_small)) |f| file_explorer.drawOverlay(buf, W, H, scale, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
@@ -1108,7 +1108,7 @@ fn renderWorker(
             need_render = true;
             text_animating = true;
         }
-        if (state.shared.search.open and state.shared.search.searching) {
+        if (state.shared.search.open and (state.shared.search.searching or state.shared.search.pending_restart)) {
             need_render = true;
             text_animating = true;
         }
@@ -1440,7 +1440,7 @@ fn renderWorker(
                     // Catena mip nell'orientamento nativo (nessun rebuild su rotazione o cambio sfondo).
                     state.shared.mips.ensure(state.gpa, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.static_serial, state.shared.static_has_alpha);
                     compose.composeFrame(composited_rgba.*, cur_w, cur_h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, &state.shared.mips, state.shared.static_has_alpha, state.shared.alpha_bg);
-                    if (state.shared.search.open and state.shared.search.results == .pdf and state.shared.search.results.pdf.len > 0) {
+                    if (state.shared.search.open and state.shared.search.results == .pdf and state.shared.search.results.pdf.matches.len > 0) {
                         const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(state.shared.current_file_path).pageNumber());
                         const act_idx: ?usize = if (state.shared.search.active_valid) state.shared.search.active else null;
                         text_render.drawPdfMatches(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, cur_page, state.shared.search.results.pdf, act_idx);

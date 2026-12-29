@@ -845,7 +845,9 @@ pub fn pluginError(allocator: std.mem.Allocator, comptime fmt: []const u8, args:
 ///     `Slice4C`) con campo esplicito `has_alpha: bool`.
 /// v9: aggiunto l'export opzionale `zuer_pdf_search_page` (`PdfSearchPageFn`,
 ///     `PdfSearchRect`, `PdfSearchResultC`) per la ricerca testuale nei PDF (#70).
-pub const abi_contract: u32 = 9;
+/// v10: aggiunto `match_id: u32` in `PdfSearchRect` per raggruppare i rettangoli
+///      di una stessa occorrenza multi-riga (PDFium) in un solo risultato logico.
+pub const abi_contract: u32 = 10;
 
 /// Versione effettiva confrontata al caricamento: `abi_contract` + versione di
 /// Zig + layout dei tipi std che attraversano il confine (`io_ptr` e
@@ -942,11 +944,15 @@ pub const ReleaseCacheFn = *const fn (wait: bool) callconv(.c) void;
 /// Rettangolo di una corrispondenza di ricerca su una pagina PDF, normalizzato
 /// in `[0, 1]`, origine in alto a sinistra, già nell'orientamento della pagina
 /// renderizzata (`/Rotate` e `CropBox` già applicati).
+/// `match_id` identifica l'occorrenza logica nella pagina: più rettangoli con lo
+/// stesso `match_id` (es. risultato PDFium spezzato su più righe) contano come
+/// un solo risultato e vengono evidenziati tutti insieme.
 pub const PdfSearchRect = extern struct {
     x0: f32,
     y0: f32,
     x1: f32,
     y1: f32,
+    match_id: u32 = 0,
 };
 
 /// Esito lato Zig di `pluginPdfSearchPage` e `decoder.searchPdfPage`:

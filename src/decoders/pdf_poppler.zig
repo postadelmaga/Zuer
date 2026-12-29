@@ -352,11 +352,15 @@ pub fn searchPage(
     var out: std.ArrayList(SearchRect) = .empty;
     errdefer out.deinit(gpa);
     var cur: ?*GList = head;
+    var match_id: u32 = 0;
     while (cur) |node| : (cur = node.next) {
         const raw = node.data orelse continue;
         const r: *const PopplerRectangle = @ptrCast(@alignCast(raw));
         if (normalizePopplerRect(r.x1, r.y1, r.x2, r.y2, pw, ph)) |nr| {
-            try out.append(gpa, nr);
+            var item = nr;
+            item.match_id = match_id;
+            match_id += 1;
+            try out.append(gpa, item);
         }
     }
     return out.toOwnedSlice(gpa);

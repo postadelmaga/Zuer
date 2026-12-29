@@ -2589,8 +2589,8 @@ pub fn firstVisibleMatchIndex(dl: *const DocLayout, results: doc_search.Results,
 }
 
 /// Evidenzia i match di ricerca PDF sulla pagina `page` (1-based) proiettando
-/// ciascun rettangolo normalizzato nello spazio finestra con `rotation`, `zoom`
-/// e `pan_x/pan_y` identici a `compose.composeFrame`.
+/// tutti i rettangoli normalizzati di ciascun match nello spazio finestra con
+/// `rotation`, `zoom` e `pan_x/pan_y` identici a `compose.composeFrame`.
 pub fn drawPdfMatches(
     buf: []u8,
     W: u32,
@@ -2602,21 +2602,25 @@ pub fn drawPdfMatches(
     pan_x: f32,
     pan_y: f32,
     page: u32,
-    matches: []const doc_search.PdfMatch,
+    pdf: doc_search.PdfResults,
     active_idx: ?usize,
 ) void {
-    if (matches.len == 0 or W == 0 or H == 0 or src_w == 0 or src_h == 0) return;
+    if (pdf.matches.len == 0 or W == 0 or H == 0 or src_w == 0 or src_h == 0) return;
     const Wi: i32 = @intCast(W);
     const Hi: i32 = @intCast(H);
-    for (matches, 0..) |m, mi| {
+    for (pdf.matches, 0..) |m, mi| {
         if (m.page != page) continue;
-        const sr = doc_search.pdfRectToScreen(m, W, H, src_w, src_h, rotation, zoom, pan_x, pan_y) orelse continue;
-        const x0: i32 = @intFromFloat(@floor(sr.x0));
-        const y0: i32 = @intFromFloat(@floor(sr.y0));
-        const x1: i32 = @intFromFloat(@ceil(sr.x1));
-        const y1: i32 = @intFromFloat(@ceil(sr.y1));
+        const start: usize = m.rect_start;
+        const end: usize = @min(start + m.rect_len, pdf.rects.len);
         const is_active = if (active_idx) |ai| ai == mi else false;
-        blendMatchRect(buf, W, H, x0, y0, x1, y1, 0, Wi, 0, Hi, is_active);
+        for (pdf.rects[start..end]) |r| {
+            const sr = doc_search.pdfRectToScreen(r, W, H, src_w, src_h, rotation, zoom, pan_x, pan_y) orelse continue;
+            const x0: i32 = @intFromFloat(@floor(sr.x0));
+            const y0: i32 = @intFromFloat(@floor(sr.y0));
+            const x1: i32 = @intFromFloat(@ceil(sr.x1));
+            const y1: i32 = @intFromFloat(@ceil(sr.y1));
+            blendMatchRect(buf, W, H, x0, y0, x1, y1, 0, Wi, 0, Hi, is_active);
+        }
     }
 }
 

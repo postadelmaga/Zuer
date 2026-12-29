@@ -185,6 +185,40 @@ pub fn postLoadWithPending(state: *GuiAppState, new_path: []const u8, pending_in
     enqueueLoadWithPending(state, new_path, pending_in);
 }
 
+/// Legge la generazione corrente di navigazione (ordine dei lock `shared` → `nav`).
+/// Con `shared.mutex` acquisito.
+pub fn currentGenLocked(state: *GuiAppState) u32 {
+    state.nav.mutex.lockUncancelable(state.io);
+    defer state.nav.mutex.unlock(state.io);
+    return state.nav.gen;
+}
+
+/// Accoda il decode di `new_path` al loader thread SOLO se `state.nav.gen`
+/// coincide ancora con `expected_gen`, verificandolo nella stessa sezione
+/// critica che accoda la richiesta: impedisce a un salto automatico (es. worker
+/// di ricerca PDF) di superare una navigazione dell'utente più recente.
+pub fn enqueueLoadIfGen(state: *GuiAppState, new_path: []const u8, expected_gen: u32) bool {
+    const req = state.gpa.dupe(u8, new_path) catch return false;
+    state.shared.mutex.lockUncancelable(state.io);
+    state.nav.mutex.lockUncancelable(state.io);
+    if (state.nav.gen != expected_gen) {
+        state.nav.mutex.unlock(state.io);
+        state.shared.mutex.unlock(state.io);
+        state.gpa.free(req);
+        return false;
+    }
+    if (state.nav.req) |old| state.gpa.free(old);
+    state.nav.req = req;
+    state.nav.gen +%= 1;
+    state.nav.mutex.unlock(state.io);
+    state.shared.pending_post_load.clear(state.gpa);
+    state.shared.loading = true;
+    state.shared.file_changed = true;
+    state.shared.mutex.unlock(state.io);
+    state.nav.cond.signal(state.io);
+    return true;
+}
+
 /// Accoda il decode di `new_path` al loader thread, SENZA passare dalla cache
 /// di prefetch: nessun `applyDecoded` sul thread chiamante, quindi va bene
 /// anche dal render worker (ricarica dopo un device Vulkan perso).
@@ -1050,7 +1084,9 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
     switch (keep_search) {
         .reset_and_restart => search_bar.startSearchLocked(state, .from_viewport),
         .preserve => {
-            if (state.shared.search.pdf_waiting_full and state.shared.decoded == .image and state.shared.decoded.image.total_pages > 0) {
+            if ((state.shared.search.pending_restart or state.shared.search.pdf_waiting_full) and
+                state.shared.decoded == .image and state.shared.decoded.image.total_pages > 0)
+            {
                 search_bar.startSearchLocked(state, .from_viewport);
             } else if (state.shared.search.active_valid) {
                 state.shared.search.scroll_pending = true;
@@ -1093,6 +1129,7 @@ fn applyDecodedWithPending(state: *GuiAppState, new_decoded: decoder_mod.Decoded
             state.shared.pending_post_load.clear(state.gpa);
             state.shared.loading = false;
             state.shared.file_changed = true;
+            search_bar.onLoadClearedLocked(state);
         }
         state.shared.mutex.unlock(state.io);
         return e;

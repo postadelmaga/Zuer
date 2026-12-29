@@ -361,12 +361,14 @@ pub fn searchPage(
     errdefer out.deinit(gpa);
     const dev_scale: c_int = 10_000;
     const inv_scale: f32 = 1.0 / @as(f32, @floatFromInt(dev_scale));
+    var match_id: u32 = 0;
     while (sa.FPDFText_FindNext(sch) != 0) {
         const idx = sa.FPDFText_GetSchResultIndex(sch);
         const cnt = sa.FPDFText_GetSchCount(sch);
         if (cnt <= 0) continue;
         const n_rects = sa.FPDFText_CountRects(tp, idx, cnt);
         if (n_rects <= 0) continue;
+        var added_any = false;
         var ri: c_int = 0;
         while (ri < n_rects) : (ri += 1) {
             var left: f64 = 0;
@@ -385,8 +387,10 @@ pub fn searchPage(
             const y0 = std.math.clamp(@as(f32, @floatFromInt(@min(dy0, dy1))) * inv_scale, 0.0, 1.0);
             const y1 = std.math.clamp(@as(f32, @floatFromInt(@max(dy0, dy1))) * inv_scale, 0.0, 1.0);
             if (x1 <= x0 or y1 <= y0) continue;
-            try out.append(gpa, .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1 });
+            try out.append(gpa, .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1, .match_id = match_id });
+            added_any = true;
         }
+        if (added_any) match_id += 1;
     }
     return out.toOwnedSlice(gpa);
 }

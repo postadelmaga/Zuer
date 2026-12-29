@@ -51,28 +51,39 @@ pub const TableMatch = struct {
     byte_end: u32,
 };
 
-/// Match in una pagina PDF (`page` 1-based): rettangolo normalizzato in `[0, 1]`,
-/// origine in alto a sinistra, già nell'orientamento della pagina renderizzata
-/// (`/Rotate` e `CropBox` già applicati dal backend).
-pub const PdfMatch = struct {
-    page: u32,
+/// Singolo rettangolo normalizzato in `[0, 1]` (origine in alto a sinistra, già
+/// nell'orientamento della pagina PDF renderizzata).
+pub const PdfRect = struct {
     x0: f32,
     y0: f32,
     x1: f32,
     y1: f32,
 };
 
+/// Un'occorrenza logica in una pagina PDF (`page` 1-based): può coprire uno o
+/// più rettangoli contigui in `PdfResults.rects` (es. risultato PDFium spezzato
+/// su più righe), contati come 1 solo risultato ed evidenziati insieme.
+pub const PdfMatch = struct {
+    page: u32,
+    rect_start: u32,
+    rect_len: u32,
+};
+
+/// Vista sui risultati PDF: occorrenze logiche + pool di rettangoli normalizzati.
+pub const PdfResults = struct {
+    matches: []PdfMatch = &.{},
+    rects: []PdfRect = &.{},
+};
+
 /// Risultato di una ricerca (posseduto dal chiamante: liberare con `deinit`).
-/// Nota: per `.pdf` lo slice può essere una vista dentro un buffer gestito da
-/// `search_bar.State` (`pdf_buf`), quindi `deinit` libera solo le varianti
-/// possedute direttamente; i test che allocano `.pdf` a mano lo liberano con
-/// `gpa.free`.
+/// Nota: per `.pdf` le slice sono viste sui buffer dinamici gestiti da
+/// `search_bar.State` (`pdf_buf` e `pdf_rects`), che li libera direttamente.
 pub const Results = union(enum) {
     none,
     text: []TextMatch,
     markdown: []MdMatch,
     table: []TableMatch,
-    pdf: []PdfMatch,
+    pdf: PdfResults,
 
     pub fn len(self: Results) usize {
         return switch (self) {
@@ -80,7 +91,7 @@ pub const Results = union(enum) {
             .text => |s| s.len,
             .markdown => |s| s.len,
             .table => |s| s.len,
-            .pdf => |s| s.len,
+            .pdf => |p| p.matches.len,
         };
     }
 
@@ -90,7 +101,10 @@ pub const Results = union(enum) {
             .text => |s| gpa.free(s),
             .markdown => |s| gpa.free(s),
             .table => |s| gpa.free(s),
-            .pdf => |s| gpa.free(s),
+            .pdf => |p| {
+                gpa.free(p.matches);
+                gpa.free(p.rects);
+            },
         }
         self.* = .none;
     }
@@ -1267,12 +1281,43 @@ pub fn pdfPageOrder(start_page: u32, total_pages: u32, step_idx: u32) u32 {
     return ((base + step_idx) % total_pages) + 1;
 }
 
-/// Proietta un `PdfMatch` (normalizzato `[0, 1]`, origine in alto a sinistra
+/// Accoda in `matches_buf` e `rects_buf` i rettangoli restituiti dal plugin per
+/// una pagina PDF, raggruppando rettangoli contigui con lo stesso `match_id` in
+/// un SOLO `PdfMatch` (così un risultato PDFium spezzato su più righe conta come
+/// 1 solo risultato ed è evidenziato per intero). Ritorna `true` se viene
+/// raggiunto il tetto `max_matches` sul numero di risultati logici.
+pub fn appendPdfPageRects(
+    gpa: std.mem.Allocator,
+    matches_buf: *std.ArrayList(PdfMatch),
+    rects_buf: *std.ArrayList(PdfRect),
+    page: u32,
+    page_rects: []const decoder_mod.PdfSearchRect,
+    max_matches: usize,
+) !bool {
+    var i: usize = 0;
+    while (i < page_rects.len) {
+        if (matches_buf.items.len >= max_matches) return true;
+        const gid = page_rects[i].match_id;
+        const r_start: u32 = @intCast(rects_buf.items.len);
+        var r_len: u32 = 0;
+        while (i < page_rects.len and page_rects[i].match_id == gid) : (i += 1) {
+            const r = page_rects[i];
+            try rects_buf.append(gpa, .{ .x0 = r.x0, .y0 = r.y0, .x1 = r.x1, .y1 = r.y1 });
+            r_len += 1;
+        }
+        if (r_len > 0) {
+            try matches_buf.append(gpa, .{ .page = page, .rect_start = r_start, .rect_len = r_len });
+        }
+    }
+    return false;
+}
+
+/// Proietta un `PdfRect` (normalizzato `[0, 1]`, origine in alto a sinistra
 /// nell'orientamento nativo della pagina PDF renderizzata) in coordinate
 /// finestra `W×H`, tenendo conto della rotazione utente (`rotation`: quarti di
 /// giro orari via tasto `r`), di `aspect_fit`, `zoom` e `pan_x/pan_y`.
 pub fn pdfRectToScreen(
-    m: PdfMatch,
+    r: PdfRect,
     W: u32,
     H: u32,
     src_w: u32,
@@ -1284,10 +1329,10 @@ pub fn pdfRectToScreen(
 ) ?ScreenRect {
     if (W == 0 or H == 0 or src_w == 0 or src_h == 0) return null;
     const rot_coords: [4]f32 = switch (rotation) {
-        0 => .{ m.x0, m.y0, m.x1, m.y1 },
-        1 => .{ 1.0 - m.y1, m.x0, 1.0 - m.y0, m.x1 },
-        2 => .{ 1.0 - m.x1, 1.0 - m.y1, 1.0 - m.x0, 1.0 - m.y0 },
-        3 => .{ m.y0, 1.0 - m.x1, m.y1, 1.0 - m.x0 },
+        0 => .{ r.x0, r.y0, r.x1, r.y1 },
+        1 => .{ 1.0 - r.y1, r.x0, 1.0 - r.y0, r.x1 },
+        2 => .{ 1.0 - r.x1, 1.0 - r.y1, 1.0 - r.x0, 1.0 - r.y0 },
+        3 => .{ r.y0, 1.0 - r.x1, r.y1, 1.0 - r.x0 },
     };
     const log_w = if (rotation == 1 or rotation == 3) src_h else src_w;
     const log_h = if (rotation == 1 or rotation == 3) src_w else src_h;
@@ -1305,6 +1350,38 @@ pub fn pdfRectToScreen(
     };
 }
 
+/// Rettangolo unione a schermo di tutti i rettangoli di un `PdfMatch` (usato per
+/// lo scorrimento verso il match attivo e per evitare che la barra lo copra).
+pub fn pdfMatchScreenRect(
+    m: PdfMatch,
+    rects: []const PdfRect,
+    W: u32,
+    H: u32,
+    src_w: u32,
+    src_h: u32,
+    rotation: u2,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+) ?ScreenRect {
+    const start: usize = m.rect_start;
+    const end: usize = @min(start + m.rect_len, rects.len);
+    if (start >= end) return null;
+    var acc: ?ScreenRect = null;
+    for (rects[start..end]) |r| {
+        const sr = pdfRectToScreen(r, W, H, src_w, src_h, rotation, zoom, pan_x, pan_y) orelse continue;
+        if (acc) |*a| {
+            a.x0 = @min(a.x0, sr.x0);
+            a.y0 = @min(a.y0, sr.y0);
+            a.x1 = @max(a.x1, sr.x1);
+            a.y1 = @max(a.y1, sr.y1);
+        } else {
+            acc = sr;
+        }
+    }
+    return acc;
+}
+
 test "pdfPageOrder: parte dalla pagina corrente e fa wrap alla 1" {
     try testing.expectEqual(@as(u32, 3), pdfPageOrder(3, 5, 0));
     try testing.expectEqual(@as(u32, 4), pdfPageOrder(3, 5, 1));
@@ -1313,9 +1390,41 @@ test "pdfPageOrder: parte dalla pagina corrente e fa wrap alla 1" {
     try testing.expectEqual(@as(u32, 2), pdfPageOrder(3, 5, 4));
 }
 
+test "appendPdfPageRects: un risultato PDFium multi-rettangolo conta come uno solo" {
+    const gpa = testing.allocator;
+    var matches: std.ArrayList(PdfMatch) = .empty;
+    defer matches.deinit(gpa);
+    var rects: std.ArrayList(PdfRect) = .empty;
+    defer rects.deinit(gpa);
+
+    const raw = [_]decoder_mod.PdfSearchRect{
+        // Match 0 spezzato su 2 righe (stesso match_id = 0)
+        .{ .x0 = 0.7, .y0 = 0.1, .x1 = 0.9, .y1 = 0.14, .match_id = 0 },
+        .{ .x0 = 0.1, .y0 = 0.15, .x1 = 0.3, .y1 = 0.19, .match_id = 0 },
+        // Match 1 singolo (match_id = 1)
+        .{ .x0 = 0.2, .y0 = 0.4, .x1 = 0.5, .y1 = 0.44, .match_id = 1 },
+    };
+    const capped = try appendPdfPageRects(gpa, &matches, &rects, 7, &raw, 100);
+    try testing.expect(!capped);
+    try testing.expectEqual(@as(usize, 2), matches.items.len);
+    try testing.expectEqual(@as(usize, 3), rects.items.len);
+    try testing.expectEqual(@as(u32, 7), matches.items[0].page);
+    try testing.expectEqual(@as(u32, 0), matches.items[0].rect_start);
+    try testing.expectEqual(@as(u32, 2), matches.items[0].rect_len);
+    try testing.expectEqual(@as(u32, 2), matches.items[1].rect_start);
+    try testing.expectEqual(@as(u32, 1), matches.items[1].rect_len);
+
+    // L'unione schermo del match 0 copre entrambi i rettangoli.
+    const u = pdfMatchScreenRect(matches.items[0], rects.items, 1000, 1000, 1000, 1000, 0, 1.0, 0, 0).?;
+    try testing.expectApproxEqAbs(@as(f32, 100), u.x0, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 900), u.x1, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 100), u.y0, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 190), u.y1, 0.5);
+}
+
 test "pdfRectToScreen: rotazioni 0/90/180/270, zoom e pan" {
     // Pagina 400x800 in finestra 800x800: fit = 400x800, fit_x = 200, fit_y = 0.
-    const m: PdfMatch = .{ .page = 1, .x0 = 0.1, .y0 = 0.2, .x1 = 0.3, .y1 = 0.25 };
+    const m: PdfRect = .{ .x0 = 0.1, .y0 = 0.2, .x1 = 0.3, .y1 = 0.25 };
     const r0 = pdfRectToScreen(m, 800, 800, 400, 800, 0, 1.0, 0, 0).?;
     try testing.expectApproxEqAbs(@as(f32, 240), r0.x0, 0.5);
     try testing.expectApproxEqAbs(@as(f32, 320), r0.x1, 0.5);
