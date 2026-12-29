@@ -109,18 +109,20 @@ pub fn runDetached(allocator: std.mem.Allocator, argv: []const []const u8, wait_
     return sub.runDetached(allocator, argv, wait_ms) catch false;
 }
 
+pub const FeedOutcome = enum { ok, not_found, failed };
+
 /// Lancia un programma, gli scrive `input` sullo stdin, chiude e aspetta che esca,
 /// tutto entro `deadline_ms`: alla scadenza il processo viene terminato. true se il
 /// programma è partito e ha ricevuto tutto l'input.
-///
-/// Per gli strumenti che prendono il dato e vanno sullo sfondo (`wl-copy`): di norma
-/// si staccano subito, ma su un compositor senza data-control possono restare in
-/// attesa del focus. La scrittura è non bloccante: uno strumento che non legge
-/// terrebbe altrimenti il chiamante fermo su una pipe piena, prima ancora di poterlo
-/// aspettare. Solo POSIX: su Windows gli appunti sono una chiamata di sistema.
 pub fn runFeed(allocator: std.mem.Allocator, argv: []const []const u8, input: []const u8, deadline_ms: u32) bool {
-    if (comptime builtin.os.tag == .windows or !spawn_available) return false;
-    return sub.runFeed(allocator, argv, input, deadline_ms) catch false;
+    return runFeedDetailed(allocator, argv, input, deadline_ms) == .ok;
+}
+
+/// Come `runFeed`, ma distingue il binario mancante (`not_found`: ENOENT / 127)
+/// da un errore del comando o timeout (`failed`).
+pub fn runFeedDetailed(allocator: std.mem.Allocator, argv: []const []const u8, input: []const u8, deadline_ms: u32) FeedOutcome {
+    if (comptime builtin.os.tag == .windows or !spawn_available) return .failed;
+    return sub.runFeed(allocator, argv, input, deadline_ms) catch .failed;
 }
 
 // ── Gruppi vivi ─────────────────────────────────────────────────────────────
@@ -659,8 +661,8 @@ const sub = switch (builtin.os.tag) {
         const F_GETFL: c_int = 3;
         const F_SETFL: c_int = 4;
 
-        fn runFeed(allocator: std.mem.Allocator, argv: []const []const u8, input: []const u8, deadline_ms: u32) !bool {
-            if (argv.len == 0) return false;
+        fn runFeed(allocator: std.mem.Allocator, argv: []const []const u8, input: []const u8, deadline_ms: u32) !FeedOutcome {
+            if (argv.len == 0) return .failed;
             var arena_state = std.heap.ArenaAllocator.init(allocator);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
@@ -671,7 +673,7 @@ const sub = switch (builtin.os.tag) {
             // erediterebbe l'estremo di scrittura e questo non vedrebbe mai la fine
             // del flusso. L'adddup2 azzera CLOEXEC sul solo fd duplicato.
             var fds: [2]c_int = undefined;
-            if (pipeCloexec(&fds) != 0) return false;
+            if (pipeCloexec(&fds) != 0) return .failed;
             const rfd = fds[0];
             const wfd = fds[1];
 
@@ -679,7 +681,7 @@ const sub = switch (builtin.os.tag) {
             if (posix_spawn_file_actions_init(&fa) != 0) {
                 _ = close(rfd);
                 _ = close(wfd);
-                return false;
+                return .failed;
             }
             defer _ = posix_spawn_file_actions_destroy(&fa);
             _ = posix_spawn_file_actions_adddup2(&fa, rfd, 0); // stdin del figlio ← pipe
@@ -690,7 +692,7 @@ const sub = switch (builtin.os.tag) {
             _ = close(rfd);
             if (rc != 0) {
                 _ = close(wfd);
-                return false;
+                return if (rc == 2) .not_found else .failed;
             }
 
             const deadline = nowMs() + deadline_ms;
@@ -716,14 +718,21 @@ const sub = switch (builtin.os.tag) {
             // Lo si raccoglie, ma non per sempre: oltre la scadenza viene terminato.
             var none: [1]PollFd = undefined;
             while (true) {
-                const w = waitpid(pid, null, WNOHANG);
-                if (w == pid or w < 0) return fed;
+                var status: c_int = 0;
+                const w = waitpid(pid, &status, WNOHANG);
+                if (w == pid) {
+                    const exited = (status & 0x7f) == 0;
+                    const code: u8 = if (exited) @intCast((status >> 8) & 0xff) else 1;
+                    if (exited and code == 127) return .not_found;
+                    return if (fed and exited and code == 0) .ok else .failed;
+                }
+                if (w < 0) return if (fed) .ok else .failed;
                 if (nowMs() >= deadline) break;
                 _ = poll(&none, 0, 10);
             }
             _ = kill(pid, 9);
             _ = waitpid(pid, null, 0);
-            return fed;
+            return if (fed) .ok else .failed;
         }
     },
 };

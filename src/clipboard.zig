@@ -45,8 +45,29 @@ fn copyThread(text: []u8) void {
 /// subprocess (everything but Windows): `pbpaste` on macOS, `wl-paste -n` elsewhere.
 pub const paste_argv: []const []const u8 = if (builtin.os.tag.isDarwin()) &.{"pbpaste"} else &.{ "wl-paste", "-n" };
 
+/// Esito della copia di un'immagine PNG negli appunti (#76).
+pub const ImageCopyOutcome = enum {
+    ok,
+    missing_wl_copy,
+    missing_xclip,
+    failed,
+};
+
+/// Copia un buffer PNG (e, su Windows, opzionalmente un buffer `CF_DIB`) negli
+/// appunti di sistema. Bloccante: chiamare da un thread di lavoro, mai dal
+/// thread finestra.
+/// - Linux Wayland: `wl-copy --type image/png`
+/// - Linux X11: `xclip -selection clipboard -t image/png -i`
+/// - macOS: `NSPasteboard` (`public.png`, via runtime Objective-C senza link)
+/// - Windows: formato registrato `"PNG"` + `CF_DIB`
+pub fn copyPng(png_bytes: []const u8, dib_bytes: ?[]const u8) ImageCopyOutcome {
+    if (png_bytes.len == 0) return .failed;
+    return impl.copyPng(png_bytes, dib_bytes);
+}
+
 /// Upper bound for the copy subprocess, write included.
 pub const copy_deadline_ms: i64 = 3000;
+pub const image_copy_deadline_ms: u32 = 10_000;
 
 /// Read text (UTF-8, caller frees) from the system clipboard. Windows only:
 /// on other OSes returns null and callers keep their own path (the GUI reads
@@ -63,12 +84,26 @@ const impl = switch (builtin.os.tag) {
         extern "user32" fn SetClipboardData(uFormat: u32, hMem: HANDLE) callconv(.winapi) HANDLE;
         extern "user32" fn GetClipboardData(uFormat: u32) callconv(.winapi) HANDLE;
         extern "user32" fn CloseClipboard() callconv(.winapi) i32;
+        extern "user32" fn RegisterClipboardFormatW(lpszFormat: [*:0]const u16) callconv(.winapi) u32;
         extern "kernel32" fn GlobalAlloc(uFlags: u32, dwBytes: usize) callconv(.winapi) HANDLE;
         extern "kernel32" fn GlobalLock(hMem: HANDLE) callconv(.winapi) ?*anyopaque;
         extern "kernel32" fn GlobalUnlock(hMem: HANDLE) callconv(.winapi) i32;
         extern "kernel32" fn GlobalFree(hMem: HANDLE) callconv(.winapi) HANDLE;
+        const CF_DIB: u32 = 8;
         const CF_UNICODETEXT: u32 = 13;
         const GMEM_MOVEABLE: u32 = 0x0002;
+
+        fn allocGlobalCopy(bytes: []const u8) HANDLE {
+            const h = GlobalAlloc(GMEM_MOVEABLE, bytes.len) orelse return null;
+            const dst = GlobalLock(h) orelse {
+                _ = GlobalFree(h);
+                return null;
+            };
+            const d: [*]u8 = @ptrCast(dst);
+            @memcpy(d[0..bytes.len], bytes);
+            _ = GlobalUnlock(h);
+            return h;
+        }
 
         fn copy(text: []const u8) void {
             const gpa = std.heap.page_allocator;
@@ -95,6 +130,33 @@ const impl = switch (builtin.os.tag) {
             if (SetClipboardData(CF_UNICODETEXT, h) == null) _ = GlobalFree(h);
         }
 
+        fn copyPng(png_bytes: []const u8, dib_bytes: ?[]const u8) ImageCopyOutcome {
+            const h_png = allocGlobalCopy(png_bytes) orelse return .failed;
+            const h_dib: HANDLE = if (dib_bytes) |d| allocGlobalCopy(d) else null;
+            if (OpenClipboard(null) == 0) {
+                _ = GlobalFree(h_png);
+                if (h_dib) |hd| _ = GlobalFree(hd);
+                return .failed;
+            }
+            defer _ = CloseClipboard();
+            _ = EmptyClipboard();
+            var any_ok = false;
+            const png_fmt = RegisterClipboardFormatW(std.unicode.utf8ToUtf16LeStringLiteral("PNG"));
+            if (png_fmt != 0 and SetClipboardData(png_fmt, h_png) != null) {
+                any_ok = true;
+            } else {
+                _ = GlobalFree(h_png);
+            }
+            if (h_dib) |hd| {
+                if (SetClipboardData(CF_DIB, hd) != null) {
+                    any_ok = true;
+                } else {
+                    _ = GlobalFree(hd);
+                }
+            }
+            return if (any_ok) .ok else .failed;
+        }
+
         fn pasteAlloc(gpa: std.mem.Allocator) ?[]u8 {
             if (OpenClipboard(null) == 0) return null;
             defer _ = CloseClipboard();
@@ -105,11 +167,69 @@ const impl = switch (builtin.os.tag) {
             return std.unicode.utf16LeToUtf8Alloc(gpa, std.mem.span(w)) catch null;
         }
     },
-    else => struct {
+    .macos => struct {
+        const id = ?*anyopaque;
+        const SEL = ?*anyopaque;
+        extern "c" fn objc_getClass(name: [*:0]const u8) id;
+        extern "c" fn sel_registerName(name: [*:0]const u8) SEL;
+        extern "c" fn objc_msgSend() void;
+
         fn copy(text: []const u8) void {
-            const tool: []const u8 = if (comptime builtin.os.tag.isDarwin()) "pbcopy" else "wl-copy";
-            // page_allocator: gira anche sul thread staccato di `copyAsync`.
-            _ = proc.runFeed(std.heap.page_allocator, &.{tool}, text, copy_deadline_ms);
+            _ = proc.runFeed(std.heap.page_allocator, &.{"pbcopy"}, text, copy_deadline_ms);
+        }
+
+        fn copyPng(png_bytes: []const u8, _: ?[]const u8) ImageCopyOutcome {
+            const send0: *const fn (id, SEL) callconv(.c) id = @ptrCast(&objc_msgSend);
+            const send1: *const fn (id, SEL, id) callconv(.c) id = @ptrCast(&objc_msgSend);
+            const sendStr: *const fn (id, SEL, [*:0]const u8) callconv(.c) id = @ptrCast(&objc_msgSend);
+            const sendBytes: *const fn (id, SEL, [*]const u8, usize) callconv(.c) id = @ptrCast(&objc_msgSend);
+            const sendSetData: *const fn (id, SEL, id, id) callconv(.c) bool = @ptrCast(&objc_msgSend);
+
+            const pool = send0(send0(objc_getClass("NSAutoreleasePool"), sel_registerName("alloc")), sel_registerName("init"));
+            defer _ = send0(pool, sel_registerName("drain"));
+
+            const pb_cls = objc_getClass("NSPasteboard") orelse return .failed;
+            const pb = send0(pb_cls, sel_registerName("generalPasteboard")) orelse return .failed;
+            _ = send0(pb, sel_registerName("clearContents"));
+            const data_cls = objc_getClass("NSData") orelse return .failed;
+            const ns_data = sendBytes(data_cls, sel_registerName("dataWithBytes:length:"), png_bytes.ptr, png_bytes.len) orelse return .failed;
+            const str_cls = objc_getClass("NSString") orelse return .failed;
+            const png_uti = sendStr(str_cls, sel_registerName("stringWithUTF8String:"), "public.png") orelse return .failed;
+            _ = send1;
+            return if (sendSetData(pb, sel_registerName("setData:forType:"), ns_data, png_uti)) .ok else .failed;
+        }
+
+        fn pasteAlloc(_: std.mem.Allocator) ?[]u8 {
+            return null;
+        }
+    },
+    else => struct {
+        extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+
+        fn copy(text: []const u8) void {
+            const tool: []const u8 = if (getenv("WAYLAND_DISPLAY") != null) "wl-copy" else if (getenv("DISPLAY") != null) "xclip" else "wl-copy";
+            if (std.mem.eql(u8, tool, "xclip")) {
+                _ = proc.runFeed(std.heap.page_allocator, &.{ "xclip", "-selection", "clipboard", "-i" }, text, copy_deadline_ms);
+            } else {
+                _ = proc.runFeed(std.heap.page_allocator, &.{"wl-copy"}, text, copy_deadline_ms);
+            }
+        }
+
+        fn copyPng(png_bytes: []const u8, _: ?[]const u8) ImageCopyOutcome {
+            const on_wayland = getenv("WAYLAND_DISPLAY") != null;
+            const on_x11 = getenv("DISPLAY") != null;
+            if (on_wayland or !on_x11) {
+                return switch (proc.runFeedDetailed(std.heap.page_allocator, &.{ "wl-copy", "--type", "image/png" }, png_bytes, image_copy_deadline_ms)) {
+                    .ok => .ok,
+                    .not_found => .missing_wl_copy,
+                    .failed => .failed,
+                };
+            }
+            return switch (proc.runFeedDetailed(std.heap.page_allocator, &.{ "xclip", "-selection", "clipboard", "-t", "image/png", "-i" }, png_bytes, image_copy_deadline_ms)) {
+                .ok => .ok,
+                .not_found => .missing_xclip,
+                .failed => .failed,
+            };
         }
 
         fn pasteAlloc(_: std.mem.Allocator) ?[]u8 {

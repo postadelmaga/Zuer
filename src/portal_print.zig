@@ -646,6 +646,32 @@ pub const Session = struct {
     }
 };
 
+/// Mostra `file_uri` (`file://…` percent-encoded) nel file manager di sistema
+/// su Linux tramite `org.freedesktop.FileManager1.ShowItems`. Ritorna `true` se
+/// il servizio ha risposto senza errore (altrimenti il chiamante ripiega su
+/// `xdg-open` sulla cartella). Da chiamare fuori dal thread finestra.
+pub fn showItemsInFileManager(gpa: std.mem.Allocator, file_uri: []const u8) bool {
+    var bus = Bus.open(gpa) catch return false;
+    defer bus.deinit();
+
+    var w: Writer = .{ .gpa = gpa };
+    defer w.list.deinit(gpa);
+    const arr = w.beginArray(4) catch return false;
+    w.string(file_uri) catch return false;
+    w.endArray(arr);
+    w.string("") catch return false; // startup_id
+
+    const serial = bus.call(.{
+        .dest = "org.freedesktop.FileManager1",
+        .path = "/org/freedesktop/FileManager1",
+        .iface = "org.freedesktop.FileManager1",
+        .member = "ShowItems",
+    }, "ass", w.list.items, null) catch return false;
+    var reply = bus.waitReply(serial) catch return false;
+    reply.deinit(gpa);
+    return true;
+}
+
 test "firma: salto di tipi annidati" {
     // a{sv} con una voce "k" → variant "(us)" = (7, "x")
     const gpa = std.testing.allocator;

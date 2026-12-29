@@ -724,6 +724,25 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
     {
+        // Codifica PNG / DIB ruotata per copia immagini negli appunti (#76).
+        const t = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/png_encode.zig"),
+            .target = target,
+            .optimize = optimize,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+    {
+        // «Mostra nella cartella»: URI file://, archivi e comando Windows (#76).
+        const t = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/reveal.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+    {
         // Lo scrim dei controlli video: solo `paint` di zicro.
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("src/video_scrim.zig"),
