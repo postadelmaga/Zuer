@@ -405,6 +405,7 @@ Issue aperte prima della revisione, nell'ordine in cui si incastrano con il rest
 | Tema | Issue | Nota |
 |---|---|---|
 | Ricerca nel documento | #70 | Parte A fatta (testo, codice, Markdown, CSV/workbook: `doc_search.zig` + `search_bar.zig`); resta la Parte B (ricerca nel testo dei PDF) |
+| Link cliccabili nei Markdown | #76 (parte) | Fatti i link nei Markdown (`md_link.zig`, `md_parse.zig`, `md_layout.zig`, anteprima, ancore `#sezione`, cronologia `Backspace`); resta il resto di #76 |
 | GUI su zicro ([milestone «Audit architettura 2026-07»](https://github.com/postadelmaga/Zuer/milestone/1)) | #16 | refactor futuro sul bus di zicro (#13 e #14 chiuse) |
 | Colore | #23, #24 | verifica Windows WIC / macOS ImageIO su runner reali (#21 HDR fatta; #22 e #25 chiuse) |
 | TUI su Windows | #5 | build e UTF-8 fatti, resta la prova interattiva su Windows reale |

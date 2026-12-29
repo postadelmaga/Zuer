@@ -652,8 +652,21 @@ test "resolveLocalTarget: spazi, accenti, ../, # nel nome, ancore, cartelle, man
     }
 }
 
-test "sanitizeDisplayUrl: toglie controlli e gestisce UTF-8 invalido" {
+test "sanitizeDisplayUrl: toglie controlli, gestisce UTF-8 invalido e indirizzi lunghissimi" {
     var buf: [128]u8 = undefined;
     const s = sanitizeDisplayUrl(&buf, "https://example.org/\x00a\tb\nc\x1f\x7fd\u{202E}e\xff");
     try testing.expectEqualStrings("https://example.org/a b cde?", s);
+
+    // Indirizzo lunghissimo (> 2000 byte): classificato come esterno e troncato
+    // al buffer di anteprima senza mai spezzare una sequenza UTF-8.
+    const gpa = testing.allocator;
+    var long_url: std.ArrayList(u8) = .empty;
+    defer long_url.deinit(gpa);
+    try long_url.appendSlice(gpa, "https://example.org/");
+    for (0..800) |_| try long_url.appendSlice(gpa, "città/");
+    try testing.expect(classify(long_url.items) == .external);
+    var small_buf: [64]u8 = undefined;
+    const disp = sanitizeDisplayUrl(&small_buf, long_url.items);
+    try testing.expect(disp.len <= small_buf.len and disp.len > 50);
+    try testing.expect(std.unicode.utf8ValidateSlice(disp));
 }

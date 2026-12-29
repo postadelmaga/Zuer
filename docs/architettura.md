@@ -55,11 +55,20 @@ azione).
 - **testo** — `text_render.zig` impagina testo, codice e tabelle su griglia
   monospazio e li dipinge per viewport (con `RowSpan` per riga e `col_x` per le
   tabelle, usati per tradurre i match di ricerca in coordinate visive). Il markdown
-  lo analizza `md_parse.zig` e lo impagina `md_layout.zig` (con `PlainSpan` e
-  `unit_lines` allineati 1:1 al motore di ricerca), che serve sia lo schermo sia la
-  stampa (`print_pdf.zig`); la GUI tiene i blocchi analizzati del file aperto, così
-  lo zoom rifà solo il layout. `highlight.zig` dà i ruoli del codice (parola chiave,
-  stringa, commento): il colore lo sceglie chi disegna.
+  lo analizza `md_parse.zig` (con `link_id` condiviso per link e precedenza al link
+  esterno nei badge `[![alt](img)](url)`) e lo impagina `md_layout.zig` (con
+  `PlainSpan`/`unit_lines` per la ricerca, `LinkSpan`/`Link` con URL copiati
+  nell'arena, `HeadingAnchor` con slug GitHub e `hitLink` in O(log L + log K_riga)),
+  che serve sia lo schermo sia la stampa (`print_pdf.zig`); la GUI tiene i blocchi
+  analizzati del file aperto, così lo zoom rifà solo il layout. La classificazione
+  sicura delle destinazioni (`http`/`https`/`mailto` verso `crash_report.openBrowser`
+  su thread, rifiuto degli altri schemi e di `\\server`), la risoluzione di percorsi
+  locali/ancore/cartelle e gli slug GitHub stanno in `md_link.zig`; l'hover
+  (`md_hover_link` come indice, mai puntatore al `Doc`), l'anteprima/messaggi in
+  basso a sinistra e la cronologia `Backspace` (tetto 50, svuotata al cambio file
+  con le frecce) sono gestiti tra `gui.zig`, `input.zig` e `gui_state.zig`.
+  `highlight.zig` dà i ruoli del codice (parola chiave, stringa, commento): il
+  colore lo sceglie chi disegna.
 - **ricerca nel documento** — `doc_search.zig` (motore puro senza dipendenze GUI:
   smart-case Unicode per ASCII/latino accentato/greco/cirillico, testo/codice,
   Markdown sul testo leggibile senza sintassi, tabelle CSV/workbook per cella,

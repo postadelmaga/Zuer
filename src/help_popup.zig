@@ -44,6 +44,7 @@ pub const sections = [_]Section{
         .{ .k = mod ++ "F", .d = "cerca nel documento" },
         .{ .k = "Invio  Maiusc+Invio", .d = "occorrenza succ. / prec." },
         .{ .k = mod ++ "A", .d = "seleziona tutto il testo" },
+        .{ .k = "Backspace", .d = "Markdown: torna indietro" },
         .{ .k = "v", .d = "sfondo trasparente / voxel 3D" },
         .{ .k = "Invio  Esc", .d = "archivi: apri voce / elenco" },
     } },
