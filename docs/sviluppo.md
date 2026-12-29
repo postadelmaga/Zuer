@@ -1,151 +1,169 @@
 # Compilare e sviluppare Zuer
 
-Requisiti, build per ogni sistema, installer, variabili d'ambiente e strumenti di sviluppo. Come funziona dentro: [architettura.md](architettura.md).
+Com'è fatto dentro: [architettura.md](architettura.md).
 
 ## Requisiti
 
-- **Zig 0.17** (vedi `minimum_zig_version` in `build.zig.zon`)
-- **glslc** (shaderc) — compila gli shader GLSL → SPIR-V durante la build
-- Il framework **zicro** (con dentro **zrame**, il livello finestra) come repository fratello in `../Zicro`
-- **Linux**: loader Vulkan di sistema, FFmpeg (pkg-config), `wayland-client`, EGL/GL,
-  GBM (Mesa), PipeWire, harfbuzz;
-  a runtime, facoltativi: **libmpv** (`libmpv.so.2`: senza, il video ripiega su
-  libav, senza piano dmabuf), `libva` (sonda hwdec), `poppler` (`pdftoppm`) e
-  LibreOffice (`soffice`) per pdf/office, ImageMagick per i formati immagine rari,
-  `yt-dlp` per i link YouTube; per la stampa il dialogo del desktop
-  (`xdg-desktop-portal` con un backend che offre Print, es. KDE o GTK) o, senza,
-  `lp` (CUPS)
+- **Zig 0.17** e **glslc** (shaderc, per gli shader)
+- **Zicro** (con dentro zrame, il livello finestra) nella cartella accanto, `../Zicro`. La
+  CI lo compila al commit scritto in `.github/zicro.ref`
+- **Linux**: loader Vulkan, FFmpeg (pkg-config), `wayland-client`, EGL/GL, GBM (Mesa),
+  PipeWire, harfbuzz
 
-## Build & installazione (Linux)
+Facoltativi, cercati a runtime su Linux:
+
+| Componente | Senza |
+|---|---|
+| `libmpv.so.2` | il video usa FFmpeg, senza piano dmabuf |
+| `libpoppler-glib` o `pdftoppm` | i PDF non si aprono; con il solo `pdftoppm` non si cercano |
+| ImageMagick | niente formati immagine rari (HEIC, AVIF, TIFF, RAW…) |
+| `bsdtar` | niente 7z, rar, iso e simili |
+| `yt-dlp` | niente YouTube |
+| `wl-copy` (su X11, per le immagini, `xclip`) | niente copia negli appunti |
+| `xdg-desktop-portal` con Print, o `lp` | niente stampa |
+
+## Linux
 
 ```sh
+zig build                 # Debug, per sviluppare
 zig build -Doptimize=ReleaseFast   # zig-out/bin/{zuer, zuer-gui} + plugin in zig-out/lib
 ./install.sh              # installa in ~/.local/bin + associazioni file (ReleaseSafe)
-./install.sh --fast       # build Debug senza LLVM: compila in pochi secondi (sviluppo)
-./install.sh --uninstall  # rimuove binari, plugin, voci di menu e associazioni
-zuer --version            # (anche zuer-gui --version)
+./install.sh --fast       # come sopra, in Debug: pochi secondi
+./install.sh --uninstall  # toglie tutto
+scripts/build-deb.sh      # pacchetto .deb
 ```
 
-`install.sh` alla prima installazione rende Zuer l'applicazione **predefinita** per
-immagini, testo, csv, markdown, obj/glb e zip (`xdg-mime default`); le volte dopo non
-tocca le associazioni, così restano quelle scelte a mano. Su KDE registra Meta+Z e la voce
-"Anteprima rapida" di Dolphin. I plugin si cercano solo accanto all'eseguibile
-(`<exe>/decoders`, `<exe>`, `<exe>/../lib`), mai nella cartella corrente.
+`install.sh` rende Zuer l'applicazione predefinita solo alla prima installazione. Su KDE
+registra Meta+Z e la voce «Anteprima rapida» di Dolphin. I plugin si cercano solo accanto
+all'eseguibile (`<exe>/decoders`, `<exe>`, `<exe>/../lib`), mai nella cartella corrente.
 
-Uso:
+## Windows (da Linux)
 
 ```sh
-zuer file.csv             # viewer nel terminale (kitty graphics o fallback half-block)
-zuer-gui immagine.png     # viewer a finestra
-zuer-gui ~/cartella/       # naviga i file della cartella con le frecce
-```
-
-## Windows (cross-compile da Linux)
-
-`zuer-gui.exe` gira su Windows — provato in CI su Windows Server 2022 (installer,
-office, video, 3D con lavapipe, senza loader Vulkan) e sotto Wine. Il rendering GPU
-passa per il loader Vulkan di sistema (`vulkan-1.dll`, aperto a runtime: senza
-loader o driver si spegne solo il 3D), il testo/immagini per il compositing CPU. La finestra è **frameless con vetro**, come su
-Wayland: pannello arrotondato, ombra decorativa e traslucenza sono dipinti
-client-side (stesso `drawChrome` di zicro) e spinti con alpha per-pixel via
-`UpdateLayeredWindow` — quindi si vedono **anche sotto Wine**. L'unico pezzo
-riservato a Windows vero è il **blur sfocato dietro** il vetro (l'acrilico DWM,
-esattamente come su Linux il blur richiede KWin).
-
-```sh
-# zuer-gui.exe + i plugin decoder come .dll — SEMPRE in ReleaseFast (vedi sotto)
 zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast
-
-# DLL di FFmpeg (video e audio), compilate dal sorgente in MSYS2 UCRT64 — NON in git
-scripts/build-ffmpeg.sh windows       # → zig-out/ffmpeg-windows/bin/
-```
-
-## Installer (`.exe`)
-
-Un unico setup Windows con NSIS (`makensis`):
-
-```sh
+scripts/build-ffmpeg.sh windows    # DLL di FFmpeg, in MSYS2 UCRT64 → zig-out/ffmpeg-windows
 ZUER_FFMPEG_DIR=zig-out/ffmpeg-windows scripts/build-windows-installer.sh  # → Zuer-Setup.exe
-scripts/build-windows-installer.sh --no-ffmpeg                            # senza video né audio
+scripts/build-windows-installer.sh --no-ffmpeg                             # senza video né audio
 ```
 
-FFmpeg è compilata da `scripts/build-ffmpeg.sh` (stesso script per Windows e macOS)
-con `--disable-everything` più **solo** i demuxer, decoder, parser e protocolli che
-Zuer usa (elenco commentato nello script), D3D11VA/VideoToolbox e dav1d statico:
-niente encoder, muxer, filtri o dispositivi. Stesso commit degli header in
-`vendor/ffmpeg` (avformat 63), quindi stessa ABI. `scripts/ffmpeg-check.sh` prova
-ogni formato dell'elenco col player di Zuer.
+- Sempre in **ReleaseFast**: in Debug la composizione su CPU è 3–4 volte più lenta e il 3D va
+  a scatti.
+- L'installer (NSIS, `makensis`) è per-utente, senza UAC. Zuer compare in «Apri con» e fra le
+  app predefinite, senza prendersi i default.
+- La finestra col vetro si vede anche sotto Wine; solo la sfocatura dietro richiede Windows
+  vero. Senza loader Vulkan si spegne solo il 3D.
 
-> `mingw-w64` (e opzionalmente `nasm` per le SIMD x86) servono **solo qui, sul
-> PC che costruisce l'installer**, per compilare le DLL una volta. **L'utente
-> finale non installa nulla**: dentro `Zuer-Setup.exe` le DLL sono già compilate
-> e pronte — un singolo `.exe` autosufficiente, come qualsiasi setup Windows.
+## macOS
 
-Lo script cross-compila in ReleaseFast, impacchetta `zuer-gui.exe` + i decoder
-`.dll` (+ opzionalmente le DLL FFmpeg), aggiunge l'icona e produce un installer
-**per-utente** (nessun admin/UAC): copia in `%LOCALAPPDATA%\Programs\Zuer`,
-aggiunge un collegamento nel menu Start e una voce in **App e funzionalità** per
-la disinstallazione. Registra le **associazioni** per tutte le estensioni note ai
-decoder inclusi (testo/codice, csv, markdown, mesh, immagini, glb, archivi,
-media): Zuer compare in "Apri con" e tra le **App predefinite** di Windows —
-senza rubare i default esistenti (l'utente lo elegge default dal pannello). Le
-estensioni sono rigenerate a ogni build da `src/decoders/*.zig`, quindi restano
-in sync (office e PDF inclusi: il PDF usa `pdfium.dll`, installata accanto all'app).
+`scripts/build-ffmpeg.sh` e `scripts/build-macos-bundle.sh`, su un Mac o nella CI. Il target è
+sempre `aarch64-macos.13.0` o `x86_64-macos.13.0`: senza versione Zig compila per macOS 15.
 
-> **Compila sempre con `-Doptimize=ReleaseFast`.** Il default di `zig build` è Debug:
-> il rendering GPU resta veloce (lo fa la GPU) ma il **compositing CPU** dei frame
-> gira non ottimizzato ed è 3–4× più lento — il 3D diventa scattoso.
+FFmpeg è compilata dal sorgente su entrambi i sistemi con i soli demuxer e decoder che Zuer
+usa. Il commit è quello degli header in `vendor/ffmpeg`, quindi la stessa ABI;
+`scripts/ffmpeg-check.sh` prova ogni formato. In git stanno solo header e import-lib.
 
-## Variabili d'ambiente utili
+## Android
 
-| Var | Effetto |
-|-----|---------|
-| `ZUER_GPU=<indice\|nome>` | forza la GPU (es. `ZUER_GPU=intel` o `ZUER_GPU=0`); zuer logga i device che vede. Off-Linux preferisce l'**integrata** (readback economico) |
-| `ZUER_WORKERS=<n>` | numero massimo di worker dello scheduler condiviso (default: core logici − 1) |
-| `ZUER_THUMB_JOBS=<n>` | job paralleli delle miniature per cartella (default 2, mai oltre `ZUER_WORKERS`) |
-| `ZUER_PREFETCH_MAX_MB=<n>` | tetto di RAM decodificata per voce nella cache di prefetch (default 64 MiB, copre immagini RGBA32 fino a 4096²) |
-| `ZUER_TRACE=1` | diagnostica su stderr: avvio del motore video, contesto GL, ricomposizioni e costo dell'overlay al secondo, riga "fine sessione" (frame, persi, pacing, A/V) |
-| `ZUER_MPV_OPTS=k=v,…` | opzioni passate a mpv (es. `hwdec=no`, `ao=null` per i test muti) |
-| `ZUER_VIDEO_PLANE=0` | niente piano dmabuf: frame letti dalla GPU e composti in CPU |
-| `ZUER_NO_MPV=1` | video col solo decoder libav |
-| `ZUER_NO_CRASH_REPORT=1` | disattiva il report dei crash (vedi [rilasci/RELEASE-1.0.0.md](rilasci/RELEASE-1.0.0.md)) |
-| `ZUER_CRASH_NO_BROWSER=1` | report solo verso `ZUER_CRASH_URL`, mai il browser |
-| `ZUER_OPAQUE=1` | finestra **opaca** (BitBlt veloce) invece del vetro layered: utile per testare 3D/video fluidi **sotto Wine**, dove senza DWM il vetro va composto in software. Su Windows vero il DWM compone il vetro in GPU, quindi non serve |
+`scripts/build-android-apk.sh` (SDK e NDK, senza Gradle). Oggi si compila soltanto: vedi la
+[roadmap](roadmap.md).
 
-Due capacità native, ognuna con la sua import-lib, attivabili a parte:
+## Opzioni di build
 
-| Flag | Default | Cosa abilita |
-|------|---------|--------------|
-| `-Dvulkan` | Linux + Windows + macOS | renderer mesh/testo. Il loader (`libvulkan.so.1` / `vulkan-1.dll` / MoltenVK nel bundle macOS) si apre a runtime: senza loader o driver Zuer parte e spegne solo il 3D |
-| `-Dffmpeg` | Linux + Windows + macOS | player video libav, risolto a runtime. Su Windows e macOS usa gli header in `vendor/ffmpeg/`; DLL Windows e dylib macOS si compilano con `scripts/build-ffmpeg.sh` |
+| Opzione | Default | Cosa fa |
+|---|---|---|
+| `-Dvulkan` | sì | 3D e testo GPU; il loader si apre a runtime |
+| `-Dffmpeg` | sì | player FFmpeg |
+| `-Dmpv` | sì, solo Linux | motore mpv |
+| `-Dcvp9` | no | decodifica VP9 su GPU senza mpv (Linux) |
+| `-Dyt-demo` | no | griglia di YouTube con dati finti (`ZUER_YT_DEMO=1`), per provarla senza rete |
 
-> Le DLL FFmpeg (~130 MB) seguono il modello VLC: **spediscono con l'app, non con il
-> sorgente**. In git stanno solo header e import-lib (~2.3 MB) per compilare.
+## Variabili d'ambiente
 
-Ancora solo su Linux: la **TUI** (`zuer`, il present GPU nel terminale usa un memfd
-cross-process del protocollo kitty) e i decoder **pdf/office** (tool esterni).
+| Variabile | Effetto |
+|---|---|
+| `ZUER_GPU=<indice\|nome>` | sceglie la GPU |
+| `ZUER_WORKERS=<n>` | worker dello scheduler (default: core logici − 1) |
+| `ZUER_THUMB_JOBS=<n>` | job delle miniature (default 2) |
+| `ZUER_MAX_MB=<n>` | dimensione massima dei file (default: metà della memoria disponibile) |
+| `ZUER_PREFETCH_MAX_MB=<n>` | RAM per voce nella cache dei vicini (default 64) |
+| `ZUER_SOUNDFONT=<file>` | SoundFont per i MIDI |
+| `ZUER_YTDLP=<file>` | `yt-dlp` da usare |
+| `ZUER_NO_MPV=1` | video col solo motore FFmpeg |
+| `ZUER_MPV_OPTS=k=v,…` | opzioni per mpv (`ao=null` per provare senza suono) |
+| `ZUER_VIDEO_PLANE=0` | niente piano dmabuf |
+| `ZUER_VULKAN_LOADER=<file>` | loader Vulkan da usare; `none` simula che manchi |
+| `ZUER_OPAQUE=1` | finestra opaca: utile sotto Wine |
+| `ZUER_TRACE=1` | diagnostica su stderr: motore video, contesto GL, ricomposizioni, frame persi, A/V |
+| `ZUER_NO_CRASH_REPORT=1` | niente segnalazione dei crash |
+| `ZUER_CRASH_URL`, `ZUER_CRASH_NO_BROWSER=1` | invio dei crash a un indirizzo proprio; mai il browser |
 
-## Strumenti di sviluppo
+**Crash.** Il log va in `~/.cache/zuer/crash.log`. All'avvio successivo Zuer apre nel browser
+una issue già compilata, che l'utente può rivedere prima di inviarla. Da solo non parte nulla,
+salvo verso un `ZUER_CRASH_URL` configurato.
+
+## Strumenti
 
 ```sh
-zig build gpu-selftest    # render headless di un cubo per validare la pipeline mesh
-zig build raster-debug -- file      # rasterizza un file su PPM (stdout)
-zig build decode-test -- file       # decodifica un file e stampa il risultato
-zig build print-debug -- file out.pdf    # il PDF che Ctrl+P manderebbe in stampa (immagini: zig-out/bin/print-debug)
-zig build bench-decode -- fg bg...  # latenza di un decode con altri decode in sfondo
-zig build test                      # test unitari (detector, scheduler, miniature)
-zig build player-test -- video      # itera i frame video col motore libav
-scripts/bench-thumbnails.sh dir 5 none seq w1 w2 w3 w4   # pipeline miniature headless
+zig build test                           # test unitari
+zig build gui                            # solo zuer-gui
+zuer --json file                         # decodifica col codice della GUI e stampa il risultato
+zig build decode-test -- file            # decodifica un file
+zig build raster-debug -- file           # testo su PPM (stdout)
+zig build print-debug -- file out.pdf    # il PDF che Ctrl+P manderebbe in stampa
+zig build gpu-selftest                   # cubo senza finestra: prova la pipeline mesh
+zig build bench-decode -- fg bg...       # latenza di un decode con altri in sfondo
+zig build player-test -- video           # frame del motore FFmpeg
+scripts/bench-thumbnails.sh dir 5 none seq w1 w2 w3 w4   # miniature senza finestra
 ```
+
+Gli script di prova, tutti in `scripts/`:
+
+| Script | Prova |
+|---|---|
+| `edge-check.sh` | file limite (gira anche nella CI) |
+| `hostile-check.sh` | file ostili: entro 60 s e 4 GB, senza crash |
+| `image-check.sh`, `office-check.sh`, `pdf-check.sh`, `ffmpeg-check.sh` | un risultato giusto per formato; vogliono `zig-out/bin/feature-probe` (`zig build feature-probe`) |
+| `video-check.sh`, `net-check.sh` | video e stream che cadono, in sway senza schermo |
+| `video-sync-check.sh`, `video-bench-gui.sh`, `gpu-reset-check.sh` | video e GPU nella GUI. Aprono finestre: si lanciano dentro uno sway dedicato, o sul desktop con `ZUER_ALLOW_DESKTOP_DISPLAY=1` |
+| `vulkan-fallback-check.sh` | Zuer senza Vulkan |
+
+## Lavorare su una issue
+
+Vale per chiunque, persone e agenti.
+
+- Un ramo per gruppo di issue, commit piccoli con il numero della issue. Ogni commit passa
+  `zig fmt --check src build.zig`, `zig build` e `zig build test`.
+- Un difetto si riproduce prima di correggerlo, poi si prova la correzione. Se è una corsa fra
+  thread, si forza l'intreccio con un ritardo temporaneo, non con centinaia di ripetizioni.
+- **Prove della GUI**: solo in sway senza schermo (`WLR_BACKENDS=headless`,
+  `WLR_RENDERER=pixman`), senza suono (`PIPEWIRE_RUNTIME_DIR=/nonexistent`,
+  `ZUER_MPV_OPTS=ao=null`), con un `xdg-open` finto nel `PATH` e
+  `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`. Mai sul desktop, sugli appunti o sul
+  browser di chi lavora.
+- Gli screenshot si guardano prima di citarli.
+- File di lavoro in `zig-out/tmp`, mai in `/tmp`. Mai `git stash`. Si terminano solo i processi
+  avviati da sé, per PID.
+- Nessuna scorciatoia nuova se ne esiste una con lo stesso senso.
+- Alla fine, in cima al ramo: ReleaseSafe, compilazione per Windows e macOS, script di prova
+  delle parti toccate. Il resoconto dice cosa **non** è stato provato.
+- Push, tag e modifiche alle issue solo col consenso di chi mantiene il progetto.
+
+## Fare una nuova versione
+
+1. Su `main`, aggiornare `.version` in `build.zig.zon`, `android:versionName` in
+   `android/AndroidManifest.xml` e [RELEASE.md](../RELEASE.md); spostare le note vecchie in
+   `docs/rilasci/`. Se Zicro è cambiato, il suo commit (già su GitHub) in `.github/zicro.ref`.
+2. Test di Zuer e Zicro, poi gli script di prova uno per volta.
+3. Prova senza pubblicare:
+   `gh workflow run release.yml --ref main -f tag=main -f dry_run=true`.
+4. Tag annotato sul commit provato: `git tag -a v<versione> -m "…"` e
+   `git push origin v<versione>`. Il workflow compila e pubblica.
+5. Per rifarlo sullo stesso tag: `gh workflow run release.yml -f tag=v<versione>`.
 
 ## Componenti di terze parti
 
-Componenti di terze parti in `vendor/`: stb (pubblico dominio / MIT), TinySoundFont
-(MIT), nanosvg (zlib), header e import-lib di FFmpeg (LGPL/GPL secondo la build).
-libwebp (BSD-3-Clause) è una dipendenza Zig compilata dal sorgente (`build.zig.zon`).
-L'installer Windows include PDFium (BSD-3-Clause e licenze dei componenti, in
-`PDFium-LICENSE.txt`, build `bblanchon/pdfium-binaries` fissata in
-`scripts/fetch-pdfium.sh`); il FFmpeg del bundle macOS contiene dav1d (BSD-2-Clause). Le DLL FFmpeg
-dell'installer Windows hanno la licenza della build scaricata (LGPL); nel bundle
-macOS FFmpeg è compilato LGPL dallo stesso commit e MoltenVK è Apache-2.0: licenze e
-riferimenti al sorgente in `Zuer.app/Contents/Resources`.
+In `vendor/`: stb (pubblico dominio / MIT), TinySoundFont (MIT), nanosvg (zlib), header e
+import-lib di FFmpeg (LGPL). libwebp (BSD-3-Clause) è una dipendenza Zig compilata dal
+sorgente. I pacchetti includono anche FFmpeg LGPL con dav1d (BSD-2-Clause), PDFium su Windows
+(BSD-3-Clause, build fissata in `scripts/fetch-pdfium.sh`) e MoltenVK su macOS (Apache-2.0),
+ciascuno con la sua licenza accanto.

@@ -14,7 +14,8 @@ le novità sono in [RELEASE.md](RELEASE.md).
 - **Immagini**: PNG, JPEG, WebP, GIF, SVG, HEIC, AVIF, TIFF, RAW delle fotocamere e altre
 - **Video e audio**: MP4, MKV, WebM, MOV, AVI, MP3, FLAC, WAV, Ogg, MIDI e molti altri
 - **Modelli 3D**: OBJ, STL, glTF/GLB, PLY
-- **Archivi**: ZIP, TAR (anche compressi), 7z, RAR, ISO e altri: ne mostra il contenuto
+- **Archivi**: ZIP, TAR (anche compressi), 7z, RAR, ISO e altri: ne mostra il contenuto, e
+  da ZIP e TAR apre anche i singoli file
 
 Il formato si riconosce dal contenuto, anche se l'estensione manca o è sbagliata.
 L'elenco completo, con i dettagli per sistema, è in [docs/formati.md](docs/formati.md).
@@ -56,7 +57,7 @@ zuer tabella.csv         # nel terminale (solo Linux)
 | `Ctrl+P` (`⌘P` su macOS) o l'icona in alto | stampa PDF, immagini, testi e markdown (come li mostra) |
 | clic sul nome del file in alto a destra | mostra il file nella cartella di sistema |
 | clic sull'indicatore pagina PDF | salta a una pagina (`Invio` conferma, `Esc` annulla) |
-| `Ctrl+F` (`⌘F` su macOS) | cerca in testo, codice, Markdown, tabelle e PDF (`Invio` / `Maiusc+Invio` per spostarsi) |
+| `Ctrl+F` (`⌘F` su macOS) | cerca in testo, codice, Markdown, tabelle e PDF (non nei PDF su macOS); `Invio` e `Maiusc+Invio` per spostarsi |
 | clic su link, `Backspace` | nei Markdown apre link web, file/cartelle locali e `#sezione`; `Backspace` torna indietro |
 | `e` `y` | esplora i file (`Ctrl+F`/`/` filtra, pulsante ordina), cerca su YouTube |
 | `h` | tutti i tasti |

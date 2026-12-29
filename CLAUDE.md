@@ -3,7 +3,8 @@
 Visualizzatore di file: GUI (`zuer-gui`) e TUI (`zuer`) sopra decoder a plugin.
 Com'è fatto: [docs/architettura.md](docs/architettura.md). Compilare, impacchettare,
 variabili d'ambiente: [docs/sviluppo.md](docs/sviluppo.md). Stato e prossimi passi:
-[docs/roadmap.md](docs/roadmap.md).
+[docs/roadmap.md](docs/roadmap.md). Come si lavora su una issue e come si prova la GUI:
+[docs/sviluppo.md](docs/sviluppo.md#lavorare-su-una-issue).
 
 ## Prima di chiudere una modifica
 

@@ -128,8 +128,7 @@ i modelli 3D non si vedono, con il motivo a schermo.
 `THIRD-PARTY-NOTICES.txt` (libwebp, nanosvg, TinySoundFont, stb, i font Hack e Liberation Sans);
 su Windows PDFium con `PDFium-LICENSE.txt`; su macOS MoltenVK (Apache-2.0) con
 `MoltenVK-LICENSE.txt`. Il sorgente di Zuer è il tag `v0.4.0`, quello di Zicro il commit
-in `.github/zicro.ref`. La procedura per una nuova versione è in [docs/rilasci/RELEASE-1.0.0.md](docs/rilasci/RELEASE-1.0.0.md),
-"Fare una nuova versione".
+in `.github/zicro.ref`. La procedura per una nuova versione è in [docs/sviluppo.md](docs/sviluppo.md#fare-una-nuova-versione).
 
 ## Licenze dei componenti compilati nei binari
 
