@@ -1087,9 +1087,12 @@ fn hasStatus(yt: *YtState) bool {
 }
 
 /// Popola dati dimostrativi in memoria (zero rete, zero yt-dlp, zero file coda)
-/// quando è impostata `ZUER_YT_DEMO=1`, per le prove di layout offline (#87).
+/// SOLO quando compilato con `-Dyt-demo=true` ed è impostata `ZUER_YT_DEMO=1`,
+/// per le prove di layout offline (#87). Nel binario distribuito (default
+/// `yt_demo = false`) la funzione è vuota e i dati non vengono inclusi.
 /// Con `shared.mutex` acquisito.
 pub fn populateDemoIfEnabledLocked(state: *GuiAppState) void {
+    if (comptime !build_options.yt_demo) return;
     if (std.c.getenv("ZUER_YT_DEMO") == null) return;
     const yt = &state.shared.yt;
     if (yt.results.len > 0) return;

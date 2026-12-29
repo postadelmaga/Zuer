@@ -30,6 +30,9 @@ pub fn build(b: *std.Build) void {
     // attivabile con -Dcvp9=true).
     const cvp9_enabled = os_tag == .linux and ffmpeg_enabled and
         (b.option(bool, "cvp9", "Link compute_vp9 for GPU VP9 decode (Linux only)") orelse false);
+    // Dati dimostrativi in memoria per testare il layout YouTube offline (#87):
+    // spenti per default così non entrano mai nel binario distribuito.
+    const yt_demo_enabled = b.option(bool, "yt-demo", "Abilita ZUER_YT_DEMO per test di layout offline YouTube") orelse false;
     const build_opts = b.addOptions();
     // Versione unica, da build.zig.zon: `zuer --version`, `zuer-gui --version`.
     const version: []const u8 = @import("build.zig.zon").version;
@@ -39,6 +42,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "video", ffmpeg_enabled);
     build_opts.addOption(bool, "cvp9", cvp9_enabled);
     build_opts.addOption(bool, "mpv", mpv_enabled);
+    build_opts.addOption(bool, "yt_demo", yt_demo_enabled);
     // Solo per zuer-gui: i simboli libav si risolvono a runtime (LoadLibrary/dlopen
     // al primo video) invece che dalla import table / DT_NEEDED, su entrambi gli OS
     // — così l'eseguibile non dipende dal soname di FFmpeg installato al momento
