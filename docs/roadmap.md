@@ -404,8 +404,10 @@ Issue aperte prima della revisione, nell'ordine in cui si incastrano con il rest
 
 | Tema | Issue | Nota |
 |---|---|---|
-| Ricerca nel documento | #70 | Parte A fatta (testo, codice, Markdown, CSV/workbook: `doc_search.zig` + `search_bar.zig`); resta la Parte B (ricerca nel testo dei PDF) |
-| Link cliccabili nei Markdown | #76 (parte) | Fatti i link nei Markdown (`md_link.zig`, `md_parse.zig`, `md_layout.zig`, anteprima, ancore `#sezione`, cronologia `Backspace`); resta il resto di #76 |
+| Ricerca nel documento | #70 | Fatta (Parte A: testo, codice, Markdown, CSV/workbook in `doc_search.zig` + `search_bar.zig`; Parte B: PDF via export opzionale `zuer_pdf_search_page` su Poppler e PDFium, disattivata su macOS CoreGraphics) |
+| Link cliccabili nei Markdown | #76 (parte) | Fatti i link nei Markdown (`md_link.zig`, `md_parse.zig`, `md_layout.zig`, anteprima, ancore `#sezione`, frecce/cartella, cronologia `Backspace`); resta il resto di #76 |
+| Griglia responsive e header YouTube | #87 | Fatta (`card_grid.colsForFrame` 2..8 colonne in larghezza logica, `YtControlsGeom` senza sovrapposizioni da 420 px) |
+| Esploratore file | #74 | Fatta (selezione iniziale sul file corrente/archivio, tetto 100.000 voci con scansione asincrona, filtro `Ctrl+F`/`/` smart-case, ordinamento `Nome`/`Data`/`Dim.` con `stat` asincrono) |
 | GUI su zicro ([milestone «Audit architettura 2026-07»](https://github.com/postadelmaga/Zuer/milestone/1)) | #16 | refactor futuro sul bus di zicro (#13 e #14 chiuse) |
 | Colore | #23, #24 | verifica Windows WIC / macOS ImageIO su runner reali (#21 HDR fatta; #22 e #25 chiuse) |
 | TUI su Windows | #5 | build e UTF-8 fatti, resta la prova interattiva su Windows reale |

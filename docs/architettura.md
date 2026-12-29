@@ -84,8 +84,14 @@ azione).
   contatore `decoded_pin_count` + lista `decoded_retired` svuotata e liberata
   fuori da `shared.mutex` all'ultimo de-pin (in `-f` con pin attivo `followPoll`
   alloca un nuovo buffer e ritira il vecchio invece di chiamare `realloc`).
-- **overlay** — `file_explorer.zig` (tasto `e`, con le miniature di `thumbs.zig`),
-  `yt_search.zig` (tasto `y`, attraverso `ytdlp.zig`), `print.zig` (Ctrl+P).
+- **overlay** — `card_grid.zig` (calcolo unico `colsForFrame` fra 2 e 8 colonne in
+  larghezza logica condiviso da disegno, mouse, tastiera, `revealRow` e priorità
+  miniature; `YtControlsGeom` per l'intestazione responsiva di YouTube da 420 px in
+  su), `file_explorer.zig` (tasto `e`, con scansione e `stat` asincroni fuori dal
+  thread finestra fino a 100.000 voci, selezione iniziale sul file corrente o
+  sull'archivio, filtro rapido `Ctrl+F`/`/` con `doc_search`, ordinamento via
+  pulsante `Nome`/`Data`/`Dim.` e miniature in `thumbs.zig`), `yt_search.zig`
+  (tasto `y`, attraverso `ytdlp.zig`), `print.zig` (Ctrl+P).
 - **media** — `video.zig`, `video_decoder.zig` e i due motori: vedi [Media](#media).
 
 ## Plugin e formati
@@ -300,10 +306,16 @@ prova.
 La pipeline sta in `src/thumbs.zig` (senza dipendenze dalla GUI: la usa anche il
 benchmark). Aprendo una cartella:
 
-1. la scansione legge solo i nomi (al più 512 voci) e incrementa la **generazione**:
-   il lavoro della cartella precedente da lì non installa più nulla;
-2. un job (task `normal`) riempie dimensioni e mtime, legge la cache su disco e poi
-   decodifica ciò che manca, partendo dalle card visibili;
+1. la scansione (`ScanJob` su scheduler, fuori dal thread finestra) legge solo i
+   nomi fino a `max_entries` (**100.000 voci**, con avviso visibile se troncata) e
+   incrementa la **generazione**: il lavoro della cartella precedente da lì non
+   installa più nulla; la vista filtrata/ordinata vive in `FxState.visible` (indici
+   stabili in `FxState.entries`, così le miniature restano legate al file giusto);
+2. un job (task `normal`) riempie dimensioni e mtime (`fillSizes`: tutte le voci fino
+   a 512, solo una finestra attorno al viewport oltre 512, più `stat` on-demand per
+   le voci decodificabili e `startStatAll` asincrono/cancellabile quando si ordina
+   per `Data` o `Dim.`), legge la cache su disco e poi decodifica ciò che manca,
+   partendo dalle card visibili (`top_row * grid_cols`);
 3. ogni job aggiunge job fratelli fino a `ZUER_THUMB_JOBS` (default **2**, mai oltre i
    worker dello scheduler) se resta lavoro reclamabile; le voci si dividono con un
    claim sotto lock;
