@@ -4,11 +4,12 @@
 # il ../Zicro locale sporco o più avanti).
 #
 # Uso:
-#   scripts/verifica.sh [--rapida] [base]
+#   scripts/verifica.sh [--rapida] [--senza-cache] [base]
 #
 # Opzioni:
-#   --rapida   solo i controlli per commit (fmt, build, test) da `base` a HEAD.
-#   base       rif. git di partenza (default: origin/main).
+#   --rapida       solo i controlli per commit (fmt, build, test) da `base` a HEAD.
+#   --senza-cache  ignora/svuota la cache Zig persistente (zig-out/tmp/verifica-cache).
+#   base           rif. git di partenza (default: origin/main).
 #
 # Modalità completa (senza --rapida): oltre ai controlli per commit, esegue in
 # cima al ramo ReleaseSafe, cross-compilazione Windows e macOS, tutti gli script
@@ -20,10 +21,12 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 ZICRO_SRC="$(cd "$REPO/.." && pwd)/Zicro"
 
 RAPIDA=0
+NO_CACHE=0
 BASE=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --rapida) RAPIDA=1; shift ;;
+        --senza-cache) NO_CACHE=1; shift ;;
         -h|--help)
             sed -n '2,15p' "$0"
             exit 0
@@ -72,8 +75,19 @@ fi
 
 mkdir -p "$REPO/zig-out/tmp"
 export TMPDIR="$REPO/zig-out/tmp"
-WORK="$(mktemp -d "$REPO/zig-out/tmp/verifica.XXXXXX")"
-ZIG_CACHE="$WORK/zig-cache"
+# Percorso fisso del worktree + cache persistente sotto zig-out/tmp/verifica-cache:
+# i percorsi assoluti di Zuer e Zicro restano stabili fra un'esecuzione e l'altra
+# massimizzando il riuso della cache Zig (anche su ReleaseSafe e cross-build).
+# Il worktree temporaneo viene sempre rimosso a fine esecuzione.
+WORK="$REPO/zig-out/tmp/verifica-work"
+if [[ -d "$WORK/Zuer" ]]; then
+    git -C "$REPO" worktree remove --force "$WORK/Zuer" >/dev/null 2>&1 || true
+fi
+rm -rf "$WORK"
+ZIG_CACHE="$REPO/zig-out/tmp/verifica-cache"
+if (( NO_CACHE == 1 )); then
+    rm -rf "$ZIG_CACHE"
+fi
 mkdir -p "$WORK/Zicro" "$ZIG_CACHE" "$WORK/logs"
 
 cleanup() {
