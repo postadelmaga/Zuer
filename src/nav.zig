@@ -722,12 +722,14 @@ fn coarseAcceptable(coarse: *const decoder_mod.Decoded, path: []const u8) bool {
 /// `decoded_pin_count`), `stage_opt` + mesh GPU, mip, layout testo e tab bar.
 /// Con `shared.mutex` acquisito. Usato esclusivamente dal punto unico di commit
 /// (`commitInstallLocked`).
-fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_park: bool, keep_search: bool) void {
+const SearchKeep = enum { close, reset_and_restart, preserve };
+
+fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_park: bool, keep_search: SearchKeep) void {
     if (has_video and state.video.isActive()) state.video.deinit();
-    if (keep_search) {
-        search_bar.resetResultsKeepOpenLocked(state);
-    } else {
-        search_bar.onContentReplacedLocked(state);
+    switch (keep_search) {
+        .close => search_bar.onContentReplacedLocked(state),
+        .reset_and_restart => search_bar.resetResultsKeepOpenLocked(state),
+        .preserve => {},
     }
 
     // Libera le vecchie risorse decodificate. Se il render worker o una ricerca
@@ -831,7 +833,15 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
         .content => |c| c.decoded == .workbook,
         else => false,
     };
-    const keep_search = same_doc and state.shared.decoded == .workbook and new_is_workbook and state.shared.search.open;
+    const new_is_pdf = is_file and isPdfPath(new_path) and switch (install.*) {
+        .content => |c| c.decoded == .image,
+        else => false,
+    };
+    const keep_search: SearchKeep = if (same_doc and state.shared.search.open) blk: {
+        if (state.shared.decoded == .workbook and new_is_workbook) break :blk .reset_and_restart;
+        if (isPdfPath(state.shared.current_file_path) and new_is_pdf) break :blk .preserve;
+        break :blk .close;
+    } else .close;
     if (!same_doc) state.shared.rotation = 0;
     if (isPdfPath(state.shared.current_file_path) and !isPdfPath(new_path)) release_pdf_out.* = true;
 
@@ -987,7 +997,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
     }
 
     if (!same_file) {
-        state.shared.zoom = 1.0;
+        if (keep_search != .preserve) state.shared.zoom = 1.0;
         state.shared.yaw = 0.0;
         state.shared.pitch = 0.0;
         state.shared.pan_x = 0.0;
@@ -1037,7 +1047,17 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
         .stream => state.shared.pending_post_load.clear(state.gpa),
         .video_reopen => unreachable,
     }
-    if (keep_search) search_bar.startSearchLocked(state, .from_viewport);
+    switch (keep_search) {
+        .reset_and_restart => search_bar.startSearchLocked(state, .from_viewport),
+        .preserve => {
+            if (state.shared.search.pdf_waiting_full and state.shared.decoded == .image and state.shared.decoded.image.total_pages > 0) {
+                search_bar.startSearchLocked(state, .from_viewport);
+            } else if (state.shared.search.active_valid) {
+                state.shared.search.scroll_pending = true;
+            }
+        },
+        .close => {},
+    }
     return .committed;
 }
 

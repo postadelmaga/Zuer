@@ -18,6 +18,7 @@
 //!   controlla periodicamente un `cancel` atomico.
 
 const std = @import("std");
+const aspect_fit = @import("aspect_fit.zig");
 const decoder_mod = @import("decoder_abi.zig");
 const md = @import("md_parse.zig");
 
@@ -50,12 +51,28 @@ pub const TableMatch = struct {
     byte_end: u32,
 };
 
+/// Match in una pagina PDF (`page` 1-based): rettangolo normalizzato in `[0, 1]`,
+/// origine in alto a sinistra, già nell'orientamento della pagina renderizzata
+/// (`/Rotate` e `CropBox` già applicati dal backend).
+pub const PdfMatch = struct {
+    page: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+};
+
 /// Risultato di una ricerca (posseduto dal chiamante: liberare con `deinit`).
+/// Nota: per `.pdf` lo slice può essere una vista dentro un buffer gestito da
+/// `search_bar.State` (`pdf_buf`), quindi `deinit` libera solo le varianti
+/// possedute direttamente; i test che allocano `.pdf` a mano lo liberano con
+/// `gpa.free`.
 pub const Results = union(enum) {
     none,
     text: []TextMatch,
     markdown: []MdMatch,
     table: []TableMatch,
+    pdf: []PdfMatch,
 
     pub fn len(self: Results) usize {
         return switch (self) {
@@ -63,6 +80,7 @@ pub const Results = union(enum) {
             .text => |s| s.len,
             .markdown => |s| s.len,
             .table => |s| s.len,
+            .pdf => |s| s.len,
         };
     }
 
@@ -72,6 +90,7 @@ pub const Results = union(enum) {
             .text => |s| gpa.free(s),
             .markdown => |s| gpa.free(s),
             .table => |s| gpa.free(s),
+            .pdf => |s| gpa.free(s),
         }
         self.* = .none;
     }
@@ -1236,4 +1255,99 @@ test "collectLeadBytes: completo su tutti i codepoint Unicode e sui confini dei 
         defer r.deinit(gpa);
         try testing.expectEqual(@as(usize, pair[1]), r.results.len());
     }
+}
+
+// ── Ricerca nei PDF: ordine pagine e proiezione a schermo (#70) ──────────────
+
+/// Restituisce il numero di pagina (1-based) al passo `step_idx` (`0..total-1`)
+/// partendo da `start_page` (1-based) in avanti con wrap-around alla pagina 1.
+pub fn pdfPageOrder(start_page: u32, total_pages: u32, step_idx: u32) u32 {
+    if (total_pages == 0) return 1;
+    const base = if (start_page >= 1 and start_page <= total_pages) start_page - 1 else 0;
+    return ((base + step_idx) % total_pages) + 1;
+}
+
+/// Proietta un `PdfMatch` (normalizzato `[0, 1]`, origine in alto a sinistra
+/// nell'orientamento nativo della pagina PDF renderizzata) in coordinate
+/// finestra `W×H`, tenendo conto della rotazione utente (`rotation`: quarti di
+/// giro orari via tasto `r`), di `aspect_fit`, `zoom` e `pan_x/pan_y`.
+pub fn pdfRectToScreen(
+    m: PdfMatch,
+    W: u32,
+    H: u32,
+    src_w: u32,
+    src_h: u32,
+    rotation: u2,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+) ?ScreenRect {
+    if (W == 0 or H == 0 or src_w == 0 or src_h == 0) return null;
+    const rot_coords: [4]f32 = switch (rotation) {
+        0 => .{ m.x0, m.y0, m.x1, m.y1 },
+        1 => .{ 1.0 - m.y1, m.x0, 1.0 - m.y0, m.x1 },
+        2 => .{ 1.0 - m.x1, 1.0 - m.y1, 1.0 - m.x0, 1.0 - m.y0 },
+        3 => .{ m.y0, 1.0 - m.x1, m.y1, 1.0 - m.x0 },
+    };
+    const log_w = if (rotation == 1 or rotation == 3) src_h else src_w;
+    const log_h = if (rotation == 1 or rotation == 3) src_w else src_h;
+    const fit = aspect_fit.sizePx(log_w, log_h, W, H) orelse return null;
+    const zs = aspect_fit.pixels(fit, zoom);
+    const fit_w_f: f32 = @floatFromInt(zs[0]);
+    const fit_h_f: f32 = @floatFromInt(zs[1]);
+    const fit_x: f32 = @floatFromInt(@divFloor(@as(i32, @intCast(W)) - @as(i32, @intCast(zs[0])), 2) + @as(i32, @intFromFloat(pan_x)));
+    const fit_y: f32 = @floatFromInt(@divFloor(@as(i32, @intCast(H)) - @as(i32, @intCast(zs[1])), 2) + @as(i32, @intFromFloat(pan_y)));
+    return .{
+        .x0 = fit_x + rot_coords[0] * fit_w_f,
+        .y0 = fit_y + rot_coords[1] * fit_h_f,
+        .x1 = fit_x + rot_coords[2] * fit_w_f,
+        .y1 = fit_y + rot_coords[3] * fit_h_f,
+    };
+}
+
+test "pdfPageOrder: parte dalla pagina corrente e fa wrap alla 1" {
+    try testing.expectEqual(@as(u32, 3), pdfPageOrder(3, 5, 0));
+    try testing.expectEqual(@as(u32, 4), pdfPageOrder(3, 5, 1));
+    try testing.expectEqual(@as(u32, 5), pdfPageOrder(3, 5, 2));
+    try testing.expectEqual(@as(u32, 1), pdfPageOrder(3, 5, 3));
+    try testing.expectEqual(@as(u32, 2), pdfPageOrder(3, 5, 4));
+}
+
+test "pdfRectToScreen: rotazioni 0/90/180/270, zoom e pan" {
+    // Pagina 400x800 in finestra 800x800: fit = 400x800, fit_x = 200, fit_y = 0.
+    const m: PdfMatch = .{ .page = 1, .x0 = 0.1, .y0 = 0.2, .x1 = 0.3, .y1 = 0.25 };
+    const r0 = pdfRectToScreen(m, 800, 800, 400, 800, 0, 1.0, 0, 0).?;
+    try testing.expectApproxEqAbs(@as(f32, 240), r0.x0, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 320), r0.x1, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 160), r0.y0, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 200), r0.y1, 0.5);
+
+    // Rotazione 90° oraria: dims ruotate = 800x400, fit = 800x400, fit_x = 0, fit_y = 200.
+    // x' = [1 - 0.25, 1 - 0.2] = [0.75, 0.80] -> [600, 640]; y' = [0.1, 0.3] -> [240, 320].
+    const r1 = pdfRectToScreen(m, 800, 800, 400, 800, 1, 1.0, 0, 0).?;
+    try testing.expectApproxEqAbs(@as(f32, 600), r1.x0, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 640), r1.x1, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 240), r1.y0, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 320), r1.y1, 0.5);
+
+    // Rotazione 180°: fit = 400x800, fit_x = 200, fit_y = 0.
+    // x' = [0.7, 0.9] -> [480, 560]; y' = [0.75, 0.80] -> [600, 640].
+    const r2 = pdfRectToScreen(m, 800, 800, 400, 800, 2, 1.0, 0, 0).?;
+    try testing.expectApproxEqAbs(@as(f32, 480), r2.x0, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 560), r2.x1, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 600), r2.y0, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 640), r2.y1, 0.5);
+
+    // Rotazione 270° oraria: dims ruotate = 800x400, fit_x = 0, fit_y = 200.
+    // x' = [0.2, 0.25] -> [160, 200]; y' = [0.7, 0.9] -> [480, 560].
+    const r3 = pdfRectToScreen(m, 800, 800, 400, 800, 3, 1.0, 0, 0).?;
+    try testing.expectApproxEqAbs(@as(f32, 160), r3.x0, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 200), r3.x1, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 480), r3.y0, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 560), r3.y1, 0.5);
+
+    // Zoom 2x + pan (50, -30) su rot=0: fit = 800x1600, fit_x = 50, fit_y = -430.
+    const rz = pdfRectToScreen(m, 800, 800, 400, 800, 0, 2.0, 50, -30).?;
+    try testing.expectApproxEqAbs(@as(f32, 50 + 80), rz.x0, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, -430 + 320), rz.y0, 0.5);
 }

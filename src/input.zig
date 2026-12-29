@@ -752,19 +752,22 @@ pub fn textCallback(win: *zrame.Window, bytes: [4]u8, len: u8, user: ?*anyopaque
 fn handleSearchKey(app_state: *GuiAppState, key: u32, ctrl: bool, shift: bool) bool {
     var nav_delta: i2 = 0;
     var scroll_delta: f32 = 0;
+    var pdf_page_move: ?PageMove = null;
+    var pdf_jump_path: ?[]u8 = null;
     var copy_buf: ?[]u8 = null;
     {
         app_state.shared.mutex.lockUncancelable(app_state.io);
         defer app_state.shared.mutex.unlock(app_state.io);
         if (!app_state.shared.search.open) return false;
         app_state.shared.ui_idle_s = 0;
+        const is_pdf = !app_state.shared.is_text and isPdfPath(app_state.shared.current_file_path);
         if (ctrl) {
             switch (key) {
                 KEY_A => search_bar.editQueryLocked(app_state, .select_all),
                 KEY_C => {
                     const q = &app_state.shared.search.query;
                     const field_sel = q.selectedText();
-                    const doc_has_sel = app_state.shared.sel_active and
+                    const doc_has_sel = app_state.shared.is_text and app_state.shared.sel_active and
                         !(app_state.shared.sel_a[0] == app_state.shared.sel_b[0] and
                             app_state.shared.sel_a[1] == app_state.shared.sel_b[1]) and
                         selectableRowCount(app_state) > 0;
@@ -787,7 +790,7 @@ fn handleSearchKey(app_state: *GuiAppState, key: u32, ctrl: bool, shift: bool) b
             }
         } else switch (key) {
             KEY_ESC => search_bar.closeLocked(app_state),
-            KEY_ENTER, KEY_KPENTER => search_bar.stepLocked(app_state, if (shift) -1 else 1),
+            KEY_ENTER, KEY_KPENTER => pdf_jump_path = search_bar.stepLocked(app_state, if (shift) -1 else 1),
             KEY_LEFT => search_bar.editQueryLocked(app_state, .{ .left = .{ .word = false, .extend = shift } }),
             KEY_RIGHT => search_bar.editQueryLocked(app_state, .{ .right = .{ .word = false, .extend = shift } }),
             KEY_HOME => search_bar.editQueryLocked(app_state, .{ .home = shift }),
@@ -796,8 +799,16 @@ fn handleSearchKey(app_state: *GuiAppState, key: u32, ctrl: bool, shift: bool) b
             KEY_DELETE => search_bar.editQueryLocked(app_state, .{ .delete = false }),
             KEY_UP => nav_delta = -1,
             KEY_DOWN => nav_delta = 1,
-            KEY_PGUP => scroll_delta = -scroll_step * 10,
-            KEY_PGDOWN => scroll_delta = scroll_step * 10,
+            KEY_PGUP => if (is_pdf) {
+                pdf_page_move = .prev;
+            } else {
+                scroll_delta = -scroll_step * 10;
+            },
+            KEY_PGDOWN => if (is_pdf) {
+                pdf_page_move = .next;
+            } else {
+                scroll_delta = scroll_step * 10;
+            },
             // Qualsiasi altro tasto (f, r, v, e, y, h, i, 0, Spazio...) viene
             // consumato qui: il carattere corrispondente entra via `textCallback`.
             else => {},
@@ -807,6 +818,11 @@ fn handleSearchKey(app_state: *GuiAppState, key: u32, ctrl: bool, shift: bool) b
         clipboard.copyAsync(txt);
         app_state.gpa.free(txt);
     }
+    if (pdf_jump_path) |p| {
+        defer app_state.gpa.free(p);
+        nav.postLoad(app_state, p);
+    }
+    if (pdf_page_move) |mv| _ = changePdfPage(app_state, mv);
     if (nav_delta != 0) nav.navigate(app_state, nav_delta);
     if (scroll_delta != 0) scrollText(app_state, scroll_delta);
     return true;
@@ -853,8 +869,8 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     // Esc chiude prima un eventuale popup guida/info aperto sopra il documento.
     if (key == KEY_ESC and closePopup(app_state)) return;
 
-    // Ctrl+F (⌘F su macOS): apre la barra di ricerca su testo/codice/Markdown/tabelle
-    // (o seleziona tutto il campo se già aperta). No-op su immagini, video, 3D e PDF.
+    // Ctrl+F (⌘F su macOS): apre la barra di ricerca su testo/codice/Markdown/tabelle/PDF
+    // (o seleziona tutto il campo se già aperta). No-op su immagini, video e 3D.
     if (ctrl and key == KEY_F) {
         app_state.shared.mutex.lockUncancelable(app_state.io);
         if (search_bar.isSearchableLocked(app_state)) {

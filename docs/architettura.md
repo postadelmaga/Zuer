@@ -72,15 +72,18 @@ azione).
 - **ricerca nel documento** — `doc_search.zig` (motore puro senza dipendenze GUI:
   smart-case Unicode per ASCII/latino accentato/greco/cirillico, testo/codice,
   Markdown sul testo leggibile senza sintassi, tabelle CSV/workbook per cella,
-  tetto a 100.000 match, annullamento atomico, coda incrementale per `-f`) e
-  `search_bar.zig` (stato con `zicro.line_edit.LineEdit`, `CancelToken` con
-  refcount, worker asincrono `.interactive` sullo scheduler globale, scorrimento
-  verticale/orizzontale verso il match attivo e pillola compatta in alto a destra).
-  La condivisione sicura di `shared.decoded` fra `rasterizeText`, `search_bar`,
-  `nav.clearOutgoingContentLocked` e `followPoll` (`-f`) usa il contatore
-  `decoded_pin_count` + lista `decoded_retired` svuotata e liberata fuori da
-  `shared.mutex` all'ultimo de-pin (in `-f` con pin attivo `followPoll` alloca un
-  nuovo buffer e ritira il vecchio invece di chiamare `realloc`).
+  proiezione `pdfRectToScreen` con rotazione `r`, zoom e pan, tetto a 100.000
+  match, annullamento atomico, coda incrementale per `-f`) e `search_bar.zig`
+  (stato con `zicro.line_edit.LineEdit`, `CancelToken` con refcount, worker
+  asincrono `.interactive` su testo/Markdown/tabelle e worker `.background`
+  pagina-per-pagina per i PDF con lease `DocCache` rilasciato tra una pagina e
+  l'altra e pubblicazione incrementale dalla pagina corrente in avanti,
+  scorrimento/salto pagina verso il match attivo e pillola compatta in alto a
+  destra). La condivisione sicura di `shared.decoded` fra `rasterizeText`,
+  `search_bar`, `nav.clearOutgoingContentLocked` e `followPoll` (`-f`) usa il
+  contatore `decoded_pin_count` + lista `decoded_retired` svuotata e liberata
+  fuori da `shared.mutex` all'ultimo de-pin (in `-f` con pin attivo `followPoll`
+  alloca un nuovo buffer e ritira il vecchio invece di chiamare `realloc`).
 - **overlay** — `file_explorer.zig` (tasto `e`, con le miniature di `thumbs.zig`),
   `yt_search.zig` (tasto `y`, attraverso `ytdlp.zig`), `print.zig` (Ctrl+P).
 - **media** — `video.zig`, `video_decoder.zig` e i due motori: vedi [Media](#media).
@@ -116,10 +119,13 @@ Aggiungere un decoder = un file in `src/decoders/` con `plugin_name`, `pluginDec
 e `comptime { decoder.exportPlugin(@This()); }`, una riga in `formats.zig` e una voce
 nella lista di `build.zig`. Facoltativi: `pluginDecodeCoarse` (prima fase veloce),
 `plugin_content_prefix` (quanti byte del file servono; 0 = solo il percorso),
-`pluginSetHost` (servizi dell'host, vedi [Concorrenza](#concorrenza)) e
+`pluginSetHost` (servizi dell'host, vedi [Concorrenza](#concorrenza)),
 `pluginReleaseCache` (`zuer_release_cache(wait: bool)`, per rilasciare cache in RAM
 del plugin quando l'host cambia tipo di contenuto senza bloccare la finestra, o con
-attesa esplicita prima del `dlclose`).
+attesa esplicita prima del `dlclose`) e `pluginPdfSearchPage`
+(`zuer_pdf_search_page`, ABI v9: ricerca testuale su singola pagina PDF con
+rettangoli normalizzati `0..1` già ruotati/croppati; implementata su Poppler e
+PDFium con simboli opzionali, disattivata esplicitamente su macOS CoreGraphics).
 
 Dentro un plugin l'`io` dell'host non funziona (non attraversa il confine della
 libreria dinamica): file e processi passano da chiamate grezze, raccolte in due file.

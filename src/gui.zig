@@ -647,6 +647,7 @@ fn drawOverlaysLocked(
     ui_small: *?glyph.Raster,
     spin_frame: *u32,
     draw_popups: bool,
+    win_fullscreen: bool,
 ) void {
     if (state.shared.search.open or state.shared.fx.isActive() or state.shared.yt.isActive() or
         (draw_popups and (state.shared.help or state.shared.info or state.shared.print.phase != .none)))
@@ -661,7 +662,7 @@ fn drawOverlaysLocked(
         if (ui_small.*) |*sm| drawLinkPillLocked(state, buf, W, H, sm);
     }
     if (state.shared.search.open and !state.shared.fx.isActive() and !state.shared.yt.isActive()) {
-        if (uiFonts(ui_body, ui_small)) |f| search_bar.draw(buf, W, H, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0);
+        if (uiFonts(ui_body, ui_small)) |f| search_bar.draw(buf, W, H, state, f, @as(f32, @floatFromInt(spin_frame.*)) / 60.0, win_fullscreen);
         if (state.shared.search.searching) spin_frame.* +%= 1;
     }
     if (state.shared.fx.isActive()) {
@@ -865,7 +866,7 @@ fn renderWorker(
                 loader_clean_w = 0;
                 full_frame_w = 0;
                 var ov_spin = spin_frame;
-                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &ov_spin, false);
+                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &ov_spin, false, win.fullscreen);
                 state.shared.mutex.unlock(state.io);
             } else {
                 loader_clean_w = cur_w;
@@ -1026,7 +1027,7 @@ fn renderWorker(
                         vid_full_w = fr.w;
                         vid_full_h = fr.h;
                     }
-                    drawOverlaysLocked(state, composited_rgba.*, fr.w, fr.h, &name_raster, &ui_body, &ui_small, &spin_frame, true);
+                    drawOverlaysLocked(state, composited_rgba.*, fr.w, fr.h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen);
                 }
                 vid_pw = cur_w;
                 vid_ph = cur_h;
@@ -1383,6 +1384,7 @@ fn renderWorker(
                             .table => |ms| if (doc.table) |*tl| {
                                 text_render.drawTableMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, tl, ms, act_idx);
                             },
+                            .pdf => {},
                         }
                     }
                 }
@@ -1426,9 +1428,17 @@ fn renderWorker(
                     const vz = input.viewZoom(state.shared.zoom, pdf_fs, cur_w, cur_h, dims[0], dims[1]);
                     // Mantieni l'immagine sempre centrata / dentro i bordi (no re-center manuale).
                     input.clampImagePan(&state.shared.pan_x, &state.shared.pan_y, vz, cur_w, cur_h, dims[0], dims[1]);
+                    if (state.shared.search.open and state.shared.search.results == .pdf and state.shared.search.scroll_pending) {
+                        search_bar.scrollToActivePdfLocked(state, cur_w, cur_h, vz);
+                    }
                     // Catena mip nell'orientamento nativo (nessun rebuild su rotazione o cambio sfondo).
                     state.shared.mips.ensure(state.gpa, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.static_serial, state.shared.static_has_alpha);
                     compose.composeFrame(composited_rgba.*, cur_w, cur_h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, &state.shared.mips, state.shared.static_has_alpha, state.shared.alpha_bg);
+                    if (state.shared.search.open and state.shared.search.results == .pdf and state.shared.search.results.pdf.len > 0) {
+                        const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(state.shared.current_file_path).pageNumber());
+                        const act_idx: ?usize = if (state.shared.search.active_valid) state.shared.search.active else null;
+                        text_render.drawPdfMatches(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, cur_page, state.shared.search.results.pdf, act_idx);
+                    }
                 }
             }
 
@@ -1445,7 +1455,7 @@ fn renderWorker(
                 } else {
                     print_mod.button.store(0, .monotonic);
                 }
-                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true);
+                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen);
                 did_compose = true;
             }
         }
@@ -1543,7 +1553,7 @@ fn renderWorker(
                 // Overlay (esploratore file + YouTube) anche sulle mesh: qui il frame
                 // è composto fuori dal lock, quindi lo stato va riletto sotto mutex.
                 state.shared.mutex.lockUncancelable(state.io);
-                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true);
+                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen);
                 state.shared.mutex.unlock(state.io);
                 did_compose = true;
             } else if (mesh_reuse) {

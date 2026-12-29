@@ -2132,7 +2132,7 @@ const match_active_alpha: u8 = 145;
 const match_active_border = [3]u8{ 255, 185, 80 };
 const match_active_border_alpha: u8 = 235;
 
-fn blendMatchRect(buf: []u8, W: u32, H: u32, x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32, clip_x0: i32, clip_x1: i32, clip_y0: i32, clip_y1: i32, active: bool) void {
+pub fn blendMatchRect(buf: []u8, W: u32, H: u32, x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32, clip_x0: i32, clip_x1: i32, clip_y0: i32, clip_y1: i32, active: bool) void {
     const xa = @max(x0_in, clip_x0);
     const xb = @min(x1_in, clip_x1);
     const ya = @max(y0_in, clip_y0);
@@ -2584,6 +2584,39 @@ pub fn firstVisibleMatchIndex(dl: *const DocLayout, results: doc_search.Results,
             const idx = doc_search.firstTableMatchFromRow(ms, row_u);
             return if (idx < ms.len) idx else 0;
         },
+        .pdf => return 0,
+    }
+}
+
+/// Evidenzia i match di ricerca PDF sulla pagina `page` (1-based) proiettando
+/// ciascun rettangolo normalizzato nello spazio finestra con `rotation`, `zoom`
+/// e `pan_x/pan_y` identici a `compose.composeFrame`.
+pub fn drawPdfMatches(
+    buf: []u8,
+    W: u32,
+    H: u32,
+    src_w: u32,
+    src_h: u32,
+    rotation: u2,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    page: u32,
+    matches: []const doc_search.PdfMatch,
+    active_idx: ?usize,
+) void {
+    if (matches.len == 0 or W == 0 or H == 0 or src_w == 0 or src_h == 0) return;
+    const Wi: i32 = @intCast(W);
+    const Hi: i32 = @intCast(H);
+    for (matches, 0..) |m, mi| {
+        if (m.page != page) continue;
+        const sr = doc_search.pdfRectToScreen(m, W, H, src_w, src_h, rotation, zoom, pan_x, pan_y) orelse continue;
+        const x0: i32 = @intFromFloat(@floor(sr.x0));
+        const y0: i32 = @intFromFloat(@floor(sr.y0));
+        const x1: i32 = @intFromFloat(@ceil(sr.x1));
+        const y1: i32 = @intFromFloat(@ceil(sr.y1));
+        const is_active = if (active_idx) |ai| ai == mi else false;
+        blendMatchRect(buf, W, H, x0, y0, x1, y1, 0, Wi, 0, Hi, is_active);
     }
 }
 

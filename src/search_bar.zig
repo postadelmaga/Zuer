@@ -24,10 +24,13 @@ const doc_search = @import("doc_search.zig");
 const text_render = @import("text_render.zig");
 const md_layout = @import("md_layout.zig");
 const compose = @import("compose.zig");
+const aspect_fit = @import("aspect_fit.zig");
 const scheduler = @import("scheduler.zig");
 const clipboard = @import("clipboard.zig");
 const decoder_mod = @import("decoder.zig");
 const gui_state_mod = @import("gui_state.zig");
+const nav = @import("nav.zig");
+const input = @import("input.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
 
 pub const max_matches: usize = doc_search.default_max_matches;
@@ -81,8 +84,18 @@ pub const State = struct {
     gen: u64 = 0,
     searching: bool = false,
     /// Risultati della ricerca corrente (offset nel contenuto, invarianti a
-    /// zoom/ridimensionamento). Posseduti e liberati con `state.gpa`.
+    /// zoom/ridimensionamento). Per `.pdf` lo slice punta a `pdf_buf.items`.
     results: doc_search.Results = .none,
+    /// Buffer dinamico per i risultati incrementali della ricerca PDF pagina per
+    /// pagina (posseduto da `State`, liberato con `state.gpa`).
+    pdf_buf: std.ArrayList(doc_search.PdfMatch) = .empty,
+    /// Vero se il backend PDF corrente non supporta la ricerca testuale (es.
+    /// simboli assenti nella libreria di sistema).
+    pdf_unsupported: bool = false,
+    /// Vero se una ricerca PDF è stata chiesta mentre era a schermo il tier
+    /// coarse (`total_pages == 0`): riparte appena `commitInstallLocked`
+    /// installa il tier full dello stesso documento.
+    pdf_waiting_full: bool = false,
     capped: bool = false,
     active: usize = 0,
     active_valid: bool = false,
@@ -131,15 +144,38 @@ pub const ActivePolicy = enum {
     preserve,
 };
 
-/// Contenuto corrente ricercabile nella Parte A (testo, codice, Markdown,
-/// CSV, workbook; esclusi immagini, video, 3D e PDF fino alla Parte B).
+/// Contenuto corrente ricercabile: testo, codice, Markdown, CSV, workbook e PDF
+/// (su macOS CoreGraphics non ha ricerca testuale, quindi i PDF restano esclusi).
 /// Con `shared.mutex` acquisito.
 pub fn isSearchableLocked(state: *const GuiAppState) bool {
-    if (!state.shared.is_text or state.shared.loading) return false;
-    return switch (state.shared.decoded) {
-        .text, .markdown, .csv, .workbook => true,
-        else => false,
-    };
+    if (state.shared.loading) return false;
+    if (state.shared.is_text) {
+        return switch (state.shared.decoded) {
+            .text, .markdown, .csv, .workbook => true,
+            else => false,
+        };
+    }
+    if (state.shared.decoded == .image and gui_state_mod.isPdfPath(state.shared.current_file_path)) {
+        if (comptime builtin.os.tag == .macos) return false;
+        return true;
+    }
+    return false;
+}
+
+/// Libera `s.results` in sicurezza tenendo conto che `.pdf` è una vista di
+/// `s.pdf_buf.items`. Se `free_pdf_buf` è vero libera anche la capacità di `pdf_buf`.
+fn clearResultsLocked(s: *State, gpa: std.mem.Allocator, free_pdf_buf: bool) void {
+    if (s.results == .pdf) {
+        s.results = .none;
+    } else {
+        s.results.deinit(gpa);
+    }
+    if (free_pdf_buf) {
+        s.pdf_buf.deinit(gpa);
+        s.pdf_buf = .empty;
+    } else {
+        s.pdf_buf.clearRetainingCapacity();
+    }
 }
 
 /// Annulla l'eventuale ricerca in corso senza bloccare. Con `shared.mutex` acquisito.
@@ -160,9 +196,11 @@ pub fn deinit(state: *GuiAppState) void {
     const s = &state.shared.search;
     s.gen +%= 1;
     cancelActiveLocked(state);
-    s.results.deinit(state.gpa);
+    clearResultsLocked(s, state.gpa, true);
     s.cache.deinit(state.gpa);
     s.open = false;
+    s.pdf_unsupported = false;
+    s.pdf_waiting_full = false;
     s.active_valid = false;
     s.scroll_pending = false;
     state.shared.mutex.unlock(state.io);
@@ -174,10 +212,12 @@ pub fn closeLocked(state: *GuiAppState) void {
     const s = &state.shared.search;
     s.gen +%= 1;
     cancelActiveLocked(state);
-    s.results.deinit(state.gpa);
+    clearResultsLocked(s, state.gpa, true);
     s.cache.deinit(state.gpa);
     s.open = false;
     s.swallow_text = false;
+    s.pdf_unsupported = false;
+    s.pdf_waiting_full = false;
     s.capped = false;
     s.active = 0;
     s.active_valid = false;
@@ -196,7 +236,9 @@ pub fn resetResultsKeepOpenLocked(state: *GuiAppState) void {
     const s = &state.shared.search;
     s.gen +%= 1;
     cancelActiveLocked(state);
-    s.results.deinit(state.gpa);
+    clearResultsLocked(s, state.gpa, false);
+    s.pdf_unsupported = false;
+    s.pdf_waiting_full = false;
     s.capped = false;
     s.active = 0;
     s.active_valid = false;
@@ -311,15 +353,18 @@ fn pasteWorker(state: *GuiAppState) void {
 
 /// Invio (`delta = 1`) o Maiusc+Invio (`delta = -1`): avanza o arretra con
 /// wrap-around e chiede di portare il match attivo nel viewport.
+/// Per i PDF, se il nuovo match attivo cade su un'altra pagina restituisce il
+/// percorso `<clean>#<page>` (allocato con `state.gpa`, il chiamante chiama
+/// `nav.postLoad` FUORI da `shared.mutex` e lo libera); altrimenti `null`.
 /// Con `shared.mutex` acquisito.
-pub fn stepLocked(state: *GuiAppState, delta: i32) void {
+pub fn stepLocked(state: *GuiAppState, delta: i32) ?[]u8 {
     const s = &state.shared.search;
-    if (!s.open) return;
+    if (!s.open) return null;
     const total = s.results.len();
     if (total == 0) {
         // Se la ricerca era vuota ma c'è una query non ancora cercata, avviala.
         if (s.query.len > 0 and !s.searching) startSearchLocked(state, .from_viewport);
-        return;
+        return null;
     }
     if (!s.active_valid or s.active >= total) {
         s.active = if (delta < 0) total - 1 else 0;
@@ -331,6 +376,16 @@ pub fn stepLocked(state: *GuiAppState, delta: i32) void {
     }
     s.scroll_pending = true;
     state.shared.file_changed = true;
+
+    if (s.results == .pdf and s.active < s.results.pdf.len) {
+        const want_page = s.results.pdf[s.active].page;
+        const cur_target = decoder_mod.DocTarget.parse(state.shared.current_file_path);
+        const cur_page: u32 = @intCast(cur_target.pageNumber());
+        if (want_page != cur_page and cur_target.path.len > 0) {
+            return gui_state_mod.pdfPagePath(state.gpa, cur_target.path, want_page) catch null;
+        }
+    }
+    return null;
 }
 
 /// Chiamata da `followPoll` quando il file `-f` è stato troncato/ruotato:
@@ -516,7 +571,8 @@ fn commitFullResult(job: *SearchJob, outcome_in: doc_search.SearchOutcome, scann
             job.pinned = false;
         }
         if (job.gen == s.gen and !outcome.cancelled) {
-            old_results = s.results;
+            if (s.results != .pdf) old_results = s.results;
+            s.pdf_buf.clearRetainingCapacity();
             s.results = outcome.results;
             outcome.results = .none;
             s.capped = outcome.capped;
@@ -600,20 +656,285 @@ fn commitTailResult(job: *SearchJob, extra: *std.ArrayList(doc_search.TextMatch)
     gui_state_mod.freeRetiredDecoded(gpa, &retired);
 }
 
+/// Worker PDF a priorità `.background`: scandisce UNA pagina alla volta
+/// partendo dalla pagina corrente in avanti (con wrap-around alla 1), rilasciando
+/// il lease `DocCache` dopo ogni pagina e cedendo subito lo scheduler se arriva
+/// lavoro interattivo (es. cambio pagina). I risultati vengono pubblicati
+/// incrementalmente così il contatore cresce in tempo reale.
+const PdfSearchJob = struct {
+    task: scheduler.Task = .{
+        .run_fn = run,
+        .on_done = onDone,
+        .priority = .background,
+    },
+    state: *GuiAppState,
+    gen: u64,
+    clean_path: []u8,
+    total_pages: u32,
+    start_page: u32,
+    next_step: u32 = 0,
+    case_sensitive: bool,
+    query_buf: [256]u8 = undefined,
+    query_len: usize = 0,
+    cancel: *CancelToken,
+    resubmit: bool = false,
+
+    fn query(self: *const PdfSearchJob) []const u8 {
+        return self.query_buf[0..self.query_len];
+    }
+
+    fn run(t: *scheduler.Task) void {
+        const job: *PdfSearchJob = @fieldParentPtr("task", t);
+        const state = job.state;
+        const gpa = state.gpa;
+        job.resubmit = false;
+
+        if (job.cancel.cancelled.load(.acquire)) return;
+
+        // Se è in corso un decode interattivo (es. giro pagina PDF dell'utente),
+        // non competiamo col lease/CPU: cediamo subito e riprendiamo dopo una
+        // breve pausa cooperativa.
+        if (scheduler.foregroundActive()) {
+            state.io.sleep(.fromMilliseconds(15), .awake) catch {};
+            if (!job.cancel.cancelled.load(.acquire)) job.resubmit = true;
+            return;
+        }
+
+        // Lavora al più una pagina (o fino a 4 se nessuno sta contendendo lo
+        // scheduler), rilasciando comunque il lease DocCache a ogni singola
+        // pagina dentro `decoder_mod.searchPdfPage`.
+        var batch_pages: u32 = 0;
+        while (job.next_step < job.total_pages and batch_pages < 4) : (batch_pages += 1) {
+            if (job.cancel.cancelled.load(.acquire)) return;
+            if (batch_pages > 0 and (scheduler.foregroundActive() or scheduler.shouldYield(.background))) {
+                job.resubmit = true;
+                return;
+            }
+
+            const page = doc_search.pdfPageOrder(job.start_page, job.total_pages, job.next_step);
+            var out = decoder_mod.searchPdfPage(job.clean_path, page, job.query(), job.case_sensitive, state.io, gpa);
+            defer out.deinit(gpa);
+
+            if (job.cancel.cancelled.load(.acquire)) return;
+
+            switch (out) {
+                .unsupported => {
+                    state.shared.mutex.lockUncancelable(state.io);
+                    const s = &state.shared.search;
+                    if (job.gen == s.gen) {
+                        s.pdf_unsupported = true;
+                        s.searching = false;
+                        if (s.active_cancel == job.cancel) {
+                            job.cancel.release(gpa);
+                            s.active_cancel = null;
+                        }
+                        state.shared.file_changed = true;
+                    }
+                    state.shared.mutex.unlock(state.io);
+                    return;
+                },
+                .err => {
+                    // PDF cifrato, corrotto o cancellato durante la ricerca: termina
+                    // pulitamente senza crash né spam.
+                    state.shared.mutex.lockUncancelable(state.io);
+                    const s = &state.shared.search;
+                    if (job.gen == s.gen) {
+                        s.searching = false;
+                        if (s.active_cancel == job.cancel) {
+                            job.cancel.release(gpa);
+                            s.active_cancel = null;
+                        }
+                        state.shared.file_changed = true;
+                    }
+                    state.shared.mutex.unlock(state.io);
+                    return;
+                },
+                .ok => |rects| {
+                    var jump_path: ?[]u8 = null;
+                    var hit_cap = false;
+                    if (rects.len > 0) {
+                        state.shared.mutex.lockUncancelable(state.io);
+                        const s = &state.shared.search;
+                        if (job.gen == s.gen) {
+                            const was_empty = !s.active_valid;
+                            for (rects) |r| {
+                                if (s.pdf_buf.items.len >= max_matches) {
+                                    s.capped = true;
+                                    hit_cap = true;
+                                    break;
+                                }
+                                s.pdf_buf.append(gpa, .{
+                                    .page = page,
+                                    .x0 = r.x0,
+                                    .y0 = r.y0,
+                                    .x1 = r.x1,
+                                    .y1 = r.y1,
+                                }) catch break;
+                            }
+                            s.results = .{ .pdf = s.pdf_buf.items };
+                            if (was_empty and s.pdf_buf.items.len > 0) {
+                                s.active = 0;
+                                s.active_valid = true;
+                                s.scroll_pending = true;
+                                const cur_target = decoder_mod.DocTarget.parse(state.shared.current_file_path);
+                                const cur_page: u32 = @intCast(cur_target.pageNumber());
+                                if (page != cur_page and cur_target.path.len > 0) {
+                                    jump_path = gui_state_mod.pdfPagePath(gpa, cur_target.path, page) catch null;
+                                }
+                            }
+                            state.shared.file_changed = true;
+                        }
+                        state.shared.mutex.unlock(state.io);
+                    }
+                    if (jump_path) |jp| {
+                        defer gpa.free(jp);
+                        nav.enqueueLoad(state, jp);
+                    }
+                    job.next_step += 1;
+                    if (hit_cap) {
+                        job.next_step = job.total_pages;
+                        break;
+                    }
+                },
+            }
+        }
+
+        if (job.next_step < job.total_pages and !job.cancel.cancelled.load(.acquire)) {
+            job.resubmit = true;
+            return;
+        }
+
+        // Scansione completata (o cap raggiunto).
+        state.shared.mutex.lockUncancelable(state.io);
+        const s = &state.shared.search;
+        if (job.gen == s.gen) {
+            s.searching = false;
+            if (s.active_cancel == job.cancel) {
+                job.cancel.release(gpa);
+                s.active_cancel = null;
+            }
+            state.shared.file_changed = true;
+        }
+        state.shared.mutex.unlock(state.io);
+    }
+
+    fn onDone(t: *scheduler.Task) void {
+        const job: *PdfSearchJob = @fieldParentPtr("task", t);
+        const gpa = job.state.gpa;
+        if (t.state == .done and job.resubmit and !job.cancel.cancelled.load(.acquire)) {
+            job.resubmit = false;
+            if (scheduler.get()) |sch| {
+                if (sch.submit(&job.task)) |_| return else |_| {}
+            }
+        }
+        // Se la risottomissione fallisce (scheduler in chiusura o coda piena),
+        // spegni lo spinner se siamo ancora la generazione attiva.
+        if (job.resubmit) {
+            job.state.shared.mutex.lockUncancelable(job.state.io);
+            const s = &job.state.shared.search;
+            if (job.gen == s.gen) {
+                s.searching = false;
+                if (s.active_cancel == job.cancel) {
+                    job.cancel.release(gpa);
+                    s.active_cancel = null;
+                }
+                job.state.shared.file_changed = true;
+            }
+            job.state.shared.mutex.unlock(job.state.io);
+        }
+        gpa.free(job.clean_path);
+        job.cancel.release(gpa);
+        gpa.destroy(job);
+    }
+};
+
+fn submitPdfJobLocked(state: *GuiAppState) void {
+    const gpa = state.gpa;
+    const s = &state.shared.search;
+    const sch = scheduler.get() orelse return;
+    if (state.shared.decoded != .image) return;
+    const total = state.shared.decoded.image.total_pages;
+    if (total == 0) {
+        // Ancora sul tier coarse (`total_pages == 0`): tieni acceso lo spinner
+        // e avvia la ricerca appena `commitInstallLocked` installa il tier full.
+        clearResultsLocked(s, gpa, false);
+        s.pdf_unsupported = false;
+        s.pdf_waiting_full = true;
+        s.searching = true;
+        state.shared.file_changed = true;
+        return;
+    }
+    s.pdf_waiting_full = false;
+
+    const target = decoder_mod.DocTarget.parse(state.shared.current_file_path);
+    if (target.path.len == 0) return;
+
+    clearResultsLocked(s, gpa, false);
+    s.results = .{ .pdf = s.pdf_buf.items };
+    s.pdf_unsupported = false;
+    s.capped = false;
+    s.active = 0;
+    s.active_valid = false;
+    s.scroll_pending = false;
+
+    const clean_copy = gpa.dupe(u8, target.path) catch return;
+    const tok = gpa.create(CancelToken) catch {
+        gpa.free(clean_copy);
+        return;
+    };
+    tok.* = .{};
+    const job = gpa.create(PdfSearchJob) catch {
+        gpa.free(clean_copy);
+        gpa.destroy(tok);
+        return;
+    };
+    const cq = doc_search.CompiledQuery.compile(s.query.text());
+    job.* = .{
+        .state = state,
+        .gen = s.gen,
+        .clean_path = clean_copy,
+        .total_pages = total,
+        .start_page = @intCast(std.math.clamp(target.pageNumber(), 1, total)),
+        .case_sensitive = cq.case_sensitive,
+        .query_len = s.query.len,
+        .cancel = tok,
+    };
+    @memcpy(job.query_buf[0..s.query.len], s.query.text());
+
+    s.active_cancel = tok;
+    s.searching = true;
+    state.shared.file_changed = true;
+
+    sch.submit(&job.task) catch {
+        s.active_cancel = null;
+        s.searching = false;
+        gpa.free(clean_copy);
+        gpa.destroy(tok);
+        gpa.destroy(job);
+    };
+}
+
 /// Avvia una ricerca completa sul contenuto corrente. Con `shared.mutex` acquisito.
 pub fn startSearchLocked(state: *GuiAppState, policy: ActivePolicy) void {
     const s = &state.shared.search;
     s.gen +%= 1;
     cancelActiveLocked(state);
     s.scanned_len = 0;
+    s.pdf_unsupported = false;
+    s.pdf_waiting_full = false;
 
     if (!isSearchableLocked(state) or s.query.len == 0) {
-        s.results.deinit(state.gpa);
+        clearResultsLocked(s, state.gpa, false);
         s.capped = false;
         s.active = 0;
         s.active_valid = false;
         s.scroll_pending = false;
         state.shared.file_changed = true;
+        return;
+    }
+
+    if (state.shared.decoded == .image and gui_state_mod.isPdfPath(state.shared.current_file_path)) {
+        submitPdfJobLocked(state);
         return;
     }
 
@@ -819,7 +1140,46 @@ pub fn activeMatchRectLocked(state: *const GuiAppState) ?text_render.MatchRect {
             if (s.active >= ms.len) return null;
             return text_render.tableMatchRect(dl, ms[s.active]);
         },
+        .pdf => return null,
     }
+}
+
+/// Porta in vista il match attivo di un PDF aggiustando `pan_x`/`pan_y` SOLO se
+/// il rettangolo del match è fuori dal viewport (o coperto dalla barra).
+/// Chiamata dal render worker nel ramo immagine/PDF prima di `composeFrame`.
+/// Con `shared.mutex` acquisito.
+pub fn scrollToActivePdfLocked(state: *GuiAppState, cur_w: u32, cur_h: u32, vz: f32) void {
+    const s = &state.shared.search;
+    if (!s.scroll_pending or s.results != .pdf or !s.active_valid) return;
+    if (s.active >= s.results.pdf.len) {
+        s.scroll_pending = false;
+        return;
+    }
+    const m = s.results.pdf[s.active];
+    const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(state.shared.current_file_path).pageNumber());
+    if (m.page != cur_page) return; // la pagina del match sta ancora caricando
+    s.scroll_pending = false;
+
+    const sw = state.shared.static_w;
+    const sh = state.shared.static_h;
+    if (sw == 0 or sh == 0) return;
+    const sr = doc_search.pdfRectToScreen(m, cur_w, cur_h, sw, sh, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y) orelse return;
+    const wf: f32 = @floatFromInt(cur_w);
+    const hf: f32 = @floatFromInt(cur_h);
+    const pad_x: f32 = @min(36.0, wf * 0.15);
+    const top_pad: f32 = @min(@as(f32, @floatFromInt(bar_margin + bar_h + 14)), hf * 0.40);
+    const bot_pad: f32 = @min(36.0, hf * 0.25);
+
+    if (sr.x0 < pad_x or sr.x1 > wf - pad_x) {
+        const cx = (sr.x0 + sr.x1) * 0.5;
+        state.shared.pan_x += (wf * 0.5) - cx;
+    }
+    if (sr.y0 < top_pad or sr.y1 > hf - bot_pad) {
+        const cy = (sr.y0 + sr.y1) * 0.5;
+        state.shared.pan_y += (hf * 0.45) - cy;
+    }
+    const dims = compose.rotatedDims(sw, sh, state.shared.rotation);
+    input.clampImagePan(&state.shared.pan_x, &state.shared.pan_y, vz, cur_w, cur_h, dims[0], dims[1]);
 }
 
 /// Porta in vista il match attivo (verticale + orizzontale per CSV/tabelle)
@@ -910,7 +1270,7 @@ fn barCacheKey(s: *const State, bw: i32, fonts: ui.Fonts) u64 {
     const total = s.results.len();
     h.update(std.mem.asBytes(&total));
     h.update(std.mem.asBytes(&s.active));
-    h.update(&.{ @intFromBool(s.active_valid), @intFromBool(s.capped), @intFromBool(s.searching) });
+    h.update(&.{ @intFromBool(s.active_valid), @intFromBool(s.capped), @intFromBool(s.searching), @intFromBool(s.pdf_unsupported) });
     h.update(std.mem.asBytes(&fonts.body.ascent));
     h.update(std.mem.asBytes(&fonts.small.ascent));
     return h.final();
@@ -966,7 +1326,7 @@ fn blitBarCached(buf: []u8, W: u32, H: u32, src: []const u8, sw: u32, sh: u32, d
 /// Se il match attivo si trova in cima a destra (non scrollabile oltre 0) e
 /// verrebbe coperto dalla barra, la sposta temporaneamente sotto la riga del
 /// match così il risultato resta sempre leggibile. Con `shared.mutex` acquisito.
-pub fn draw(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fonts, spin_phase: f32) void {
+pub fn draw(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fonts, spin_phase: f32, win_fullscreen: bool) void {
     const s = &state.shared.search;
     if (!s.open or W < 120 or H < 60) {
         s.last_rect = .{};
@@ -974,7 +1334,16 @@ pub fn draw(buf: []u8, W: u32, H: u32, state: *GuiAppState, fonts: ui.Fonts, spi
     }
 
     var active_screen: ?doc_search.ScreenRect = null;
-    if (activeMatchRectLocked(state)) |mr| {
+    if (s.results == .pdf and s.active_valid and s.active < s.results.pdf.len) {
+        const m = s.results.pdf[s.active];
+        const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(state.shared.current_file_path).pageNumber());
+        if (m.page == cur_page and state.shared.static_w > 0 and state.shared.static_h > 0) {
+            const dims = compose.rotatedDims(state.shared.static_w, state.shared.static_h, state.shared.rotation);
+            const pdf_fs = win_fullscreen and gui_state_mod.isPdfPath(state.shared.current_file_path);
+            const vz = input.viewZoom(state.shared.zoom, pdf_fs, W, H, dims[0], dims[1]);
+            active_screen = doc_search.pdfRectToScreen(m, W, H, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y);
+        }
+    } else if (activeMatchRectLocked(state)) |mr| {
         const geom = compose.textBlitGeom(W, H, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
         const dx: f32 = @as(f32, @floatFromInt(geom.x_dst)) - @as(f32, @floatFromInt(geom.x_src));
         const is_pinned_hdr = state.shared.is_table and s.results == .table and s.active < s.results.table.len and s.results.table[s.active].row == 0;
@@ -1060,7 +1429,10 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State,
     var status_str: []const u8 = "";
     var status_rgb = ui.dim;
     const total = s.results.len();
-    if (s.searching) {
+    if (s.pdf_unsupported) {
+        status_str = if (bw >= 300) "non supportata" else "n/d";
+        status_rgb = ui.warn;
+    } else if (s.searching) {
         status_str = if (total > 0)
             (std.fmt.bufPrint(&status_buf, "{d} / {d}{s}", .{ @min(s.active + 1, total), total, if (s.capped) "+" else "" }) catch "")
         else
