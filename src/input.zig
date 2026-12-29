@@ -13,6 +13,8 @@ const md_layout = @import("md_layout.zig");
 const md_link = @import("md_link.zig");
 const crash_report = @import("crash_report.zig");
 const clipboard = @import("clipboard.zig");
+const png_encode = @import("png_encode.zig");
+const reveal = @import("reveal.zig");
 // Player video nativo: hit-test dei controlli overlay e seek da tastiera/mouse.
 const videomod = @import("video.zig");
 const nav = @import("nav.zig");
@@ -995,18 +997,31 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
         return;
     }
     if (ctrl and key == KEY_C) {
-        app_state.shared.mutex.lockUncancelable(app_state.io);
-        const txt = if (is_text and selectableRowCount(app_state) > 0)
-            buildSelectedText(app_state, app_state.gpa)
-        else if (yt_search.currentLink(app_state)) |link|
-            link // uno stream non ha un percorso: si copia il suo indirizzo
-        else
-            app_state.gpa.dupe(u8, stripFragment(app_state.shared.current_file_path)) catch null;
-        app_state.shared.mutex.unlock(app_state.io);
-        if (txt) |t| {
+        var copy_img = false;
+        var txt: ?[]u8 = null;
+        {
+            app_state.shared.mutex.lockUncancelable(app_state.io);
+            defer app_state.shared.mutex.unlock(app_state.io);
+            const sh = &app_state.shared;
+            if (is_text and selectableRowCount(app_state) > 0) {
+                txt = buildSelectedText(app_state, app_state.gpa);
+            } else if (yt_search.currentLink(app_state)) |link| {
+                txt = link; // uno stream non ha un percorso: si copia il suo indirizzo
+            } else if (sh.decoded == .image and !video_active and !sh.source.isMessage()) {
+                copy_img = true;
+            } else {
+                txt = app_state.gpa.dupe(u8, stripFragment(sh.current_file_path)) catch null;
+            }
+        }
+        if (copy_img) {
+            startCopyImage(app_state);
+        } else if (txt) |t| {
             // Non `copy`: lancia un processo e lo aspetta, e questo è il thread finestra.
             clipboard.copyAsync(t);
             app_state.gpa.free(t);
+            app_state.shared.mutex.lockUncancelable(app_state.io);
+            gui_state_mod.setStatusMsgLocked(app_state, "Copiato", false, 1.8);
+            app_state.shared.mutex.unlock(app_state.io);
         }
         return;
     }
@@ -1239,6 +1254,12 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             // come Ctrl+P; anche il rilascio è suo (niente selezione o pan).
             if (event.button == 0x110 and print_mod.buttonHit(app_state.last_x, app_state.last_y)) {
                 if (down) print_mod.request(app_state);
+                return true;
+            }
+            // Etichetta nome file (in alto a destra): clic mostra il file nel
+            // file manager di sistema («Mostra nella cartella», #76).
+            if (event.button == 0x110 and gui_state_mod.labelRectHit(app_state.last_x, app_state.last_y)) {
+                if (down) startRevealCurrentFile(app_state);
                 return true;
             }
             // Snapshot dei flag di tipo e stato video sotto lock.
@@ -1511,6 +1532,11 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                 if (dxm * dxm + dym * dym > 25.0) app_state.md_link_dragged = true;
             }
             print_mod.onMotion(&app_state.shared, event.x, event.y);
+            const l_hov = gui_state_mod.labelRectHit(event.x, event.y);
+            if (l_hov != app_state.shared.label_hover) {
+                app_state.shared.label_hover = l_hov;
+                app_state.shared.file_changed = true;
+            }
             const sc_consumed = app_state.shared.sc.onMotion(event.x, event.y);
             if (sc_consumed) app_state.shared.file_changed = true;
             var sel_selecting = app_state.shared.sel_selecting;
@@ -1574,6 +1600,7 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             app_state.shared.mouse_x = -1;
             app_state.shared.mouse_y = -1;
             app_state.shared.md_hover_link = null;
+            app_state.shared.label_hover = false;
             app_state.shared.file_changed = true;
             app_state.shared.mutex.unlock(app_state.io);
             app_state.md_link_down_id = null;
@@ -1582,6 +1609,183 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             app_state.last_y = -1;
             return false;
         },
+    }
+}
+
+/// Avvia su un thread dedicato la copia negli appunti dell'immagine o pagina PDF
+/// corrente come PNG a piena risoluzione (con rotazione e alpha conservati, #76).
+/// Se a schermo è ancora presente l'anteprima provvisoria (`decoded_is_coarse`),
+/// attende il completamento del decode pieno (o decodifica direttamente il file
+/// chiesto se nel frattempo l'utente cambia file).
+fn startCopyImage(state: *GuiAppState) void {
+    state.shared.mutex.lockUncancelable(state.io);
+    const sh = &state.shared;
+    if (sh.decoded != .image or sh.source.isMessage()) {
+        state.shared.mutex.unlock(state.io);
+        return;
+    }
+    const rot = sh.rotation;
+    if (sh.decoded_is_coarse) {
+        const path = state.gpa.dupe(u8, sh.current_file_path) catch {
+            state.shared.mutex.unlock(state.io);
+            return;
+        };
+        gui_state_mod.setStatusMsgLocked(state, "Attesa immagine completa…", false, 3.0);
+        state.shared.mutex.unlock(state.io);
+        const t = std.Thread.spawn(.{}, copyCoarseImageWorker, .{ state, path, rot }) catch {
+            state.gpa.free(path);
+            return;
+        };
+        t.detach();
+        return;
+    }
+    const w: usize = sh.static_w;
+    const h: usize = sh.static_h;
+    const has_alpha = sh.static_has_alpha;
+    const pixels = std.math.mul(usize, w, h) catch {
+        gui_state_mod.setStatusMsgLocked(state, "Immagine troppo grande per gli appunti (max 64 MP)", true, 3.5);
+        state.shared.mutex.unlock(state.io);
+        return;
+    };
+    if (w == 0 or h == 0 or sh.static_rgba.len < pixels * 4) {
+        state.shared.mutex.unlock(state.io);
+        return;
+    }
+    if (pixels > png_encode.max_copy_pixels) {
+        gui_state_mod.setStatusMsgLocked(state, "Immagine troppo grande per gli appunti (max 64 MP)", true, 3.5);
+        state.shared.mutex.unlock(state.io);
+        return;
+    }
+    const snap = state.gpa.dupe(u8, sh.static_rgba[0 .. pixels * 4]) catch {
+        gui_state_mod.setStatusMsgLocked(state, "Memoria insufficiente per copiare l'immagine", true, 3.5);
+        state.shared.mutex.unlock(state.io);
+        return;
+    };
+    state.shared.mutex.unlock(state.io);
+
+    const t = std.Thread.spawn(.{}, copyImageSnapWorker, .{ state, snap, w, h, rot, has_alpha }) catch {
+        state.gpa.free(snap);
+        return;
+    };
+    t.detach();
+}
+
+fn finishImageCopyMsg(state: *GuiAppState, outcome: clipboard.ImageCopyOutcome) void {
+    state.shared.mutex.lockUncancelable(state.io);
+    defer state.shared.mutex.unlock(state.io);
+    switch (outcome) {
+        .ok => gui_state_mod.setStatusMsgLocked(state, "Copiato", false, 2.0),
+        .missing_wl_copy => gui_state_mod.setStatusMsgLocked(state, "wl-copy non trovato: installa wl-clipboard", true, 4.0),
+        .missing_xclip => gui_state_mod.setStatusMsgLocked(state, "xclip non trovato: impossibile copiare l'immagine", true, 4.0),
+        .failed => gui_state_mod.setStatusMsgLocked(state, "Copia immagine fallita", true, 3.5),
+    }
+}
+
+fn encodeAndCopyRgba(state: *GuiAppState, rgba: []const u8, w: usize, h: usize, rot: u2, has_alpha: bool) void {
+    const gpa = state.gpa;
+    const png = png_encode.encodeRgbaRotated(gpa, rgba, w, h, rot, has_alpha) catch |e| {
+        state.shared.mutex.lockUncancelable(state.io);
+        const msg = if (e == error.ImageTooLarge)
+            "Immagine troppo grande per gli appunti (max 64 MP)"
+        else
+            "Codifica PNG fallita";
+        gui_state_mod.setStatusMsgLocked(state, msg, true, 3.5);
+        state.shared.mutex.unlock(state.io);
+        return;
+    };
+    defer gpa.free(png);
+
+    const dib: ?[]u8 = if (comptime builtin.os.tag == .windows)
+        png_encode.encodeDibRotated(gpa, rgba, w, h, rot) catch null
+    else
+        null;
+    defer if (dib) |d| gpa.free(d);
+
+    const res = clipboard.copyPng(png, dib);
+    finishImageCopyMsg(state, res);
+}
+
+fn copyImageSnapWorker(state: *GuiAppState, snap: []u8, w: usize, h: usize, rot: u2, has_alpha: bool) void {
+    defer state.gpa.free(snap);
+    encodeAndCopyRgba(state, snap, w, h, rot, has_alpha);
+}
+
+fn copyCoarseImageWorker(state: *GuiAppState, req_path: []u8, rot: u2) void {
+    defer state.gpa.free(req_path);
+    const gpa = state.gpa;
+
+    // Attende al più 15 s che l'immagine piena arrivi in `shared`; se nel
+    // frattempo l'utente ha cambiato file, passa subito al decode diretto del
+    // percorso chiesto così si copia comunque l'immagine originale.
+    var waited_ms: u32 = 0;
+    while (waited_ms < 15_000) : (waited_ms += 25) {
+        state.shared.mutex.lockUncancelable(state.io);
+        const same = std.mem.eql(u8, state.shared.current_file_path, req_path);
+        if (!same) {
+            state.shared.mutex.unlock(state.io);
+            break;
+        }
+        if (state.shared.decoded == .image and !state.shared.decoded_is_coarse and !state.shared.loading) {
+            const w: usize = state.shared.static_w;
+            const h: usize = state.shared.static_h;
+            const has_alpha = state.shared.static_has_alpha;
+            const pixels = std.math.mul(usize, w, h) catch 0;
+            if (pixels > png_encode.max_copy_pixels) {
+                gui_state_mod.setStatusMsgLocked(state, "Immagine troppo grande per gli appunti (max 64 MP)", true, 3.5);
+                state.shared.mutex.unlock(state.io);
+                return;
+            }
+            if (pixels > 0 and state.shared.static_rgba.len >= pixels * 4) {
+                const snap = gpa.dupe(u8, state.shared.static_rgba[0 .. pixels * 4]) catch {
+                    gui_state_mod.setStatusMsgLocked(state, "Memoria insufficiente per copiare l'immagine", true, 3.5);
+                    state.shared.mutex.unlock(state.io);
+                    return;
+                };
+                state.shared.mutex.unlock(state.io);
+                defer gpa.free(snap);
+                encodeAndCopyRgba(state, snap, w, h, rot, has_alpha);
+                return;
+            }
+        }
+        state.shared.mutex.unlock(state.io);
+        state.io.sleep(.fromMilliseconds(25), .awake) catch {};
+    }
+
+    // Fallback: il file è cambiato o l'attesa è scaduta → decodifica a piena
+    // risoluzione il percorso richiesto fuori da `shared.mutex`.
+    var d = decoder_mod.decode(req_path, state.io, gpa);
+    defer d.deinit(gpa);
+    if (d != .image or d.image.width == 0 or d.image.height == 0) {
+        finishImageCopyMsg(state, .failed);
+        return;
+    }
+    encodeAndCopyRgba(state, d.image.pixels, d.image.width, d.image.height, rot, d.image.has_alpha);
+}
+
+/// Avvia «Mostra nella cartella» (#76) sul file corrente su un thread separato.
+/// No-op per stream YouTube o messaggi d'errore; per voci d'archivio apre
+/// l'archivio sul disco.
+fn startRevealCurrentFile(state: *GuiAppState) void {
+    state.shared.mutex.lockUncancelable(state.io);
+    const path: ?[]u8 = if (state.shared.source == .file and reveal.targetPathForReveal(state.shared.current_file_path) != null)
+        state.gpa.dupe(u8, state.shared.current_file_path) catch null
+    else
+        null;
+    state.shared.mutex.unlock(state.io);
+    const p = path orelse return;
+    const t = std.Thread.spawn(.{}, revealWorker, .{ state, p }) catch {
+        state.gpa.free(p);
+        return;
+    };
+    t.detach();
+}
+
+fn revealWorker(state: *GuiAppState, path: []u8) void {
+    defer state.gpa.free(path);
+    if (!reveal.revealFile(state.io, state.gpa, path)) {
+        state.shared.mutex.lockUncancelable(state.io);
+        gui_state_mod.setStatusMsgLocked(state, "Impossibile aprire la cartella", true, 3.0);
+        state.shared.mutex.unlock(state.io);
     }
 }
 

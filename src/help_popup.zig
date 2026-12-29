@@ -28,7 +28,8 @@ pub const sections = [_]Section{
         .{ .k = "r   f", .d = "ruota / schermo intero" },
         .{ .k = "i   h", .d = "informazioni / questa guida" },
         .{ .k = "e   y", .d = "esplora file / cerca su YouTube" },
-        .{ .k = mod ++ "C  " ++ mod ++ "P", .d = "copia / stampa" },
+        .{ .k = mod ++ "C  " ++ mod ++ "P", .d = "copia testo/PNG / stampa" },
+        .{ .k = "clic sul nome", .d = "mostra nella cartella" },
         .{ .k = "Esc", .d = "chiudi" },
     } },
     .{ .title = "Video e audio", .entries = &.{

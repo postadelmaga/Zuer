@@ -343,9 +343,12 @@ pub const GuiAppState = struct {
         /// (mai un puntatore dentro il layout).
         md_hover_link: ?u32 = null,
         /// Breve messaggio in basso a sinistra (schema rifiutato, file mancante,
-        /// link locale in archivio, sezione non trovata) e secondi residui.
+        /// link locale in archivio, sezione non trovata, copia immagine) e secondi residui.
         link_msg: ?[]u8 = null,
         link_msg_s: f32 = 0,
+        link_msg_warn: bool = true,
+        /// Il puntatore è sopra l'etichetta nome file in alto a destra (#76).
+        label_hover: bool = false,
         /// Cronologia dei salti da link Markdown (tasto `Backspace`, tetto 50).
         link_history: std.ArrayList(LinkHistoryEntry) = .empty,
         /// Azione differita legata a `nav.gen` / `load_seq` (ancora `#sezione`
@@ -804,12 +807,42 @@ pub fn clearPendingLinkNavLocked(state: *GuiAppState) void {
     state.shared.pending_post_load.clear(state.gpa);
 }
 
-/// Mostra un breve messaggio in basso a sinistra (schema non consentito, file
-/// mancante, sezione non trovata, link locale in archivio). Con `shared.mutex`.
+/// Rettangolo dell'etichetta nome file cliccabile («Mostra nella cartella», #76)
+/// impacchettato in 4 × u16 `(x | y<<16 | w<<32 | h<<48)`; 0 = non cliccabile.
+pub var label_rect: std.atomic.Value(u64) = .init(0);
+
+pub fn packLabelRect(x: i32, y: i32, w: i32, h: i32) u64 {
+    if (w <= 0 or h <= 0) return 0;
+    const cx: u64 = @intCast(std.math.clamp(x, 0, 65535));
+    const cy: u64 = @intCast(std.math.clamp(y, 0, 65535));
+    const cw: u64 = @intCast(std.math.clamp(w, 1, 65535));
+    const ch: u64 = @intCast(std.math.clamp(h, 1, 65535));
+    return cx | (cy << 16) | (cw << 32) | (ch << 48);
+}
+
+pub fn labelRectHit(x: f32, y: f32) bool {
+    const v = label_rect.load(.monotonic);
+    if (v == 0) return false;
+    const rx: f32 = @floatFromInt(v & 0xFFFF);
+    const ry: f32 = @floatFromInt((v >> 16) & 0xFFFF);
+    const rw: f32 = @floatFromInt((v >> 32) & 0xFFFF);
+    const rh: f32 = @floatFromInt((v >> 48) & 0xFFFF);
+    return x >= rx and x < rx + rw and y >= ry and y < ry + rh;
+}
+
+/// Mostra un breve messaggio in basso a sinistra (avviso in colore `warn`).
+/// Con `shared.mutex` acquisito.
 pub fn setLinkMsgLocked(state: *GuiAppState, msg: []const u8) void {
+    setStatusMsgLocked(state, msg, true, 3.5);
+}
+
+/// Come `setLinkMsgLocked`, scegliendo se usare tinta di avviso (`is_warn`) o
+/// informativa (`fg`) e la durata in secondi. Con `shared.mutex` acquisito.
+pub fn setStatusMsgLocked(state: *GuiAppState, msg: []const u8, is_warn: bool, dur_s: f32) void {
     if (state.shared.link_msg) |old| state.gpa.free(old);
     state.shared.link_msg = state.gpa.dupe(u8, msg) catch null;
-    state.shared.link_msg_s = if (state.shared.link_msg != null) 3.5 else 0;
+    state.shared.link_msg_s = if (state.shared.link_msg != null) dur_s else 0;
+    state.shared.link_msg_warn = is_warn;
     state.shared.file_changed = true;
 }
 
