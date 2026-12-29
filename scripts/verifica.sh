@@ -1,34 +1,47 @@
 #!/usr/bin/env bash
-# Verifica sistematica di un ramo Zuer in una copia separata sotto zig-out/tmp,
-# compilando contro Zicro al commit fissato in .github/zicro.ref (mai contro
-# il ../Zicro locale sporco o più avanti).
+# Verifica di un ramo Zuer in copia isolata (zig-out/tmp/verifica-work) contro
+# Zicro al commit di .github/zicro.ref, riusando worktree e cache Zig
+# (zig-out/tmp/verifica-cache) fra una corsa e l'altra.
 #
 # Uso:
-#   scripts/verifica.sh [--rapida] [--senza-cache] [base]
+#   scripts/verifica.sh [opzioni] [base]
 #
 # Opzioni:
-#   --rapida       solo i controlli per commit (fmt, build, test) da `base` a HEAD.
-#   --senza-cache  ignora/svuota la cache Zig persistente (zig-out/tmp/verifica-cache).
-#   base           rif. git di partenza (default: origin/main).
+#   --rapida       solo fmt, build e test sulla cima del ramo (~5 s a cache calda).
+#   --cross        include la cross-compilazione Windows e macOS (Debug).
+#   --per-commit   controlla fmt, build e test su ogni commit in base..HEAD.
+#   --rilascio     aggiunge ReleaseSafe, cross ReleaseFast, gui-check ReleaseSafe,
+#                  hostile-check e video-check forzati (prima di un tag).
+#   --senza-cache  rimuove worktree e cache persistenti prima di iniziare.
+#   base           rif. git di confronto per il diff (default: main).
 #
-# Modalità completa (senza --rapida): oltre ai controlli per commit, esegue in
-# cima al ramo ReleaseSafe, cross-compilazione Windows e macOS, tutti gli script
-# di prova senza desktop e scripts/gui-check.sh (Debug e ReleaseSafe).
-# Le compilazioni girano strettamente in sequenza (una alla volta, 8 GB RAM).
+# Modalità predefinita (prima di push/merge, ~1–2 min a cache calda):
+#   - fmt, build, test sulla cima del ramo contro .github/zicro.ref;
+#   - edge-check, image-check, office-check, pdf-check;
+#   - gui-check (Debug, con SafeAllocator);
+#   - hostile-check solo se il diff tocca decoder/archivi;
+#   - video-check solo se il diff tocca video/audio/YouTube.
+#   (Windows/macOS girano con --cross/--rilascio e nel job `cross` della CI.)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 ZICRO_SRC="$(cd "$REPO/.." && pwd)/Zicro"
 
 RAPIDA=0
+CROSS=0
+PER_COMMIT=0
+RILASCIO=0
 NO_CACHE=0
 BASE=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --rapida) RAPIDA=1; shift ;;
+        --rapida)      RAPIDA=1; shift ;;
+        --cross)       CROSS=1; shift ;;
+        --per-commit)  PER_COMMIT=1; shift ;;
+        --rilascio)    RILASCIO=1; CROSS=1; shift ;;
         --senza-cache) NO_CACHE=1; shift ;;
         -h|--help)
-            sed -n '2,15p' "$0"
+            sed -n '2,24p' "$0"
             exit 0
             ;;
         -*)
@@ -47,10 +60,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$BASE" ]]; then
-    if git -C "$REPO" rev-parse --verify origin/main >/dev/null 2>&1; then
+    if git -C "$REPO" rev-parse --verify main >/dev/null 2>&1; then
+        BASE="main"
+    elif git -C "$REPO" rev-parse --verify origin/main >/dev/null 2>&1; then
         BASE="origin/main"
     else
-        BASE="main"
+        BASE="HEAD~1"
     fi
 fi
 
@@ -75,42 +90,53 @@ fi
 
 mkdir -p "$REPO/zig-out/tmp"
 export TMPDIR="$REPO/zig-out/tmp"
-# Percorso fisso del worktree + cache persistente sotto zig-out/tmp/verifica-cache:
-# i percorsi assoluti di Zuer e Zicro restano stabili fra un'esecuzione e l'altra
-# massimizzando il riuso della cache Zig (anche su ReleaseSafe e cross-build).
-# Il worktree temporaneo viene sempre rimosso a fine esecuzione.
 WORK="$REPO/zig-out/tmp/verifica-work"
-if [[ -d "$WORK/Zuer" ]]; then
-    git -C "$REPO" worktree remove --force "$WORK/Zuer" >/dev/null 2>&1 || true
-fi
-rm -rf "$WORK"
 ZIG_CACHE="$REPO/zig-out/tmp/verifica-cache"
-if (( NO_CACHE == 1 )); then
-    rm -rf "$ZIG_CACHE"
-fi
-mkdir -p "$WORK/Zicro" "$ZIG_CACHE" "$WORK/logs"
+LOGS="$(mktemp -d "$REPO/zig-out/tmp/vlogs.XXXX")"
 
-cleanup() {
-    set +e
+if (( NO_CACHE == 1 )); then
     if [[ -d "$WORK/Zuer" ]]; then
         git -C "$REPO" worktree remove --force "$WORK/Zuer" >/dev/null 2>&1 || true
     fi
-    rm -rf "$WORK"
+    rm -rf "$WORK" "$ZIG_CACHE"
+fi
+mkdir -p "$WORK" "$ZIG_CACHE"
+
+cleanup() {
+    set +e
+    rm -rf "$LOGS" "$WORK/test-docs" "$WORK/rs" "$WORK/win" "$WORK/mac"
 }
 trap cleanup EXIT
 
-# Esporta Zicro al commit di .github/zicro.ref in sola lettura (zero modifiche a ../Zicro).
-git -C "$ZICRO_SRC" archive "$ZICRO_REF" | tar -x -C "$WORK/Zicro"
-
-# Raccogli l'elenco dei commit da base..HEAD (se vuoto, verifica comunque HEAD).
-mapfile -t COMMITS < <(git -C "$REPO" rev-list --reverse "${BASE}..HEAD")
-if (( ${#COMMITS[@]} == 0 )); then
-    COMMITS=("$(git -C "$REPO" rev-parse HEAD)")
+# Esporta Zicro al commit di .github/zicro.ref solo se assente o cambiato:
+# conservare mtime/inode mantiene calda la cache di Zig tra una corsa e l'altra.
+CUR_ZICRO=""
+[[ -f "$WORK/.zicro.ref" ]] && CUR_ZICRO="$(cat "$WORK/.zicro.ref")"
+if [[ "$CUR_ZICRO" != "$ZICRO_REF" || ! -d "$WORK/Zicro/src" ]]; then
+    rm -rf "$WORK/Zicro"
+    mkdir -p "$WORK/Zicro"
+    git -C "$ZICRO_SRC" archive "$ZICRO_REF" | tar -x -C "$WORK/Zicro"
+    printf '%s\n' "$ZICRO_REF" > "$WORK/.zicro.ref"
 fi
-HEAD_COMMIT="${COMMITS[${#COMMITS[@]}-1]}"
 
-# Crea il worktree isolato sul primo commit.
-git -C "$REPO" worktree add --detach "$WORK/Zuer" "${COMMITS[0]}" >/dev/null 2>&1
+HEAD_COMMIT="$(git -C "$REPO" rev-parse HEAD)"
+HEAD_SHORT="$(git -C "$REPO" rev-parse --short HEAD)"
+CHANGED_FILES="$(git -C "$REPO" diff --name-only "${BASE}..HEAD" 2>/dev/null || true)"
+
+if (( PER_COMMIT == 1 )); then
+    mapfile -t COMMITS < <(git -C "$REPO" rev-list --reverse "${BASE}..HEAD")
+    if (( ${#COMMITS[@]} == 0 )); then
+        COMMITS=("$HEAD_COMMIT")
+    fi
+else
+    COMMITS=("$HEAD_COMMIT")
+fi
+
+# Riusa il worktree persistente se già presente (evita di riscrivere tutti i file).
+if [[ ! -e "$WORK/Zuer/.git" ]]; then
+    rm -rf "$WORK/Zuer"
+    git -C "$REPO" worktree add --detach "$WORK/Zuer" "${COMMITS[0]}" >/dev/null 2>&1
+fi
 
 declare -a RES_STEP=()
 declare -a RES_STATUS=()
@@ -123,7 +149,7 @@ run_step() {
     local label="$1"
     shift
     STEP_IDX=$(( STEP_IDX + 1 ))
-    local log="$WORK/logs/step_${STEP_IDX}.log"
+    local log="$LOGS/step_${STEP_IDX}.log"
     local t0 t1 dt status
     t0="$(date +%s)"
     if ( cd "$WORK/Zuer" && "$@" ) >"$log" 2>&1; then
@@ -145,23 +171,38 @@ run_step() {
     [[ "$status" == "OK" ]]
 }
 
-# Esegue un comando chiudendo tutti gli fd ereditati > 2 (evita falsi errori su video-check).
+skip_step() {
+    local label="$1"
+    local reason="$2"
+    RES_STEP+=("$label")
+    RES_STATUS+=("SKIP")
+    RES_TIME+=("-")
+    printf '[SKIP] %-52s (%s)\n' "$label" "$reason"
+}
+
 run_clean_fds() {
     python3 -c 'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], close_fds=True))' "$@"
 }
 
-echo "verifica: ramo=$(git -C "$REPO" rev-parse --abbrev-ref HEAD) base=$BASE (${#COMMITS[@]} commit) zicro=${ZICRO_REF:0:7}"
+diff_touches() {
+    grep -qE "$1" <<<"$CHANGED_FILES"
+}
 
-# ── 1. Controlli per commit ──────────────────────────────────────────────────
+MODE_DESC="standard"
+(( RAPIDA == 1 )) && MODE_DESC="rapida"
+(( RILASCIO == 1 )) && MODE_DESC="rilascio"
+echo "verifica: ramo=$(git -C "$REPO" rev-parse --abbrev-ref HEAD) modo=$MODE_DESC base=$BASE zicro=${ZICRO_REF:0:7}"
+
+# ── 1. fmt, build, test (sulla cima, o per ogni commit con --per-commit) ─────
 for commit in "${COMMITS[@]}"; do
     short="$(git -C "$REPO" rev-parse --short "$commit")"
     subj="$(git -C "$REPO" show -s --format=%s "$commit" | cut -c1-28)"
-    git -C "$WORK/Zuer" checkout --detach --quiet "$commit"
-    # Aggiorna Zicro se un commit storico avesse cambiato .github/zicro.ref
+    git -C "$WORK/Zuer" checkout --detach --quiet --force "$commit"
     c_zicro="$(tr -d '[:space:]' < "$WORK/Zuer/.github/zicro.ref")"
     if [[ "$c_zicro" != "$ZICRO_REF" ]]; then
         rm -rf "$WORK/Zicro" && mkdir -p "$WORK/Zicro"
         git -C "$ZICRO_SRC" archive "$c_zicro" | tar -x -C "$WORK/Zicro"
+        printf '%s\n' "$c_zicro" > "$WORK/.zicro.ref"
         ZICRO_REF="$c_zicro"
     fi
 
@@ -170,25 +211,29 @@ for commit in "${COMMITS[@]}"; do
     run_step "${short} test" zig build test --cache-dir "$ZIG_CACHE" || true
 done
 
-# ── 2. Controlli completi sulla cima del ramo ────────────────────────────────
+# ── 2. Controlli sulla cima del ramo ─────────────────────────────────────────
 if (( RAPIDA == 0 )); then
-    git -C "$WORK/Zuer" checkout --detach --quiet "$HEAD_COMMIT"
-    HEAD_SHORT="$(git -C "$REPO" rev-parse --short "$HEAD_COMMIT")"
+    git -C "$WORK/Zuer" checkout --detach --quiet --force "$HEAD_COMMIT"
 
-    # Debug feature-probe per image-check.sh (riusa la cache appena popolata)
     run_step "${HEAD_SHORT} build feature-probe" zig build feature-probe --cache-dir "$ZIG_CACHE" || true
 
-    # Build ReleaseSafe completa (exe + plugin per gui-check.sh su ReleaseSafe)
-    run_step "${HEAD_SHORT} build ReleaseSafe" \
-        zig build -Doptimize=ReleaseSafe --cache-dir "$ZIG_CACHE" --prefix "$WORK/rs" || true
+    if (( RILASCIO == 1 )); then
+        run_step "${HEAD_SHORT} build ReleaseSafe" \
+            zig build -Doptimize=ReleaseSafe --cache-dir "$ZIG_CACHE" --prefix "$WORK/rs" || true
+    fi
 
-    # Cross-compilazioni Windows e macOS (una alla volta)
-    run_step "${HEAD_SHORT} cross x86_64-windows" \
-        zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast --cache-dir "$ZIG_CACHE" --prefix "$WORK/win" || true
-    run_step "${HEAD_SHORT} cross aarch64-macos.13.0" \
-        zig build -Dtarget=aarch64-macos.13.0 -Doptimize=ReleaseFast --cache-dir "$ZIG_CACHE" --prefix "$WORK/mac" || true
+    if (( CROSS == 1 )); then
+        CROSS_OPT="Debug"
+        (( RILASCIO == 1 )) && CROSS_OPT="ReleaseFast"
+        run_step "${HEAD_SHORT} cross x86_64-windows (${CROSS_OPT})" \
+            zig build -Dtarget=x86_64-windows -Doptimize="$CROSS_OPT" --cache-dir "$ZIG_CACHE" --prefix "$WORK/win" || true
+        run_step "${HEAD_SHORT} cross aarch64-macos.13.0 (${CROSS_OPT})" \
+            zig build -Dtarget=aarch64-macos.13.0 -Doptimize="$CROSS_OPT" --cache-dir "$ZIG_CACHE" --prefix "$WORK/mac" || true
+    else
+        skip_step "${HEAD_SHORT} cross Windows/macOS" "usa --cross o --rilascio; gira già in CI"
+    fi
 
-    # Script di controllo senza desktop (su Debug costruito in zig-out/)
+    # Script di controllo rapidi (~30 s in totale)
     PROBE="$WORK/Zuer/zig-out/bin/feature-probe"
     mkdir -p "$WORK/test-docs"
     python3 "$WORK/Zuer/scripts/make-test-docs.py" "$WORK/test-docs" >/dev/null
@@ -196,13 +241,24 @@ if (( RAPIDA == 0 )); then
     run_step "${HEAD_SHORT} image-check" scripts/image-check.sh "$PROBE" || true
     run_step "${HEAD_SHORT} office-check" scripts/office-check.sh "$PROBE" || true
     run_step "${HEAD_SHORT} pdf-check" scripts/pdf-check.sh "$PROBE" "$WORK/test-docs" || true
-    run_step "${HEAD_SHORT} hostile-check" scripts/hostile-check.sh || true
-    run_step "${HEAD_SHORT} video-check" run_clean_fds scripts/video-check.sh || true
 
-    # Prove finestra in sway headless su Debug e ReleaseSafe
+    # Script pesanti: nel giro standard solo se il diff tocca davvero quell'area.
+    if (( RILASCIO == 1 )) || diff_touches '^(src/(decoder|decoder_abi|extract_cache|bsdtar_extract|fragment|capped_allocator|detect)\.zig|src/decoders/|scripts/hostile-)'; then
+        run_step "${HEAD_SHORT} hostile-check" scripts/hostile-check.sh || true
+    else
+        skip_step "${HEAD_SHORT} hostile-check" "nessun decoder/archivio toccato"
+    fi
+
+    if (( RILASCIO == 1 )) || diff_touches '^(src/(video|video_ui|video_decoder|audio_player|pitch_shift|yt_.*|ytdlp)\.zig|src/decoders/(media|player|mpv_video)\.zig|scripts/video-)'; then
+        run_step "${HEAD_SHORT} video-check" run_clean_fds scripts/video-check.sh || true
+    else
+        skip_step "${HEAD_SHORT} video-check" "nessun codice media/video toccato"
+    fi
+
+    # Prove finestra in sway headless: Debug (con SafeAllocator) sempre; ReleaseSafe con --rilascio.
     if [[ -x "$WORK/Zuer/scripts/gui-check.sh" ]]; then
         run_step "${HEAD_SHORT} gui-check (Debug)" scripts/gui-check.sh "$WORK/Zuer/zig-out/bin/zuer-gui" || true
-        if [[ -x "$WORK/rs/bin/zuer-gui" ]]; then
+        if (( RILASCIO == 1 )) && [[ -x "$WORK/rs/bin/zuer-gui" ]]; then
             run_step "${HEAD_SHORT} gui-check (ReleaseSafe)" scripts/gui-check.sh "$WORK/rs/bin/zuer-gui" || true
         fi
     fi

@@ -121,8 +121,8 @@ Gli script di prova, tutti in `scripts/`:
 
 | Script | Prova |
 |---|---|
-| `verifica.sh [--rapida] [base]` | verifica per commit e completa del ramo in copia separata contro `.github/zicro.ref` |
-| `gui-check.sh [bin]` | regressioni automatiche della finestra in sway headless su `[state]` (gira anche nella CI) |
+| `verifica.sh [--rapida\|--cross\|--per-commit\|--rilascio] [base]` | verifica in copia isolata contro `.github/zicro.ref` riusando worktree e cache Zig (default: cima del ramo, script rapidi, `gui-check` Debug; `hostile`/`video` solo se toccati) |
+| `gui-check.sh [bin] [filtro]` | regressioni automatiche della finestra in sway headless su `[state]` (gira anche nella CI; `[filtro]` per un solo caso in pochi secondi) |
 | `edge-check.sh` | file limite (gira anche nella CI) |
 | `hostile-check.sh` | file ostili: entro 60 s e 4 GB, senza crash |
 | `image-check.sh`, `office-check.sh`, `pdf-check.sh`, `ffmpeg-check.sh` | un risultato giusto per formato; vogliono `zig-out/bin/feature-probe` (`zig build feature-probe`) |
@@ -132,24 +132,38 @@ Gli script di prova, tutti in `scripts/`:
 
 ## Lavorare su una issue
 
-Vale per chiunque, persone e agenti.
+Vale per chiunque, persone e agenti. Il flusso ha tre livelli (non serve ripetere
+tutto a ogni passo):
 
-- Un ramo per gruppo di issue, commit piccoli con il numero della issue. Ogni commit passa
-  `zig fmt --check src build.zig`, `zig build` e `zig build test`.
-- Un difetto si riproduce prima di correggerlo, poi si prova la correzione. Se è una corsa fra
-  thread, si forza l'intreccio con un ritardo temporaneo, non con centinaia di ripetizioni.
+1. **Durante lo sviluppo** (pochi secondi, nel working tree):
+   `zig fmt --check src build.zig`, `zig build && zig build test`, e per modifiche alla
+   finestra `scripts/gui-check.sh "" <filtro>` sul caso interessato (poi tutta la suite
+   prima di chiudere la feature).
+2. **Prima del push / merge su `main`**: un solo giro di `scripts/verifica.sh` (~1–2 min
+   a cache calda: controlla la cima del ramo contro `.github/zicro.ref`, script rapidi,
+   `gui-check` Debug e `hostile`/`video` solo se il diff li tocca; `--cross` per verificare
+   anche Windows/macOS in locale). La CI su GitHub esegue poi `ReleaseFast` per
+   Windows/macOS e `gui-check` su Linux.
+3. **Prima di un tag / rilascio**: `scripts/verifica.sh --rilascio` (aggiunge
+   `ReleaseSafe`, cross `ReleaseFast`, `hostile-check` e `video-check` forzati).
+
+Regole fisse:
+
+- Un ramo per gruppo di issue, commit piccoli con il numero della issue. Ogni correzione
+  della finestra aggiunge un caso in `scripts/gui-check.sh`.
+- Un difetto si riproduce prima di correggerlo, poi si prova la correzione. Se è una corsa
+  fra thread, si forza l'intreccio con un ritardo temporaneo, non con centinaia di giri.
 - **Prove della GUI**: solo in sway senza schermo (`WLR_BACKENDS=headless`,
   `WLR_RENDERER=pixman`), senza suono (`PIPEWIRE_RUNTIME_DIR=/nonexistent`,
-  `ZUER_MPV_OPTS=ao=null`), con un `xdg-open` finto nel `PATH` e
-  `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`. Mai sul desktop, sugli appunti o sul
-  browser di chi lavora.
+  `ZUER_MPV_OPTS=ao=null`), con `xdg-open`, `wl-copy` e D-Bus isolati. Mai sul desktop,
+  sugli appunti o sul browser di chi lavora. Ogni prova controlla processo vivo, uscita 0
+  e nessun `panic` nel log.
 - Gli screenshot si guardano prima di citarli.
-- File di lavoro in `zig-out/tmp`, mai in `/tmp`. Mai `git stash`. Si terminano solo i processi
-  avviati da sé, per PID.
+- File di lavoro in `zig-out/tmp`, mai in `/tmp`. Mai `git stash`. Si terminano solo i
+  processi avviati da sé, per PID. Una sola compilazione pesante alla volta (8 GB RAM).
 - Nessuna scorciatoia nuova se ne esiste una con lo stesso senso.
-- Alla fine, in cima al ramo: ReleaseSafe, compilazione per Windows e macOS, script di prova
-  delle parti toccate. Il resoconto dice cosa **non** è stato provato.
-- Push, tag e modifiche alle issue solo col consenso di chi mantiene il progetto.
+- Il resoconto dice cosa **non** è stato provato. Push, tag e modifiche alle issue solo
+  col consenso di chi mantiene il progetto.
 
 ## Fare una nuova versione
 

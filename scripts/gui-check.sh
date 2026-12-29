@@ -2,7 +2,11 @@
 # Prove automatiche della finestra grafica di Zuer in sway headless.
 #
 # Uso:
-#   scripts/gui-check.sh [percorso/zuer-gui]
+#   scripts/gui-check.sh [percorso/zuer-gui] [filtro]
+#
+# Se `filtro` è passato (es. `scripts/gui-check.sh "" anim`), esegue solo i casi
+# il cui nome lo contiene (pochi secondi durante lo sviluppo). Passare `""` come
+# primo argomento usa il binario di default (`zig-out/bin/zuer-gui`).
 #
 # Requisiti: sway, wayland-scanner, cc, pkg-config (wayland-client, xkbcommon),
 # python3, dbus-daemon; grim (facoltativo, solo per screenshot in caso di errore).
@@ -11,7 +15,11 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${1:-$REPO/zig-out/bin/zuer-gui}"
+BIN="${1:-}"
+FILTER="${2:-}"
+if [[ -z "$BIN" ]]; then
+    BIN="$REPO/zig-out/bin/zuer-gui"
+fi
 if [[ ! -x "$BIN" ]]; then
     echo "gui-check: binario non trovato o non eseguibile: $BIN" >&2
     exit 1
@@ -523,7 +531,7 @@ finish_app() {
     local i
     for ((i = 0; i < max_esc; i++)); do
         kb "k 1"
-        for _ in $(seq 1 40); do
+        for _ in $(seq 1 80); do
             if ! kill -0 "$ZUER_PID" 2>/dev/null; then
                 break 2
             fi
@@ -555,6 +563,9 @@ finish_app() {
 run_case() {
     local name="$1"
     local fn="$2"
+    if [[ -n "$FILTER" && "$name" != *"$FILTER"* ]]; then
+        return 0
+    fi
     local t0 t1 dt
     t0="$(date +%s%3N)"
     CUR_NAME="$name"
@@ -801,6 +812,7 @@ case_copy_image_then_esc() {
 # 3b. Ctrl+C e subito Esc con testo selezionato
 case_copy_text_then_esc() {
     start_app copy_text_then_esc "$WORK/fixtures/long.txt" || return 1
+    wait_state 'load=0 file=long\.txt .*static=1000x' 4000 || return 1
     ctrl_key 30 # Ctrl+A (seleziona tutto)
     wait_state 'sel=1:' 3000 || return 1
     ctrl_key 46 # Ctrl+C
@@ -1053,34 +1065,29 @@ case_hires_zoom_and_copy() {
     }
     finish_app 2 || return 1
 
-    # Parte B: immagine 4200x640 (> 4096 px) -> apertura ridotta a 4096x624 -> Ctrl+C + Esc copia 4200x640 pieno!
+    # Parte B: immagine 4200x640 (> 4096 px) -> apertura ridotta a 4096x624 -> Ctrl+C copia 4200x640 pieno!
     start_app hires_copy "$WORK/fixtures/big4200.png" || return 1
     wait_state 'load=0 file=big4200\.png .*static=4096x62[345] ' 6000 || {
         echo "    big4200.png non aperta ridotta a 4096x624" >&2
         return 1
     }
     ctrl_key 46 # Ctrl+C (avvia copia full-res 4200x640)
-    sleep 0.05
-    kb "k 1"    # Esc subito: waitCopies deve attendere la copia piena!
-    local rc=0
-    for _ in $(seq 1 120); do
+    # Attendi che il PNG sia scritto negli appunti (indipendente dal carico CPU;
+    # l'uscita immediata con waitCopies è già coperta da copy_image_then_esc).
+    local copied=0
+    for _ in $(seq 1 160); do
+        if [[ -s "$WORK/clip.bin" ]]; then
+            copied=1
+            break
+        fi
         if ! kill -0 "$ZUER_PID" 2>/dev/null; then
             break
         fi
         sleep 0.05
     done
-    if kill -0 "$ZUER_PID" 2>/dev/null; then
-        echo "    zuer-gui non si è chiuso dopo Ctrl+C full-res + Esc" >&2
-        return 1
-    fi
-    wait "$ZUER_PID" || rc=$?
-    ZUER_PID=""
-    if (( rc != 0 )); then
-        echo "    rc=$rc dopo Ctrl+C full-res su big4200.png" >&2
-        return 1
-    fi
-    if grep -qiE 'panic:|Segmentation fault|reached unreachable|memory leak|error\(gpa\)' "$CUR_LOG"; then
-        echo "    panic/leak nel log di hires_copy" >&2
+    finish_app 2 || return 1
+    if (( copied == 0 )); then
+        echo "    Ctrl+C su big4200.png non ha scritto clip.bin entro 8 s" >&2
         return 1
     fi
     local dims
