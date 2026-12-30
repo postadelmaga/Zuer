@@ -1179,6 +1179,9 @@ fn renderWorker(
     // sempre il tempo reale e non fa scattare le dissolvenze. Primo giro: 1/60.
     var frame_dt: f32 = 1.0 / 60.0;
     var last_tick_ns: i96 = std.Io.Clock.awake.now(state.io).nanoseconds;
+    // L'ultima attesa su `render_wake` è finita per una notifica (vedi fondo ciclo).
+    var wake_burst = false;
+    const wake_burst_ns: i96 = 8 * std.time.ns_per_ms;
     // Modalità follow (-f, #82): limite di RAM e ultima sessione agganciata al watcher.
     const follow_max_bytes: usize = if (state.follow) decoder_mod.maxFollowSize(state.io, state.gpa) else 0;
     var follow_synced_session: u32 = 0;
@@ -2240,6 +2243,14 @@ fn renderWorker(
             _ = pacer_60.tick();
         } else if (comptime builtin.os.tag == .linux) {
             state.render_wake.wait(wake_snap, 50 * std.time.ns_per_ms);
+            // Un mouse da 1000 Hz notifica a ogni movimento: il primo evento passa
+            // subito, i seguenti a raffica si raccolgono in un giro ogni 8 ms.
+            const notified = state.render_wake.prepare() != wake_snap;
+            const spent_ns = std.Io.Clock.awake.now(state.io).nanoseconds - last_tick_ns;
+            if (notified and wake_burst and spent_ns < wake_burst_ns) {
+                state.io.sleep(.fromNanoseconds(wake_burst_ns - spent_ns), .awake) catch {};
+            }
+            wake_burst = notified;
         } else {
             _ = pacer_20.tick();
         }

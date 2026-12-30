@@ -1769,6 +1769,8 @@ test "parallelo identico al byte al seriale: bilineare, quattro rotazioni e alph
 
     const prev_thr = test_parallel_px_threshold;
     defer test_parallel_px_threshold = prev_thr;
+    const prev_prio = scheduler.threadPriority();
+    defer scheduler.setThreadPriority(prev_prio);
 
     for (cases) |c| {
         const src = try gpa.alignedAlloc(u8, .@"4", @as(usize, c.sw) * c.sh * 4);
