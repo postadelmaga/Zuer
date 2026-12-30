@@ -9,7 +9,17 @@ const decoder_mod = @import("decoder.zig");
 extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
 /// Categoria di contenuto che guida proporzioni finestra, zoom e presentazione.
-pub const WinKind = enum { image, mesh, document, table, video, generic };
+pub const WinKind = enum { image, mesh, document, table, video, audio, generic };
+
+/// Taglia predefinita della finestra per file solo audio (mp3, wav, flac, ogg, midi):
+/// rettangolo basso stile lettore audio (~2,6:1), adatto a oscilloscopio e controlli.
+pub const audio_win_w: u32 = 680;
+pub const audio_win_h: u32 = 260;
+
+/// Vero per i tipi che usano il player multimediale (video o solo audio).
+pub fn isMediaKind(kind: WinKind) bool {
+    return kind == .video or kind == .audio;
+}
 
 fn extLowerEql(ext: []const u8, comptime lit: []const u8) bool {
     if (ext.len != lit.len) return false;
@@ -143,12 +153,11 @@ pub fn winKindFromExt(path: []const u8) WinKind {
     inline for (formats.shape_video) |e| {
         if (extLowerEql(ext, e)) return .video;
     }
-    // Audio comune: stesso percorso del player nativo (`.video`), ma senza stream
-    // video `setupVideo` fallisce e `startVideo` ripiega su `setupAudio` →
-    // oscilloscopio. mid/midi restano al loro synth dedicato, fuori da qui.
+    // Audio comune e MIDI: lettore solo-audio con oscilloscopio in finestra compatta.
     inline for (formats.shape_audio) |e| {
-        if (extLowerEql(ext, e)) return .video;
+        if (extLowerEql(ext, e)) return .audio;
     }
+    if (extLowerEql(ext, "mid") or extLowerEql(ext, "midi")) return .audio;
     inline for (formats.shape_table) |e| {
         if (extLowerEql(ext, e)) return .table;
     }
@@ -250,6 +259,32 @@ pub fn initialWindowSize(kind: WinKind, img_w: u32, img_h: u32) struct { w: u32,
         },
         // Mesh 3D: viewport quasi quadrato.
         .mesh => return .{ .w = @min(max_w, 1000), .h = @min(max_h, 900) },
+        // File solo audio / MIDI: rettangolo basso stile lettore audio.
+        .audio => return .{ .w = @min(max_w, audio_win_w), .h = @min(max_h, audio_win_h) },
         .generic => return .{ .w = 1280, .h = 720 },
     }
+}
+
+test "winKindFromExt classifica audio e MIDI separatamente dai video" {
+    const testing = std.testing;
+    try testing.expectEqual(WinKind.audio, winKindFromExt("/musica/brano.mp3"));
+    try testing.expectEqual(WinKind.audio, winKindFromExt("suono.WAV"));
+    try testing.expectEqual(WinKind.audio, winKindFromExt("traccia.flac"));
+    try testing.expectEqual(WinKind.audio, winKindFromExt("clip.ogg"));
+    try testing.expectEqual(WinKind.audio, winKindFromExt("melodia.mid"));
+    try testing.expectEqual(WinKind.audio, winKindFromExt("melodia.MIDI"));
+    try testing.expectEqual(WinKind.video, winKindFromExt("filmato.mp4"));
+    try testing.expectEqual(WinKind.image, winKindFromExt("foto.png"));
+    try testing.expectEqual(WinKind.document, winKindFromExt("note.txt"));
+    try testing.expect(isMediaKind(.audio));
+    try testing.expect(isMediaKind(.video));
+    try testing.expect(!isMediaKind(.image));
+}
+
+test "initialWindowSize per audio produce la finestra compatta 680x260" {
+    const testing = std.testing;
+    const sz = initialWindowSize(.audio, 0, 0);
+    try testing.expectEqual(audio_win_w, sz.w);
+    try testing.expectEqual(audio_win_h, sz.h);
+    try testing.expectEqual(@as(f32, 1.0), autoZoomForContent(.audio, audio_win_w, audio_win_h));
 }

@@ -139,7 +139,7 @@ pub fn anchorPathLocked(state: *GuiAppState) ?[]u8 {
 /// compresi. Passano sempre dal loader, che lo apre fuori dal lock (e se lì
 /// fallisce non si riprova sotto: vedi `Prepared.video_failed`).
 pub fn needsPlayer(path: []const u8) bool {
-    return layout.winKindFromExt(path) == .video or layout.isMidiPath(path);
+    return layout.isMediaKind(layout.winKindFromExt(path));
 }
 
 /// Butta l'eventuale voce di cache di `path` (non verrà usata).
@@ -438,7 +438,7 @@ pub fn prepareFor(state: *GuiAppState, d: *decoder_mod.Decoded, path: []const u8
         else => {},
     }
     const playable = av and openableMedia(state.io, path);
-    if (has_video and playable and (layout.winKindFromExt(path) == .video or layout.isMidiPath(path))) {
+    if (has_video and playable and layout.isMediaKind(layout.winKindFromExt(path))) {
         pre.video = openVideo(state.gpa, path);
         pre.video_failed = pre.video == null;
     }
@@ -620,7 +620,7 @@ pub fn prepareFileInstall(state: *GuiAppState, new_decoded_in: decoder_mod.Decod
                 mips.ensure(state.gpa, rgba.?, @intCast(img.width), @intCast(img.height), 0, img.has_alpha);
             }
         }
-        if (has_video and (layout.winKindFromExt(new_path) == .video or layout.isMidiPath(new_path))) {
+        if (has_video and layout.isMediaKind(layout.winKindFromExt(new_path))) {
             if (video == null and !pre.video_failed and openableMedia(state.io, new_path)) {
                 video = openVideo(state.gpa, new_path);
             }
@@ -1605,7 +1605,7 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
         .image, .text, .text_partial, .markdown, .csv, .workbook => {},
         else => return false, // mesh: dati CPU già liberati dopo l'upload; err: inutile
     }
-    if (layout.winKindFromExt(old_path) == .video or layout.isMidiPath(old_path)) return false; // il player è già fermato
+    if (layout.isMediaKind(layout.winKindFromExt(old_path))) return false; // il player è già fermato
     if (state.shared.follow_backing != null) return false;
     if (d.* == .text and d.text.len == 0) return false;
     // Di un'animazione resterebbe in cache il fotogramma a metà, non il primo.
@@ -1716,9 +1716,23 @@ pub fn resizeToContent(state: *GuiAppState) void {
     // concorrentemente). Lo zoom pilota il worker, che lo legge sotto lock: va
     // scritto PRIMA di rilasciare il mutex.
     state.shared.mutex.lockUncancelable(state.io);
-    const fit = fitFor(state, &state.shared.decoded, state.shared.static_w, state.shared.static_h);
+    const media_on = has_video and state.video.isActive();
+    const audio_only = media_on and state.video.audio_only;
+    const fit = if (audio_only) blk: {
+        const sz = layout.initialWindowSize(.audio, 0, 0);
+        break :blk Fit{ .w = sz.w, .h = sz.h, .zoom = 1.0 };
+    } else if (media_on) blk: {
+        const az = layout.autoZoomForContent(.video, state.shared.static_w, state.shared.static_h);
+        const sz = layout.initialWindowSize(.video, layout.scaleDim(state.shared.static_w, az), layout.scaleDim(state.shared.static_h, az));
+        break :blk Fit{ .w = sz.w, .h = sz.h, .zoom = az };
+    } else fitFor(state, &state.shared.decoded, state.shared.static_w, state.shared.static_h);
     state.shared.zoom = fit.zoom;
-    const aspect = gui_state_mod.imageAspectLocked(&state.shared);
+    const aspect: u64 = if (media_on) blk: {
+        if (!audio_only) if (state.video.decoder) |dec| {
+            if (dec.src_w > 0 and dec.src_h > 0) break :blk (@as(u64, dec.src_w) << 32) | dec.src_h;
+        };
+        break :blk 0;
+    } else gui_state_mod.imageAspectLocked(&state.shared);
     state.shared.mutex.unlock(state.io);
     // Proporzioni del contenuto NUOVO prima del resize: la finestra applica il blocco
     // anche alle taglie chieste, e con quelle dell'immagine di prima la schiaccerebbe.
@@ -1776,15 +1790,20 @@ fn fitFor(state: *GuiAppState, d: *const decoder_mod.Decoded, img_w: u32, img_h:
 /// contenuto pronto ne pubblica la forma (main crea la finestra già della taglia
 /// giusta, niente salto) e poi aspetta la finestra prima di installare: il player
 /// video, il presenter e i resize hanno bisogno di lei. No-op dopo l'avvio.
-fn awaitWindow(state: *GuiAppState, d: *const decoder_mod.Decoded) void {
+fn awaitWindow(state: *GuiAppState, d: *const decoder_mod.Decoded, path: []const u8) void {
     const st = &state.startup;
     if (st.win_ready.load(.acquire) != 0) return;
     if (st.size.load(.acquire) == 0) {
-        const img: [2]u32 = switch (d.*) {
-            .image => |im| .{ @intCast(im.width), @intCast(im.height) },
-            else => .{ 0, 0 },
+        const fit: Fit = if (has_video and layout.winKindFromExt(path) == .audio and d.* != .err) blk: {
+            const sz = layout.initialWindowSize(.audio, 0, 0);
+            break :blk .{ .w = sz.w, .h = sz.h, .zoom = 1.0 };
+        } else blk: {
+            const img: [2]u32 = switch (d.*) {
+                .image => |im| .{ @intCast(im.width), @intCast(im.height) },
+                else => .{ 0, 0 },
+            };
+            break :blk fitFor(state, d, img[0], img[1]);
         };
-        const fit = fitFor(state, d, img[0], img[1]);
         st.zoom_bits.store(@bitCast(fit.zoom), .release);
         st.size.store((@as(u64, fit.w) << 32) | fit.h, .release);
     }
@@ -1870,7 +1889,7 @@ pub fn decodeInitial(state: *GuiAppState, path: []const u8, gen: u32) void {
         if (decoder_mod.decodeCoarse(path, state.io, state.gpa)) |coarse| {
             var c = coarse;
             if (!navSuperseded(state, gen) and coarseAcceptable(&c, path)) {
-                awaitWindow(state, &c);
+                awaitWindow(state, &c, path);
                 var pre = prepareFor(state, &c, path, false);
                 pre.coarse = true;
                 applyDecoded(state, c, pre, path, gen) catch |e|
@@ -1891,11 +1910,11 @@ pub fn decodeInitial(state: *GuiAppState, path: []const u8, gen: u32) void {
         std.debug.print("[gui] caricamento fallito: {s}: {s}\n", .{ path, d.err });
         const msg: []const u8 = std.fmt.allocPrint(state.gpa, "Errore nel caricamento del file:\n{s}", .{d.err}) catch "";
         d.deinit(state.gpa);
-        awaitWindow(state, &.{ .text = "" }); // il messaggio è un documento di testo
+        awaitWindow(state, &.{ .text = "" }, ""); // il messaggio è un documento di testo
         applyMessage(state, msg, path, gen) catch {};
         return;
     }
-    awaitWindow(state, &d);
+    awaitWindow(state, &d, path);
     // Staging GPU, RGBA, player A/V e MIDI preparati QUI, fuori lock.
     const pre = prepareFor(state, &d, path, true);
     applyDecoded(state, d, pre, path, gen) catch |e| {

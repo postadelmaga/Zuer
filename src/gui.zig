@@ -2508,9 +2508,9 @@ pub fn main(init: std.process.Init) !void {
     // un JPEG piccolo teneva lo schermo vuoto per tutto il decode e un MP4 per
     // dlopen di libav + probe + primo frame (~440 ms), tutto sul thread main.
     // I MIDI suonano nel player solo-audio come gli mp3: stessa forma di finestra.
-    const ext_kind: WinKind = if (has_video and layout.isMidiPath(file_path)) .video else layout.winKindFromExt(file_path);
+    const ext_kind: WinKind = layout.winKindFromExt(file_path);
     var header_dims: ?layout.ImageDims = null;
-    if (!empty_start and yt_id == null and (ext_kind == .image or ext_kind == .video or ext_kind == .mesh)) {
+    if (!empty_start and yt_id == null and (ext_kind == .image or ext_kind == .video or (has_video and ext_kind == .audio) or ext_kind == .mesh)) {
         loading = true;
         if (ext_kind == .image) header_dims = layout.imageDimsFromFile(gpa, clean_path);
     }
@@ -2641,6 +2641,8 @@ pub fn main(init: std.process.Init) !void {
         .generic // finestra widescreen neutra per la schermata iniziale
     else if (yt_id != null or ext_kind == .video)
         .video
+    else if (has_video and ext_kind == .audio)
+        .audio
     else if (initial_loading)
         layout.winKindFromExt(file_path)
     else

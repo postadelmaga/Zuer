@@ -392,7 +392,7 @@ pub fn extEqCi(ext: []const u8, comptime lit: []const u8) bool {
 /// media) e PDF (prima pagina). Testo/tabelle/mesh restano sul segnaposto.
 pub fn thumbable(name: []const u8) bool {
     switch (layout.winKindFromExt(name)) {
-        .image, .video => return true,
+        .image, .video, .audio => return true,
         else => {},
     }
     return extEqCi(decoder_mod.getExtension(name), "pdf");
@@ -1016,7 +1016,7 @@ fn isHeavy(e: *const Entry) bool {
     inline for (.{ "pdf", "svg", "svgz", "tif", "tiff", "avif", "heic", "heif" }) |x| {
         if (extEqCi(ext, x)) return true;
     }
-    return layout.winKindFromExt(e.name) == .video;
+    return layout.isMediaKind(layout.winKindFromExt(e.name));
 }
 
 /// La voce `e` è da lavorare nella fase `phase`? Con il mutex acquisito.

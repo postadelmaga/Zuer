@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const pathfrag = @import("fragment.zig");
+const layout = @import("layout.zig");
 const builtin = @import("builtin");
 const ui = @import("video_ui.zig");
 
@@ -358,8 +359,8 @@ pub fn setupAudio(vs: *VideoState, path: []const u8, gpa: std.mem.Allocator) !Vi
         const a = AudioPlayer.startPaused(path_z.ptr, gpa) orelse return error.NoAudio;
         errdefer a.stopAndDestroy();
 
-        const w: u32 = 960;
-        const h: u32 = 540;
+        const w: u32 = layout.audio_win_w;
+        const h: u32 = layout.audio_win_h;
         // 4-byte aligned: drawOscBackground riempie le righe come parole u32
         // (stesso pattern del framebuffer del worker in gui.zig).
         const rgba = try gpa.alignedAlloc(u8, .@"4", @as(usize, w) * h * 4);
@@ -535,8 +536,8 @@ pub fn setupMidi(vs: *VideoState, path: []const u8, gpa: std.mem.Allocator) !Vid
     const m = MidiPlayer.startPaused(clean, gpa) orelse return error.NoMidi;
     errdefer m.stopAndDestroy();
 
-    const w: u32 = 960;
-    const h: u32 = 540;
+    const w: u32 = layout.audio_win_w;
+    const h: u32 = layout.audio_win_h;
     const rgba = try gpa.alignedAlloc(u8, .@"4", @as(usize, w) * h * 4);
     drawOscBackground(rgba, w, h);
 
