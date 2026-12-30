@@ -142,7 +142,7 @@ tutto a ogni passo):
 2. **Prima del push / merge su `main`**: un solo giro di `scripts/verifica.sh` (~1–2 min
    a cache calda: controlla la cima del ramo contro `.github/zicro.ref`, script rapidi,
    `gui-check` Debug e `hostile`/`video` solo se il diff li tocca; `--cross` per verificare
-   anche Windows/macOS in locale). La CI su GitHub esegue poi `ReleaseFast` per
+   anche Windows/macOS e, se c'è un NDK, la libreria Android, che la CI non compila). La CI su GitHub esegue poi `ReleaseFast` per
    Windows/macOS e `gui-check` su Linux.
 3. **Prima di un tag / rilascio**: `scripts/verifica.sh --rilascio` (aggiunge
    `ReleaseSafe`, cross `ReleaseFast`, `hostile-check` e `video-check` forzati).

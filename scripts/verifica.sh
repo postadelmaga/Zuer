@@ -8,7 +8,8 @@
 #
 # Opzioni:
 #   --rapida       solo fmt, build e test sulla cima del ramo (~5 s a cache calda).
-#   --cross        include la cross-compilazione Windows e macOS (Debug).
+#   --cross        include la cross-compilazione Windows e macOS (Debug) e, se c'è
+#                  un NDK, la libreria Android (la CI non la compila).
 #   --per-commit   controlla fmt, build e test su ogni commit in base..HEAD.
 #   --rilascio     aggiunge ReleaseSafe, cross ReleaseFast, gui-check ReleaseSafe,
 #                  hostile-check e video-check forzati (prima di un tag).
@@ -229,6 +230,14 @@ if (( RAPIDA == 0 )); then
             zig build -Dtarget=x86_64-windows -Doptimize="$CROSS_OPT" --cache-dir "$ZIG_CACHE" --prefix "$WORK/win" || true
         run_step "${HEAD_SHORT} cross aarch64-macos.13.0 (${CROSS_OPT})" \
             zig build -Dtarget=aarch64-macos.13.0 -Doptimize="$CROSS_OPT" --cache-dir "$ZIG_CACHE" --prefix "$WORK/mac" || true
+        # NDK: $ANDROID_NDK_HOME, o l'ultimo installato nell'SDK.
+        NDK="${ANDROID_NDK_HOME:-$(ls -d "$HOME"/Android/Sdk/ndk/* 2>/dev/null | sort -V | tail -1 || true)}"
+        if [[ -n "$NDK" && -d "$NDK" ]]; then
+            run_step "${HEAD_SHORT} libreria Android (arm64-v8a)" \
+                zig build android -Dndk="$NDK" -Dandroid-abi=arm64-v8a --cache-dir "$ZIG_CACHE" --prefix "$WORK/android" || true
+        else
+            skip_step "${HEAD_SHORT} libreria Android" "NDK non trovato: esporta ANDROID_NDK_HOME"
+        fi
     else
         skip_step "${HEAD_SHORT} cross Windows/macOS" "usa --cross o --rilascio; gira già in CI"
     fi

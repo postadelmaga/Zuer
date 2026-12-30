@@ -54,7 +54,7 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
 | `md_parse.zig`, `md_layout.zig`, `highlight.zig` | Markdown: blocchi, impaginazione (schermo e stampa), ruoli del codice |
 | `md_link.zig` | link: quali si aprono e dove, percorsi relativi, ancore in stile GitHub |
 | `doc_search.zig`, `search_bar.zig` | ricerca: motore puro; barra, worker e salto al risultato |
-| `hud.zig`, `overlay_ui.zig`, `file_kind.zig` | indicatori con dissolvenza; elementi comuni degli overlay; categorie e distintivi condivisi con Android |
+| `hud.zig`, `overlay_ui.zig`, `file_kind.zig` | indicatori con dissolvenza; elementi comuni degli overlay; categorie e distintivi condivisi con Android (`KindFor`: la tabella dei formati è un parametro) |
 | `ui_theme.zig`, `theme_pref.zig`, `dbus.zig` | palette unica (scuro/chiaro da `zicro.theme`), preferenza `tema`, rilevamento sistema e client D-Bus |
 | `home.zig`, `recent.zig` | schermata iniziale all'avvio senza file, elenco recenti (max 12, verifica asincrona) |
 | `file_explorer.zig`, `thumbs.zig`, `card_grid.zig` | esploratore (`e`), miniature, griglia da 2 a 8 colonne |

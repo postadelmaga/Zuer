@@ -14,7 +14,7 @@ const thumbs = @import("thumbs.zig");
 const glyph = @import("glyph.zig");
 const ui = @import("overlay_ui.zig");
 const ui_theme = @import("ui_theme.zig");
-const file_kind = @import("file_kind.zig");
+const Kind = @import("file_kind.zig").KindFor(@import("formats.zig"));
 const layout = @import("layout.zig");
 const nav = @import("nav.zig");
 const home_mod = @import("home.zig");
@@ -1293,7 +1293,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const tw = lay.card_w;
         const th_h = lay.thumb_h;
         var ext_buf: [8]u8 = undefined;
-        const fkind = file_kind.Kind.ofEntry(e.name, e.is_dir);
+        const fkind = Kind.ofEntry(e.name, e.is_dir);
         const kind_c = fkind.color(th.accent_palette);
 
         if (e.is_dir) {

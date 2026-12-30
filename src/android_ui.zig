@@ -58,7 +58,7 @@ const fg_dim = tk.on_surface_var;
 const scrim = tk.scrim;
 
 /// Famiglia del file, condivisa con l'esploratore desktop (`file_kind.zig`).
-pub const Kind = file_kind.Kind;
+pub const Kind = file_kind.KindFor(dec.formats);
 
 const Entry = struct {
     name: []u8, // posseduto

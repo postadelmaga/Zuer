@@ -12,7 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const recent = @import("recent.zig");
-const file_kind = @import("file_kind.zig");
+const Kind = @import("file_kind.zig").KindFor(@import("formats.zig"));
 const ui = @import("overlay_ui.zig");
 const ui_theme = @import("ui_theme.zig");
 const card_grid = @import("card_grid.zig");
@@ -964,7 +964,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const tx = x + 13;
         const ty = y + @divTrunc(ch - tile_s, 2);
         const name = displayName(e.path);
-        const fkind = file_kind.Kind.ofEntry(name, e.is_dir);
+        const fkind = Kind.ofEntry(name, e.is_dir);
         const kind_c = fkind.color(th.accent_palette);
         if (e.is_dir) {
             canvas.fillRoundedRect(@floatFromInt(tx), @floatFromInt(ty), @floatFromInt(tile_s), @floatFromInt(tile_s), 8.0, zicro.theme.alpha(th.folder_body, 0.16));
@@ -1046,4 +1046,30 @@ test "formatParentDir: abbrevia la home con tilde" {
     try std.testing.expectEqualStrings("~/Documenti", formatParentDir(&buf, "/home/fra/Documenti/note.md", "/home/fra"));
     try std.testing.expectEqualStrings("~", formatParentDir(&buf, "/home/fra/note.md", "/home/fra"));
     try std.testing.expectEqualStrings("/etc", formatParentDir(&buf, "/etc/hosts", "/home/fra"));
+}
+
+test "Kind.of: famiglie, maiuscole, cartelle e sigle" {
+    try std.testing.expectEqual(Kind.folder, Kind.ofEntry("cartella", true));
+    try std.testing.expectEqual(Kind.image, Kind.of("foto.PNG"));
+    try std.testing.expectEqual(Kind.text, Kind.of("appunti.md"));
+    try std.testing.expectEqual(Kind.text, Kind.of("dati.csv"));
+    try std.testing.expectEqual(Kind.audio, Kind.of("brano.mp3"));
+    try std.testing.expectEqual(Kind.video, Kind.of("clip.mp4"));
+    try std.testing.expectEqual(Kind.mesh, Kind.of("scena.glb"));
+    try std.testing.expectEqual(Kind.mesh, Kind.of("cubo.obj"));
+    try std.testing.expectEqual(Kind.archive, Kind.of("backup.7z"));
+    try std.testing.expectEqual(Kind.doc, Kind.of("relazione.pdf"));
+    try std.testing.expectEqual(Kind.doc, Kind.of("lettera.docx"));
+    try std.testing.expectEqual(Kind.other, Kind.of("sconosciuto.xyz123"));
+    try std.testing.expectEqual(Kind.other, Kind.of(".nascosto"));
+
+    try std.testing.expectEqualStrings("IMG", Kind.image.badge());
+    try std.testing.expectEqualStrings("3D", Kind.mesh.badge());
+    try std.testing.expectEqualStrings("DOC", Kind.doc.badge());
+    try std.testing.expectEqualStrings("DIR", Kind.folder.badge());
+
+    const dk = zicro.theme.dark.accent;
+    try std.testing.expectEqual(dk.green, Kind.image.color(dk));
+    try std.testing.expectEqual(dk.orange, Kind.mesh.color(dk));
+    try std.testing.expectEqual(dk.teal, Kind.doc.color(dk));
 }

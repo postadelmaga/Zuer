@@ -684,7 +684,9 @@ fn isZipArchiveExt(ext: []const u8) bool {
 /// della stessa voce riusano il file già estratto (chiave = path archivio + mtime).
 fn decodeArchiveEntry(base_path: []const u8, entry: []const u8, io: std.Io, allocator: std.mem.Allocator, max_size: usize) ?Decoded {
     const extracted = extractArchiveEntry(base_path, entry, io, allocator, max_size) catch |err| {
-        const msg = switch (err) {
+        // `anyerror`: su Android il ramo bsdtar non si compila, e i suoi errori (es.
+        // `Timeout`) non starebbero nell'insieme dedotto.
+        const msg = switch (@as(anyerror, err)) {
             error.BsdtarNotFound => allocator.dupe(u8, if (builtin.abi == .android)
                 "Impossibile estrarre da questo archivio: bsdtar non è disponibile su Android"
             else if (builtin.os.tag == .linux)
