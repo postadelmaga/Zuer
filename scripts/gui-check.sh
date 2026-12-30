@@ -559,6 +559,12 @@ get_scroll_y() {
     sed -nE 's/.*scroll=-?[0-9]+,(-?[0-9]+).*/\1/p' <<<"$line"
 }
 
+get_static_h() {
+    local line
+    line="$(last_state_line)"
+    sed -nE 's/.*static=[0-9]+x([0-9]+).*/\1/p' <<<"$line"
+}
+
 get_pan_xy() {
     local line
     line="$(last_state_line)"
@@ -1571,6 +1577,204 @@ case_audio_pipewire_no_sink() {
     return $rc
 }
 
+# 21a. Follow (-f): aggiunta in fondo mantiene lo scroll agganciato al fondo (#82)
+case_follow_append_bottom() {
+    local fdir="$WORK/follow_bot"
+    rm -rf "$fdir" && mkdir -p "$fdir"
+    local flog="$fdir/app.log"
+    local i
+    for i in $(seq 1 60); do printf 'riga iniziale %03d: log di prova\n' "$i"; done > "$flog"
+
+    start_app follow_append_bottom -f "$flog" || return 1
+    wait_state 'load=0 file=app\.log .*static=1000x[0-9]{4,}' 4000 || return 1
+    local h0
+    h0="$(get_static_h)"
+
+    # Scorri fino in fondo (PagGiù ripetuto, evdev 109)
+    for _ in 1 2 3 4 5; do kb "k 109"; sleep 0.06; done
+    local target_y=$(( h0 - 700 ))
+    local ok_bot=0
+    for _ in $(seq 1 40); do
+        local sy
+        sy="$(get_scroll_y)"
+        if [[ -n "$sy" ]] && (( sy >= target_y - 10 )); then ok_bot=1; break; fi
+        sleep 0.05
+    done
+    if (( ok_bot == 0 )); then
+        echo "    non raggiunto il fondo iniziale (scroll_y=$(get_scroll_y), target=$target_y)" >&2
+        return 1
+    fi
+
+    # Accoda 20 righe
+    for i in $(seq 61 80); do printf 'riga aggiunta %03d: coda nuova\n' "$i"; done >> "$flog"
+    local h1="$h0"
+    for _ in $(seq 1 60); do
+        h1="$(get_static_h)"
+        if [[ -n "$h1" ]] && (( h1 > h0 + 200 )); then break; fi
+        sleep 0.05
+    done
+    if (( h1 <= h0 + 200 )); then
+        echo "    altezza non cresciuta dopo append: h0=$h0 h1=$h1" >&2
+        return 1
+    fi
+    local sy1
+    sy1="$(get_scroll_y)"
+    local want1=$(( h1 - 700 ))
+    if (( sy1 < want1 - 12 )); then
+        echo "    lo scroll non è rimasto in fondo: sy1=$sy1 atteso>=$(( want1 - 12 )) (h1=$h1)" >&2
+        return 1
+    fi
+    finish_app 1
+}
+
+# 21b. Follow (-f): aggiunta mentre si è scorsi in su non muove la vista (#82)
+case_follow_append_scrolled_up() {
+    local fdir="$WORK/follow_up"
+    rm -rf "$fdir" && mkdir -p "$fdir"
+    local flog="$fdir/app.log"
+    local i
+    for i in $(seq 1 80); do printf 'riga %03d: testo di prova stabile\n' "$i"; done > "$flog"
+
+    start_app follow_append_scrolled_up -f "$flog" || return 1
+    wait_state 'load=0 file=app\.log .*static=1000x[0-9]{4,}' 4000 || return 1
+    # Scorri un po' giù ma resta lontano dal fondo
+    kb "k 109"
+    wait_state 'scroll=0,[1-9][0-9]+' 3000 || return 1
+    sleep 0.25
+    local y0 h0
+    y0="$(get_scroll_y)"
+    h0="$(get_static_h)"
+
+    for i in $(seq 81 100); do printf 'riga extra %03d: nuova coda\n' "$i"; done >> "$flog"
+    local h1="$h0"
+    for _ in $(seq 1 60); do
+        h1="$(get_static_h)"
+        if [[ -n "$h1" ]] && (( h1 > h0 + 200 )); then break; fi
+        sleep 0.05
+    done
+    if (( h1 <= h0 + 200 )); then
+        echo "    altezza non cresciuta dopo append: h0=$h0 h1=$h1" >&2
+        return 1
+    fi
+    local y1
+    y1="$(get_scroll_y)"
+    if [[ "$y1" != "$y0" ]]; then
+        echo "    la vista si è mossa durante l'append: scroll_y $y0 -> $y1" >&2
+        return 1
+    fi
+    finish_app 1
+}
+
+# 21c. Follow (-f): selezione del testo preservata durante un'aggiunta in coda (#82)
+case_follow_selection_preserved() {
+    local fdir="$WORK/follow_sel"
+    rm -rf "$fdir" && mkdir -p "$fdir"
+    local flog="$fdir/app.log"
+    local i
+    for i in $(seq 1 50); do printf 'RIGA_%03d contenuto selezionabile stabile\n' "$i"; done > "$flog"
+
+    start_app follow_selection_preserved -f "$flog" || return 1
+    wait_state 'load=0 file=app\.log .*static=1000x' 4000 || return 1
+    local h0
+    h0="$(get_static_h)"
+
+    # Seleziona una porzione sulle prime righe
+    ptr "m 80 40"
+    sleep 0.05
+    ptr "d"
+    sleep 0.05
+    ptr "m 380 90"
+    sleep 0.05
+    ptr "u"
+    wait_state 'sel=1:0:0' 3000 || { echo "    selezione iniziale non attiva" >&2; return 1; }
+
+    # Aggiungi righe in coda: la selezione deve restare attiva e copiabile!
+    for i in $(seq 51 65); do printf 'RIGA_%03d aggiunta in coda\n' "$i"; done >> "$flog"
+    local h1="$h0"
+    for _ in $(seq 1 60); do
+        h1="$(get_static_h)"
+        if [[ -n "$h1" ]] && (( h1 > h0 + 150 )); then break; fi
+        sleep 0.05
+    done
+    if (( h1 <= h0 + 150 )); then
+        echo "    altezza non cresciuta dopo append: h0=$h0 h1=$h1" >&2
+        return 1
+    fi
+    if ! grep -q 'sel=1:0:0' <<<"$(last_state_line)"; then
+        echo "    la selezione è stata persa dopo l'append in coda" >&2
+        return 1
+    fi
+    ctrl_key 46 # Ctrl+C
+    sleep 0.15
+    if ! grep -q 'RIGA_00' "$WORK/clip.bin" 2>/dev/null; then
+        echo "    Ctrl+C dopo append non ha copiato il testo selezionato" >&2
+        return 1
+    fi
+    finish_app 1
+}
+
+# 21d. Follow (-f): rotazione per rinomina (file nuovo più lungo del vecchio, #82)
+case_follow_rotate_rename() {
+    local fdir="$WORK/follow_rot"
+    rm -rf "$fdir" && mkdir -p "$fdir"
+    local flog="$fdir/rot.log"
+    local i
+    for i in $(seq 1 8); do printf 'vecchia riga %02d vecchiotoken\n' "$i"; done > "$flog"
+
+    start_app follow_rotate_rename -f "$flog" || return 1
+    wait_state 'load=0 file=rot\.log .*static=1000x' 4000 || return 1
+
+    # Cerca vecchiotoken: deve trovarne 8
+    ctrl_key 33 # Ctrl+F
+    wait_state 'srch=1:' 3000 || return 1
+    type_text "vecchiotoken" 0.02
+    wait_state 'srch=1:0:1:8:1' 4000 || { echo "    ricerca iniziale vecchiotoken fallita" >&2; return 1; }
+
+    # Ruota per rinomina e crea un file NUOVO PIÙ LUNGO (20 righe) senza vecchiotoken
+    mv "$flog" "$fdir/rot.log.1"
+    for i in $(seq 1 20); do printf 'nuova riga post rotazione %02d nuovorotato\n' "$i"; done > "$flog"
+
+    # Dopo la rotazione vecchiotoken deve scendere a 0 risultati!
+    wait_state 'srch=1:0:1:0:0' 4000 || {
+        echo "    rotazione per rinomina (file più lungo) non rilevata: vecchiotoken ancora presente" >&2
+        return 1
+    }
+    finish_app 2
+}
+
+# 21e. Follow (-f): troncamento in place (#82)
+case_follow_truncate() {
+    local fdir="$WORK/follow_trunc"
+    rm -rf "$fdir" && mkdir -p "$fdir"
+    local flog="$fdir/trunc.log"
+    local i
+    for i in $(seq 1 60); do printf 'riga lunga iniziale %03d prima del troncamento\n' "$i"; done > "$flog"
+
+    start_app follow_truncate -f "$flog" || return 1
+    wait_state 'load=0 file=trunc\.log .*static=1000x[0-9]{4,}' 4000 || return 1
+
+    # Tronca in place a 3 righe
+    printf 'dopo troncamento\nriga due\nriga tre\n' > "$flog"
+
+    # Altezza deve scendere sotto 300 px
+    local shrunk=0
+    for _ in $(seq 1 60); do
+        local h
+        h="$(get_static_h)"
+        if [[ -n "$h" ]] && (( h < 300 )); then shrunk=1; break; fi
+        sleep 0.05
+    done
+    if (( shrunk == 0 )); then
+        echo "    troncamento non rilevato: static_h=$(get_static_h)" >&2
+        return 1
+    fi
+    ctrl_key 33 # Ctrl+F
+    wait_state 'srch=1:' 3000 || return 1
+    type_text "troncamento" 0.02
+    wait_state 'srch=1:0:1:1:1' 4000 || { echo "    testo dopo troncamento non trovato" >&2; return 1; }
+    finish_app 2
+}
+
 run_case "home_empty_launch"           case_home_empty_launch
 run_case "home_keys"                   case_home_keys
 run_case "theme_from_system"           case_theme_from_system
@@ -1580,6 +1784,11 @@ run_case "home_esc_from_overlays"      case_home_esc_from_overlays
 run_case "theme_toggle_and_persist"    case_theme_toggle_and_persist
 run_case "theme_t_in_search_field"     case_theme_t_in_search_field
 run_case "audio_pipewire_no_sink"      case_audio_pipewire_no_sink
+run_case "follow_append_bottom"        case_follow_append_bottom
+run_case "follow_append_scrolled_up"   case_follow_append_scrolled_up
+run_case "follow_selection_preserved"  case_follow_selection_preserved
+run_case "follow_rotate_rename"        case_follow_rotate_rename
+run_case "follow_truncate"             case_follow_truncate
 
 TOTAL_S=$(( $(date +%s) - START_ALL ))
 echo "gui-check: $PASS ok, $FAIL falliti (${TOTAL_S}s)"
