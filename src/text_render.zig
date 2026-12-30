@@ -111,11 +111,31 @@ fn docTextPx(pointsize: usize) f32 {
     return doc_body_px_1x * (@as(f32, @floatFromInt(pointsize)) / 15.0);
 }
 
+/// Contenuto testuale di un `Run`: o fetta nell'arena del layout (numeri di
+/// riga, righe con tab espansi, markdown, tabelle), oppure intervallo `[off,
+/// off + len)` dentro `decoded.text`. Usare offset al posto di puntatori
+/// diretti nel testo sorgente evita puntatori pendenti quando il buffer di `-f`
+/// cresce o cambia indirizzo (#82).
+const RunText = union(enum) {
+    owned: []const u8,
+    source: struct { off: usize, len: usize },
+};
+
 /// Un tratto di testo omogeneo (stesso ruolo semantico e stile) su una riga visiva.
 const Run = struct {
-    text: []const u8,
+    text: RunText,
     role: TextRole,
     style: glyph.Style = .regular,
+
+    fn slice(self: Run, src_text: []const u8) []const u8 {
+        return switch (self.text) {
+            .owned => |s| s,
+            .source => |r| blk: {
+                const end = @min(r.off + r.len, src_text.len);
+                break :blk if (r.off <= end) src_text[r.off..end] else &.{};
+            },
+        };
+    }
 };
 
 const Row = []const Run;
@@ -140,9 +160,10 @@ pub fn render(gpa: std.mem.Allocator, io: std.Io, decoded: *const decoder_mod.De
     defer raster.deinit();
 
     var rows: std.ArrayList(Row) = .empty;
-    _ = try buildRows(arena, &rows, null, &raster, decoded, name, opts);
+    defer rows.deinit(gpa);
+    _ = try buildRows(gpa, arena, &rows, null, &raster, decoded, name, opts, null);
 
-    return paint(gpa, &raster, rows.items, name, opts, transparency_key);
+    return paint(gpa, &raster, rows.items, decoded.textSlice() orelse "", name, opts, transparency_key);
 }
 
 /// Metriche della griglia monospazio dell'ultima rasterizzazione, per mappare
@@ -169,6 +190,36 @@ pub const RowSpan = struct {
     lead_tab_cols: u8 = 0,
 };
 
+/// Stato necessario per l'impaginazione incrementale in coda (`DocLayout.appendText`, #82):
+/// conserva il punto di partenza dell'ultima riga logica (potenzialmente
+/// incompleta, a metà di `\r\n` o di un carattere UTF-8) e i parametri di
+/// wrapping/gutter correnti.
+pub const IncrementalState = struct {
+    last_line_off: usize,
+    last_line_row: usize,
+    logical_lines: usize,
+    text_len: usize,
+    gutter: bool,
+    gutter_digits: usize,
+    gutter_cols: usize,
+    code_cols: usize,
+    blank_gutter: []const u8,
+    lang: ?highlight.Lang,
+    rich_eligible: bool,
+};
+
+/// Esito di `DocLayout.appendText`.
+pub const AppendResult = union(enum) {
+    /// Nessun byte nuovo da impaginare.
+    no_change,
+    /// Serve un rifacimento completo (es. colonna dei numeri di riga allargata
+    /// da 99.999 a 100.000 righe, o superata la soglia `max_rich_bytes`).
+    need_full_rebuild,
+    /// Impaginazione incrementale completata: indice della prima riga visiva
+    /// toccata (tutte le righe precedenti non si sono mosse).
+    appended: usize,
+};
+
 /// Layout "ritenuto" di un documento a griglia monospazio (testo/codice/markdown):
 /// righe visive + raster dei glifi, vivi per tutta la vita del documento. La
 /// pittura avviene per viewport (`paintDocViewport`, solo le righe visibili)
@@ -176,12 +227,15 @@ pub const RowSpan = struct {
 /// l'allocazione/blend di una bitmap alta quanto tutto il file — è il modello di
 /// ../viewer (egui), dove solo le righe in vista diventano pixel.
 pub const DocLayout = struct {
-    /// Possiede le `rows` e la memoria di supporto del layout. ATTENZIONE: i
-    /// testi dei run possono PUNTARE dentro `decoded` (righe senza tab: vedi
-    /// `expandTabs`), e la parte tabellare lo fa sempre. È lecito perché il
-    /// viewer libera il layout ritenuto (`freeTextDoc`) nella stessa sezione
-    /// critica in cui sostituisce/libera `decoded` (`applyDecoded`).
+    /// Allocatore usato per gli array dinamici (`rows_list`, `row_spans_list`).
+    gpa: std.mem.Allocator,
+    /// Possiede i slice di `Run` di ogni riga, i numeri di riga e le righe con
+    /// tab espansi. I run senza tab usano offset nel testo sorgente (`RunText.source`),
+    /// mai puntatori grezzi dentro `decoded.text`. La parte tabellare punta invece
+    /// dentro `decoded` (stesso contratto di vita: liberata prima di `decoded`).
     arena: std.heap.ArenaAllocator,
+    rows_list: std.ArrayList(Row) = .empty,
+    row_spans_list: std.ArrayList(RowSpan) = .empty,
     rows: []const Row,
     /// Intervallo sorgente di ogni riga visiva di `rows` (stessa lunghezza per `.text`).
     row_spans: []const RowSpan = &.{},
@@ -196,6 +250,8 @@ pub const DocLayout = struct {
     /// Soglia di larghezza oltre cui la colonna del documento viene centrata
     /// (`max_text_width + 2*pad_x` per il markdown; 0 = sempre ancorato a sinistra).
     center_min_w: u32 = 0,
+    /// Stato incrementale per `-f` (presente per documenti `.text`/`.text_partial`).
+    inc: ?IncrementalState = null,
     /// Presente SOLO per csv/workbook: in quel caso `rows` è vuoto e la pittura
     /// passa da `paintTableViewport` invece che da `paintDocViewport`.
     table: ?TableLayout = null,
@@ -204,7 +260,79 @@ pub const DocLayout = struct {
     md: ?MdScreen = null,
 
     pub fn deinit(self: *DocLayout) void {
+        self.rows_list.deinit(self.gpa);
+        self.row_spans_list.deinit(self.gpa);
         self.arena.deinit();
+    }
+
+    /// Estende il layout ritenuto con i nuovi byte aggiunti in coda a
+    /// `full_text` (modalità `-f`, #82), re-impaginando SOLO dall'ultima riga
+    /// logica in poi (così righe spezzate, `\r\n` e sequenze UTF-8 divise tra
+    /// due arrivi producono un risultato identico al layout completo).
+    /// Aggiorna `rows`, `row_spans`, `height` e `out_lines` in place.
+    pub fn appendText(self: *DocLayout, full_text: []const u8, out_lines: *std.ArrayList([]const u8)) !AppendResult {
+        const inc = &(self.inc orelse return .need_full_rebuild);
+        if (full_text.len < inc.text_len) return .need_full_rebuild;
+        if (full_text.len == inc.text_len) return .no_change;
+
+        // Passaggio dalla modalità codice (gutter + sintassi) a plain oltre 2 MB.
+        if (inc.rich_eligible and inc.text_len <= max_rich_bytes and full_text.len > max_rich_bytes) {
+            return .need_full_rebuild;
+        }
+
+        // Controlla se il numero di cifre del gutter si allarga (es. 99.999 → 100.000):
+        // in quel caso cambia la larghezza utile di tutte le righe precedenti.
+        const added = full_text[inc.text_len..];
+        var added_nl: usize = 0;
+        for (added) |ch| {
+            if (ch == '\n') added_nl += 1;
+        }
+        const new_total_lines = inc.logical_lines + added_nl;
+        if (inc.gutter) {
+            const new_digits = lineDigits(new_total_lines);
+            if (new_digits != inc.gutter_digits) return .need_full_rebuild;
+        }
+
+        const first_changed = inc.last_line_row;
+        // Rimuovi le sole righe visive appartenenti all'ultima riga logica
+        // precedente (che potrebbe aver ricevuto nuovi byte, `\n`, o la seconda
+        // metà di un carattere UTF-8).
+        self.rows_list.items.len = first_changed;
+        self.row_spans_list.items.len = @min(first_changed, self.row_spans_list.items.len);
+        if (out_lines.items.len > first_changed) {
+            for (out_lines.items[first_changed..]) |l| self.gpa.free(l);
+            out_lines.items.len = first_changed;
+        }
+
+        const tail = try layoutCodeRange(
+            self.gpa,
+            self.arena.allocator(),
+            &self.rows_list,
+            &self.row_spans_list,
+            full_text[inc.last_line_off..],
+            inc.last_line_off,
+            inc.logical_lines - 1,
+            added_nl + 1,
+            inc.gutter,
+            inc.gutter_digits,
+            inc.gutter_cols,
+            inc.code_cols,
+            inc.blank_gutter,
+            inc.lang,
+        );
+
+        self.rows = self.rows_list.items;
+        self.row_spans = self.row_spans_list.items;
+        const n_rows: usize = @max(self.rows.len, 1);
+        self.height = @as(usize, @intCast(2 * pad_y)) + n_rows * @as(usize, @intCast(self.raster.lineHeight()));
+
+        try appendOutLines(self.gpa, out_lines, self.rows[first_changed..], full_text, self.gutter_cols);
+
+        inc.last_line_off = tail.last_line_off;
+        inc.last_line_row = tail.last_line_row;
+        inc.logical_lines = tail.logical_lines;
+        inc.text_len = full_text.len;
+        return .{ .appended = first_changed };
     }
 };
 
@@ -302,36 +430,51 @@ pub fn layoutDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, decoded: *co
     const raster = try cache.get(gpa, docTextPx(opts.pointsize), .mono);
 
     var rows: std.ArrayList(Row) = .empty;
+    errdefer rows.deinit(gpa);
     var row_spans: std.ArrayList(RowSpan) = .empty;
-    const gutter_cols = try buildRows(arena, &rows, &row_spans, raster, decoded, name, opts);
+    errdefer row_spans.deinit(gpa);
+    var inc_state: ?IncrementalState = null;
+    const gutter_cols = try buildRows(gpa, arena, &rows, &row_spans, raster, decoded, name, opts, &inc_state);
+    const src_text = decoded.textSlice() orelse "";
 
-    try out_lines.ensureTotalCapacityPrecise(gpa, rows.items.len);
-    for (rows.items) |row| {
-        const start_idx: usize = if (gutter_cols > 0 and row.len > 0) 1 else 0;
-        var n: usize = 0;
-        for (row[start_idx..]) |run| n += run.text.len;
-        const line = try gpa.alloc(u8, n);
-        var k: usize = 0;
-        for (row[start_idx..]) |run| {
-            @memcpy(line[k..][0..run.text.len], run.text);
-            k += run.text.len;
-        }
-        out_lines.appendAssumeCapacity(line);
-    }
+    try appendOutLines(gpa, out_lines, rows.items, src_text, gutter_cols);
     out_metrics.* = .{ .advance = raster.advance, .line_h = raster.lineHeight(), .pad_x = pad_x, .pad_y = pad_y, .gutter_cols = @intCast(gutter_cols) };
 
     const width: usize = @max(opts.width, 2 * @as(usize, @intCast(pad_x)) + 1);
     const n_rows: usize = @max(rows.items.len, 1);
     const height: usize = @as(usize, @intCast(2 * pad_y)) + n_rows * @as(usize, @intCast(raster.lineHeight()));
     return .{
+        .gpa = gpa,
         .arena = arena_state,
+        .rows_list = rows,
+        .row_spans_list = row_spans,
         .rows = rows.items,
         .row_spans = row_spans.items,
         .raster = raster,
         .width = width,
         .height = height,
         .gutter_cols = gutter_cols,
+        .inc = inc_state,
     };
+}
+
+/// Accoda in `out_lines` il testo selezionabile delle `new_rows` (escluso il
+/// gutter), risolvendo gli offset in `src_text`.
+fn appendOutLines(gpa: std.mem.Allocator, out_lines: *std.ArrayList([]const u8), new_rows: []const Row, src_text: []const u8, gutter_cols: usize) !void {
+    try out_lines.ensureUnusedCapacity(gpa, new_rows.len);
+    for (new_rows) |row| {
+        const start_idx: usize = if (gutter_cols > 0 and row.len > 0) 1 else 0;
+        var n: usize = 0;
+        for (row[start_idx..]) |run| n += run.slice(src_text).len;
+        const line = try gpa.alloc(u8, n);
+        var k: usize = 0;
+        for (row[start_idx..]) |run| {
+            const s = run.slice(src_text);
+            @memcpy(line[k..][0..s.len], s);
+            k += s.len;
+        }
+        out_lines.appendAssumeCapacity(line);
+    }
 }
 
 /// Layout ritenuto di una tabella: metriche + larghezze di colonna campionate.
@@ -353,6 +496,7 @@ fn layoutTableDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, c: decoder_
 
     if (c.headers.len == 0) {
         return .{
+            .gpa = gpa,
             .arena = arena_state,
             .rows = &.{},
             .raster = raster,
@@ -371,6 +515,7 @@ fn layoutTableDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, c: decoder_
     }
     const n_visual: i32 = 1 + @as(i32, @intCast(c.rows.len));
     return .{
+        .gpa = gpa,
         .arena = arena_state,
         .rows = &.{},
         .raster = raster,
@@ -385,7 +530,7 @@ fn layoutTableDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, c: decoder_
 /// che intersecano il viewport. `off_y`/`x_src`/`x_dst` vengono da
 /// `compose.textBlitGeom` — la stessa geometria di selezione e hit-test, così i
 /// tre non possono divergere. Costo per frame: O(glifi visibili).
-pub fn paintDocViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, th: *const ui_theme.Theme) !void {
+pub fn paintDocViewport(dl: *DocLayout, src_text: []const u8, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, th: *const ui_theme.Theme) !void {
     // Fondo: key trasparente ovunque (margini oltre il documento = vetro). Il
     // buffer è allineato a 4 (composited_rgba), quindi si riempie a word: un
     // `@memset` u32 al posto del loop scalare byte-per-byte. Byte order R,G,B,A
@@ -442,11 +587,12 @@ pub fn paintDocViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x
                 glyph.RunLut.init(g_bg, run_col, true)
             else
                 glyph.RunLut.initGlass(transparency_key, th.doc_aa_bg, run_col);
+            const run_text = run.slice(src_text);
             var i: usize = 0;
-            while (i < run.text.len) {
-                const seq = std.unicode.utf8ByteSequenceLength(run.text[i]) catch 1;
-                const end = @min(i + seq, run.text.len);
-                const cp: u32 = utf8_lossy.decode(run.text[i..end]) orelse run.text[i];
+            while (i < run_text.len) {
+                const seq = std.unicode.utf8ByteSequenceLength(run_text[i]) catch 1;
+                const end = @min(i + seq, run_text.len);
+                const cp: u32 = utf8_lossy.decode(run_text[i..end]) orelse run_text[i];
                 const pen_x = pad_x + col * advance + dx;
                 col += 1;
                 i = end;
@@ -697,24 +843,25 @@ fn drawCodepointRgba(raster: *glyph.Raster, buf: []u8, buf_w: i32, buf_h: i32, p
 
 /// Costruisce le righe visive (run posizionati) del contenuto decodificato.
 /// Condiviso dal percorso CPU (composizione diretta) e da quello GPU (quad).
-fn buildRows(arena: std.mem.Allocator, rows: *std.ArrayList(Row), row_spans: ?*std.ArrayList(RowSpan), raster: *glyph.Raster, decoded: *const decoder_mod.Decoded, name: []const u8, opts: RenderOpts) !usize {
+fn buildRows(rows_alloc: std.mem.Allocator, arena: std.mem.Allocator, rows: *std.ArrayList(Row), row_spans: ?*std.ArrayList(RowSpan), raster: *glyph.Raster, decoded: *const decoder_mod.Decoded, name: []const u8, opts: RenderOpts, inc_out: ?*?IncrementalState) !usize {
     switch (decoded.*) {
         .text, .text_partial => {
             const t = decoded.textSlice().?;
-            const rich = t.len <= max_rich_bytes and isCodeLike(name);
+            const rich_eligible = isCodeLike(name);
+            const rich = t.len <= max_rich_bytes and rich_eligible;
             const lang: ?highlight.Lang = if (rich) highlight.langForExt(extOf(name)) else null;
-            return try layoutCode(arena, rows, row_spans, raster, t, opts, rich, lang);
+            return try layoutCode(rows_alloc, arena, rows, row_spans, raster, t, opts, rich, lang, rich_eligible, inc_out);
         },
         .csv => |c| {
-            try layoutTable(arena, rows, c);
+            try layoutTable(rows_alloc, arena, rows, c);
             return 0;
         },
         .workbook => |w| {
-            try layoutTable(arena, rows, w.activeCsv());
+            try layoutTable(rows_alloc, arena, rows, w.activeCsv());
             return 0;
         },
         .markdown => |m| {
-            try layoutMarkdown(arena, rows, raster, m.content, opts);
+            try layoutMarkdown(rows_alloc, arena, rows, raster, m.content, opts);
             return 0;
         },
         else => return error.UnsupportedContent,
@@ -768,16 +915,19 @@ pub fn buildTextMesh(gpa: std.mem.Allocator, decoded: *const decoder_mod.Decoded
     defer raster.deinit();
 
     var rows: std.ArrayList(Row) = .empty;
-    _ = try buildRows(arena, &rows, null, &raster, decoded, name, opts);
+    defer rows.deinit(gpa);
+    _ = try buildRows(gpa, arena, &rows, null, &raster, decoded, name, opts, null);
+    const src_text = decoded.textSlice() orelse "";
 
     // Assicura che tutti i glifi usati siano in cache prima di impacchettarli.
     for (rows.items) |row| {
         for (row) |run| {
+            const rtxt = run.slice(src_text);
             var i: usize = 0;
-            while (i < run.text.len) {
-                const seq = std.unicode.utf8ByteSequenceLength(run.text[i]) catch 1;
-                const end = @min(i + seq, run.text.len);
-                const cp: u32 = utf8_lossy.decode(run.text[i..end]) orelse run.text[i];
+            while (i < rtxt.len) {
+                const seq = std.unicode.utf8ByteSequenceLength(rtxt[i]) catch 1;
+                const end = @min(i + seq, rtxt.len);
+                const cp: u32 = utf8_lossy.decode(rtxt[i..end]) orelse rtxt[i];
                 _ = try raster.getGlyph(run.style, cp);
                 i = end;
             }
@@ -803,15 +953,16 @@ pub fn buildTextMesh(gpa: std.mem.Allocator, decoded: *const decoder_mod.Decoded
         const baseline = pad_y + @as(i32, @intCast(r)) * line_h + raster.ascent;
         var col: i32 = 0;
         for (row) |run| {
+            const rtxt = run.slice(src_text);
             const rc = roleColor(opts.theme, run.role);
             const cr: f32 = @as(f32, @floatFromInt(rc.r)) / 255.0;
             const cg: f32 = @as(f32, @floatFromInt(rc.g)) / 255.0;
             const cb: f32 = @as(f32, @floatFromInt(rc.b)) / 255.0;
             var i: usize = 0;
-            while (i < run.text.len) {
-                const seq = std.unicode.utf8ByteSequenceLength(run.text[i]) catch 1;
-                const end = @min(i + seq, run.text.len);
-                const cp: u32 = utf8_lossy.decode(run.text[i..end]) orelse run.text[i];
+            while (i < rtxt.len) {
+                const seq = std.unicode.utf8ByteSequenceLength(rtxt[i]) catch 1;
+                const end = @min(i + seq, rtxt.len);
+                const cp: u32 = utf8_lossy.decode(rtxt[i..end]) orelse rtxt[i];
                 i = end;
                 const pen_x = pad_x + col * advance;
                 col += 1;
@@ -849,7 +1000,7 @@ pub fn buildTextMesh(gpa: std.mem.Allocator, decoded: *const decoder_mod.Decoded
 /// Dipinge le righe visive in un buffer RGB: sfondo pieno, poi i glifi di ogni
 /// run fusi sopra secondo la loro copertura. Griglia monospazio (una colonna per
 /// codepoint), altezza determinata dal numero di righe.
-fn paint(gpa: std.mem.Allocator, raster: *glyph.Raster, rows: []const Row, name: []const u8, opts: RenderOpts, bg_color: Rgb) !decoder_mod.ImageData {
+fn paint(gpa: std.mem.Allocator, raster: *glyph.Raster, rows: []const Row, src_text: []const u8, name: []const u8, opts: RenderOpts, bg_color: Rgb) !decoder_mod.ImageData {
     const line_h = raster.lineHeight();
     const advance = raster.advance;
     const width: usize = @max(opts.width, 2 * @as(usize, @intCast(pad_x)) + 1);
@@ -866,12 +1017,13 @@ fn paint(gpa: std.mem.Allocator, raster: *glyph.Raster, rows: []const Row, name:
         const baseline = pad_y + @as(i32, @intCast(r)) * line_h + raster.ascent;
         var col: i32 = 0;
         for (row) |run| {
+            const rtxt = run.slice(src_text);
             const run_col = roleColor(opts.theme, run.role);
             var i: usize = 0;
-            while (i < run.text.len) {
-                const seq = std.unicode.utf8ByteSequenceLength(run.text[i]) catch 1;
-                const end = @min(i + seq, run.text.len);
-                const cp: u32 = utf8_lossy.decode(run.text[i..end]) orelse run.text[i];
+            while (i < rtxt.len) {
+                const seq = std.unicode.utf8ByteSequenceLength(rtxt[i]) catch 1;
+                const end = @min(i + seq, rtxt.len);
+                const cp: u32 = utf8_lossy.decode(rtxt[i..end]) orelse rtxt[i];
                 const pen_x = pad_x + col * advance;
                 try raster.drawCodepoint(pixels, w_i, h_i, pen_x, baseline, run.style, cp, run_col);
                 col += 1;
@@ -1208,49 +1360,117 @@ fn totalColumns(raster: *const glyph.Raster, opts: RenderOpts) usize {
 
 // --- Documento testo/codice: gutter, wrap ed evidenziazione ------------------
 
+fn lineDigits(total_lines: usize) usize {
+    var digits: usize = 1;
+    var n = total_lines;
+    while (n >= 10) : (n /= 10) digits += 1;
+    return @max(digits, 2);
+}
+
+const CodeRangeTail = struct {
+    last_line_off: usize,
+    last_line_row: usize,
+    logical_lines: usize,
+};
+
 /// Costruisce le righe visive di un documento testuale. Con `gutter` attivo
 /// aggiunge i numeri di riga (allineati a destra, senza righello — come viewer);
 /// con `lang` non nullo evidenzia keyword/stringhe/commenti. Il testo va a capo
 /// per colonne, con rientro allineato al gutter sulle continuazioni.
-fn layoutCode(arena: std.mem.Allocator, rows: *std.ArrayList(Row), row_spans: ?*std.ArrayList(RowSpan), raster: *glyph.Raster, text: []const u8, opts: RenderOpts, gutter: bool, lang: ?highlight.Lang) !usize {
+fn layoutCode(rows_alloc: std.mem.Allocator, arena: std.mem.Allocator, rows: *std.ArrayList(Row), row_spans: ?*std.ArrayList(RowSpan), raster: *glyph.Raster, text: []const u8, opts: RenderOpts, gutter: bool, lang: ?highlight.Lang, rich_eligible: bool, inc_out: ?*?IncrementalState) !usize {
     const total_cols = totalColumns(raster, opts);
 
     var total_lines: usize = 1;
     for (text) |ch| {
         if (ch == '\n') total_lines += 1;
     }
-    var digits: usize = 1;
-    var n = total_lines;
-    while (n >= 10) : (n /= 10) digits += 1;
-    if (digits < 2) digits = 2;
-
+    const digits = lineDigits(total_lines);
     const gutter_cols: usize = if (gutter) digits + 1 else 0;
     const code_cols = if (total_cols > gutter_cols + 16) total_cols - gutter_cols else 16;
+    const blank: []const u8 = if (gutter) try blankGutter(arena, gutter_cols) else &.{};
 
-    // Numeri di riga: UNA sola allocazione a blocco per tutto il documento
-    // (prima una per riga) più un `blank` condiviso da tutte le continuazioni.
-    const gnum_block: []u8 = if (gutter) try arena.alloc(u8, total_lines * gutter_cols) else &.{};
+    const tail = try layoutCodeRange(
+        rows_alloc,
+        arena,
+        rows,
+        row_spans,
+        text,
+        0,
+        0,
+        total_lines,
+        gutter,
+        digits,
+        gutter_cols,
+        code_cols,
+        blank,
+        lang,
+    );
+    if (inc_out) |out| {
+        out.* = .{
+            .last_line_off = tail.last_line_off,
+            .last_line_row = tail.last_line_row,
+            .logical_lines = tail.logical_lines,
+            .text_len = text.len,
+            .gutter = gutter,
+            .gutter_digits = digits,
+            .gutter_cols = gutter_cols,
+            .code_cols = code_cols,
+            .blank_gutter = blank,
+            .lang = lang,
+            .rich_eligible = rich_eligible,
+        };
+    }
+    return gutter_cols;
+}
+
+/// Impagina un intervallo di righe logiche `text` (che inizia all'offset
+/// `base_src_off` nel documento e dal numero di riga `start_line_no`, 0-based).
+/// Condivisa da `layoutCode` (documento intero) e `DocLayout.appendText` (coda
+/// aggiunta in `-f`): per costruzione produce righe e `RowSpan` identici.
+fn layoutCodeRange(
+    rows_alloc: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    rows: *std.ArrayList(Row),
+    row_spans: ?*std.ArrayList(RowSpan),
+    text: []const u8,
+    base_src_off: usize,
+    start_line_no: usize,
+    range_lines: usize,
+    gutter: bool,
+    digits: usize,
+    gutter_cols: usize,
+    code_cols: usize,
+    blank: []const u8,
+    lang: ?highlight.Lang,
+) !CodeRangeTail {
+    // Numeri di riga: UNA sola allocazione a blocco per le righe di questo giro
+    // più il `blank` condiviso da tutte le continuazioni.
+    const gnum_block: []u8 = if (gutter) try arena.alloc(u8, range_lines * gutter_cols) else &.{};
     if (gutter) {
         @memset(gnum_block, ' ');
-        for (0..total_lines) |li| {
-            var v = li + 1;
+        for (0..range_lines) |li| {
+            var v = start_line_no + li + 1;
             var i = digits;
             const slot = gnum_block[li * gutter_cols ..][0..gutter_cols];
-            while (v > 0) : (v /= 10) {
+            while (v > 0 and i > 0) : (v /= 10) {
                 i -= 1;
                 slot[i] = '0' + @as(u8, @intCast(v % 10));
             }
         }
     }
-    const blank: []const u8 = if (gutter) try blankGutter(arena, gutter_cols) else &.{};
 
-    var line_no: usize = 0;
-    var line_src_off: usize = 0;
+    var local_line: usize = 0;
+    var line_src_off: usize = base_src_off;
+    var last_line_off: usize = base_src_off;
+    var last_line_row: usize = rows.items.len;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw_line| {
         const cur_line_off = line_src_off;
+        last_line_off = cur_line_off;
+        last_line_row = rows.items.len;
         line_src_off += raw_line.len + 1;
-        line_no += 1;
+        const g_idx = local_line;
+        local_line += 1;
         const line_trimmed = std.mem.trimEnd(u8, raw_line, "\r");
         // I tab spostano l'allineamento a colonne: li espandiamo a spazi.
         const line = try expandTabs(arena, line_trimmed);
@@ -1266,18 +1486,23 @@ fn layoutCode(arena: std.mem.Allocator, rows: *std.ArrayList(Row), row_spans: ?*
 
             var run_list: std.ArrayList(Run) = .empty;
             if (gutter) {
-                const g: []const u8 = if (first and line_no <= total_lines)
-                    gnum_block[(line_no - 1) * gutter_cols ..][0..gutter_cols]
+                const g: []const u8 = if (first and g_idx < range_lines)
+                    gnum_block[g_idx * gutter_cols ..][0..gutter_cols]
                 else
                     blank;
-                try run_list.append(arena, .{ .text = g, .role = .line_no });
+                try run_list.append(arena, .{ .text = .{ .owned = g }, .role = .line_no });
             }
+            const src_base: ?usize = if (!has_tabs) cur_line_off + start else null;
             if (lang) |l| {
-                try tokenize(arena, &run_list, chunk, l);
+                try tokenize(arena, &run_list, chunk, l, src_base);
             } else if (chunk.len > 0) {
-                try run_list.append(arena, .{ .text = chunk, .role = .fg });
+                const rtxt: RunText = if (src_base) |sb|
+                    .{ .source = .{ .off = sb, .len = chunk.len } }
+                else
+                    .{ .owned = chunk };
+                try run_list.append(arena, .{ .text = rtxt, .role = .fg });
             }
-            try rows.append(arena, try run_list.toOwnedSlice(arena));
+            try rows.append(rows_alloc, try run_list.toOwnedSlice(arena));
 
             if (row_spans) |rs| {
                 const max_u32 = std.math.maxInt(u32);
@@ -1285,7 +1510,7 @@ fn layoutCode(arena: std.mem.Allocator, rows: *std.ArrayList(Row), row_spans: ?*
                     const s0: u32 = @intCast(@min(cur_line_off + start, max_u32));
                     const s1: u32 = @intCast(@min(cur_line_off + end, max_u32));
                     const vcols: u16 = @intCast(@min(cpCount(chunk), std.math.maxInt(u16)));
-                    try rs.append(arena, .{ .src_start = s0, .src_end = s1, .vis_cols = vcols });
+                    try rs.append(rows_alloc, .{ .src_start = s0, .src_end = s1, .vis_cols = vcols });
                 } else {
                     const lead = tab_rem;
                     const c_src_start = cur_line_off + src_i;
@@ -1313,7 +1538,7 @@ fn layoutCode(arena: std.mem.Allocator, rows: *std.ArrayList(Row), row_spans: ?*
                         }
                     }
                     const c_src_end = cur_line_off + src_i + @as(usize, if (tab_rem > 0) 1 else 0);
-                    try rs.append(arena, .{
+                    try rs.append(rows_alloc, .{
                         .src_start = @intCast(@min(c_src_start, max_u32)),
                         .src_end = @intCast(@min(c_src_end, max_u32)),
                         .vis_cols = @intCast(@min(cols_taken, std.math.maxInt(u16))),
@@ -1327,7 +1552,11 @@ fn layoutCode(arena: std.mem.Allocator, rows: *std.ArrayList(Row), row_spans: ?*
             if (start >= line.len) break;
         }
     }
-    return gutter_cols;
+    return .{
+        .last_line_off = last_line_off,
+        .last_line_row = last_line_row,
+        .logical_lines = start_line_no + local_line,
+    };
 }
 
 fn blankGutter(arena: std.mem.Allocator, cols: usize) ![]u8 {
@@ -1337,15 +1566,23 @@ fn blankGutter(arena: std.mem.Allocator, cols: usize) ![]u8 {
 }
 
 /// Evidenziazione di un pezzo di riga (`highlight`) tradotta in ruoli semantici:
-/// parole chiave in grassetto. I run puntano dentro `chunk`.
-fn tokenize(arena: std.mem.Allocator, runs: *std.ArrayList(Run), chunk: []const u8, lang: highlight.Lang) !void {
+/// parole chiave in grassetto. Se `src_base` è presente i run memorizzano
+/// offset nel sorgente (`RunText.source`), altrimenti fette nell'arena (`owned`).
+fn tokenize(arena: std.mem.Allocator, runs: *std.ArrayList(Run), chunk: []const u8, lang: highlight.Lang, src_base: ?usize) !void {
+    const base_ptr = @intFromPtr(chunk.ptr);
     var it = highlight.iterate(chunk, lang);
-    while (it.next()) |x| try runs.append(arena, switch (x.role) {
-        .plain => .{ .text = x.text, .role = .fg },
-        .keyword => .{ .text = x.text, .role = .keyword, .style = .bold },
-        .string => .{ .text = x.text, .role = .string },
-        .comment => .{ .text = x.text, .role = .comment },
-    });
+    while (it.next()) |x| {
+        const rtxt: RunText = if (src_base) |sb|
+            .{ .source = .{ .off = sb + (@intFromPtr(x.text.ptr) - base_ptr), .len = x.text.len } }
+        else
+            .{ .owned = x.text };
+        try runs.append(arena, switch (x.role) {
+            .plain => .{ .text = rtxt, .role = .fg },
+            .keyword => .{ .text = rtxt, .role = .keyword, .style = .bold },
+            .string => .{ .text = rtxt, .role = .string },
+            .comment => .{ .text = rtxt, .role = .comment },
+        });
+    }
 }
 
 // --- Markdown: header, grassetto, corsivo, codice, liste ---------------------
@@ -1353,7 +1590,7 @@ fn tokenize(arena: std.mem.Allocator, runs: *std.ArrayList(Run), chunk: []const 
 /// Costruisce le righe visive del markdown. Header in grassetto, blocchi e
 /// codice inline in verde, grassetto/corsivo, liste puntate e link. Le righe
 /// logiche vanno a capo per colonne conservando lo stile dei run.
-fn layoutMarkdown(arena: std.mem.Allocator, rows: *std.ArrayList(Row), raster: *glyph.Raster, md: []const u8, opts: RenderOpts) !void {
+fn layoutMarkdown(rows_alloc: std.mem.Allocator, arena: std.mem.Allocator, rows: *std.ArrayList(Row), raster: *glyph.Raster, md: []const u8, opts: RenderOpts) !void {
     const total_cols = totalColumns(raster, opts);
     var in_fence = false;
     var lines = std.mem.splitScalar(u8, md, '\n');
@@ -1368,8 +1605,8 @@ fn layoutMarkdown(arena: std.mem.Allocator, rows: *std.ArrayList(Row), raster: *
             continue;
         }
         if (in_fence) {
-            try line_runs.append(arena, .{ .text = try arena.dupe(u8, line), .role = .md_code });
-            try wrapRuns(arena, rows, line_runs.items, total_cols);
+            try line_runs.append(arena, .{ .text = .{ .owned = try arena.dupe(u8, line) }, .role = .md_code });
+            try wrapRuns(rows_alloc, arena, rows, line_runs.items, total_cols);
             continue;
         }
 
@@ -1378,22 +1615,22 @@ fn layoutMarkdown(arena: std.mem.Allocator, rows: *std.ArrayList(Row), raster: *
         while (level < trimmed.len and level < 4 and trimmed[level] == '#') level += 1;
         if (level > 0 and level < trimmed.len and trimmed[level] == ' ') {
             try mdInline(arena, &line_runs, trimmed[level + 1 ..], .bold, .fg);
-            try wrapRuns(arena, rows, line_runs.items, total_cols);
+            try wrapRuns(rows_alloc, arena, rows, line_runs.items, total_cols);
             continue;
         }
 
         // Liste puntate, conservando l'indentazione.
         if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ")) {
             const indent = try blankGutter(arena, line.len - trimmed.len);
-            try line_runs.append(arena, .{ .text = indent, .role = .fg });
-            try line_runs.append(arena, .{ .text = "• ", .role = .fg });
+            try line_runs.append(arena, .{ .text = .{ .owned = indent }, .role = .fg });
+            try line_runs.append(arena, .{ .text = .{ .owned = "• " }, .role = .fg });
             try mdInline(arena, &line_runs, trimmed[2..], .regular, .fg);
-            try wrapRuns(arena, rows, line_runs.items, total_cols);
+            try wrapRuns(rows_alloc, arena, rows, line_runs.items, total_cols);
             continue;
         }
 
         try mdInline(arena, &line_runs, line, .regular, .fg);
-        try wrapRuns(arena, rows, line_runs.items, total_cols);
+        try wrapRuns(rows_alloc, arena, rows, line_runs.items, total_cols);
     }
 }
 
@@ -1404,7 +1641,7 @@ fn mdInline(arena: std.mem.Allocator, runs: *std.ArrayList(Run), text: []const u
     var plain_start: usize = 0;
     const flush = struct {
         fn f(a: std.mem.Allocator, rs: *std.ArrayList(Run), t: []const u8, from: usize, to: usize, st: glyph.Style, rl: TextRole) !void {
-            if (to > from) try rs.append(a, .{ .text = t[from..to], .role = rl, .style = st });
+            if (to > from) try rs.append(a, .{ .text = .{ .owned = t[from..to] }, .role = rl, .style = st });
         }
     }.f;
 
@@ -1413,7 +1650,7 @@ fn mdInline(arena: std.mem.Allocator, runs: *std.ArrayList(Run), text: []const u
         if (c == '`') {
             if (std.mem.indexOfScalarPos(u8, text, i + 1, '`')) |end| {
                 try flush(arena, runs, text, plain_start, i, base_style, base_role);
-                try runs.append(arena, .{ .text = text[i + 1 .. end], .role = .md_code });
+                try runs.append(arena, .{ .text = .{ .owned = text[i + 1 .. end] }, .role = .md_code });
                 i = end + 1;
                 plain_start = i;
                 continue;
@@ -1421,7 +1658,7 @@ fn mdInline(arena: std.mem.Allocator, runs: *std.ArrayList(Run), text: []const u
         } else if (c == '*' and i + 1 < text.len and text[i + 1] == '*') {
             if (std.mem.indexOfPos(u8, text, i + 2, "**")) |end| {
                 try flush(arena, runs, text, plain_start, i, base_style, base_role);
-                try runs.append(arena, .{ .text = text[i + 2 .. end], .role = base_role, .style = .bold });
+                try runs.append(arena, .{ .text = .{ .owned = text[i + 2 .. end] }, .role = base_role, .style = .bold });
                 i = end + 2;
                 plain_start = i;
                 continue;
@@ -1430,7 +1667,7 @@ fn mdInline(arena: std.mem.Allocator, runs: *std.ArrayList(Run), text: []const u
             if (std.mem.indexOfScalarPos(u8, text, i + 1, '*')) |end| {
                 if (end > i + 1) {
                     try flush(arena, runs, text, plain_start, i, base_style, base_role);
-                    try runs.append(arena, .{ .text = text[i + 1 .. end], .role = base_role, .style = .italic });
+                    try runs.append(arena, .{ .text = .{ .owned = text[i + 1 .. end] }, .role = base_role, .style = .italic });
                     i = end + 1;
                     plain_start = i;
                     continue;
@@ -1441,7 +1678,7 @@ fn mdInline(arena: std.mem.Allocator, runs: *std.ArrayList(Run), text: []const u
                 if (close + 1 < text.len and text[close + 1] == '(') {
                     if (std.mem.indexOfScalarPos(u8, text, close + 2, ')')) |paren| {
                         try flush(arena, runs, text, plain_start, i, base_style, base_role);
-                        try runs.append(arena, .{ .text = text[i + 1 .. close], .role = .md_link });
+                        try runs.append(arena, .{ .text = .{ .owned = text[i + 1 .. close] }, .role = .md_link });
                         i = paren + 1;
                         plain_start = i;
                         continue;
@@ -1456,29 +1693,30 @@ fn mdInline(arena: std.mem.Allocator, runs: *std.ArrayList(Run), text: []const u
 
 /// Manda a capo una riga logica (lista di run) in righe visive larghe al più
 /// `max_cols` colonne, spezzando i run e conservandone ruolo e stile.
-fn wrapRuns(arena: std.mem.Allocator, rows: *std.ArrayList(Row), line_runs: []const Run, max_cols: usize) !void {
+fn wrapRuns(rows_alloc: std.mem.Allocator, arena: std.mem.Allocator, rows: *std.ArrayList(Row), line_runs: []const Run, max_cols: usize) !void {
     const rows_before = rows.items.len;
     var cur: std.ArrayList(Run) = .empty;
     var col: usize = 0;
 
     for (line_runs) |run| {
+        const rtxt = run.text.owned;
         var seg_start: usize = 0;
         var i: usize = 0;
-        while (i < run.text.len) {
-            const seq = std.unicode.utf8ByteSequenceLength(run.text[i]) catch 1;
-            const end = @min(i + seq, run.text.len);
+        while (i < rtxt.len) {
+            const seq = std.unicode.utf8ByteSequenceLength(rtxt[i]) catch 1;
+            const end = @min(i + seq, rtxt.len);
             col += 1;
             i = end;
             if (col >= max_cols) {
-                try cur.append(arena, .{ .text = run.text[seg_start..i], .role = run.role, .style = run.style });
-                try rows.append(arena, try cur.toOwnedSlice(arena));
+                try cur.append(arena, .{ .text = .{ .owned = rtxt[seg_start..i] }, .role = run.role, .style = run.style });
+                try rows.append(rows_alloc, try cur.toOwnedSlice(arena));
                 cur = .empty;
                 col = 0;
                 seg_start = i;
             }
         }
         if (i > seg_start) {
-            try cur.append(arena, .{ .text = run.text[seg_start..i], .role = run.role, .style = run.style });
+            try cur.append(arena, .{ .text = .{ .owned = rtxt[seg_start..i] }, .role = run.role, .style = run.style });
         }
     }
     // Riga finale: anche vuota se la riga logica non ha prodotto nulla (preserva
@@ -1486,7 +1724,7 @@ fn wrapRuns(arena: std.mem.Allocator, rows: *std.ArrayList(Row), line_runs: []co
     // esatto di max_cols (il flush nel loop ha già emesso tutto: una riga vuota
     // qui sarebbe spuria).
     if (cur.items.len > 0 or rows.items.len == rows_before) {
-        try rows.append(arena, try cur.toOwnedSlice(arena));
+        try rows.append(rows_alloc, try cur.toOwnedSlice(arena));
     }
 }
 
@@ -1595,12 +1833,12 @@ fn repeatCp(arena: std.mem.Allocator, cp: []const u8, n: usize) ![]const u8 {
 }
 
 /// Costruisce le righe visive di una tabella CSV come vera griglia.
-fn layoutTable(arena: std.mem.Allocator, rows: *std.ArrayList(Row), c: decoder_mod.CsvData) !void {
+fn layoutTable(rows_alloc: std.mem.Allocator, arena: std.mem.Allocator, rows: *std.ArrayList(Row), c: decoder_mod.CsvData) !void {
     const ncols = c.headers.len;
     if (ncols == 0) {
         const run = try arena.alloc(Run, 1);
-        run[0] = .{ .text = "(tabella vuota)", .role = .fg };
-        try rows.append(arena, run);
+        run[0] = .{ .text = .{ .owned = "(tabella vuota)" }, .role = .fg };
+        try rows.append(rows_alloc, run);
         return;
     }
 
@@ -1626,37 +1864,37 @@ fn layoutTable(arena: std.mem.Allocator, rows: *std.ArrayList(Row), c: decoder_m
     // Riga di intestazione: "#" nel gutter + celle header in grassetto.
     {
         var hdr: std.ArrayList(Run) = .empty;
-        try hdr.append(arena, .{ .text = try padCell(arena, "#", gutter_w, true), .role = .table_gutter, .style = .bold });
+        try hdr.append(arena, .{ .text = .{ .owned = try padCell(arena, "#", gutter_w, true) }, .role = .table_gutter, .style = .bold });
         for (c.headers, 0..) |h, i| {
-            try hdr.append(arena, .{ .text = sep_mid, .role = .table_grid });
-            try hdr.append(arena, .{ .text = try padCell(arena, h, widths[i], false), .role = .table_th, .style = .bold });
+            try hdr.append(arena, .{ .text = .{ .owned = sep_mid }, .role = .table_grid });
+            try hdr.append(arena, .{ .text = .{ .owned = try padCell(arena, h, widths[i], false) }, .role = .table_th, .style = .bold });
         }
-        try rows.append(arena, try hdr.toOwnedSlice(arena));
+        try rows.append(rows_alloc, try hdr.toOwnedSlice(arena));
     }
 
     // Riga-regola sotto l'intestazione: ─ nel gutter, ┼ agli incroci di colonna.
     {
         var rule: std.ArrayList(Run) = .empty;
-        try rule.append(arena, .{ .text = try repeatCp(arena, "─", gutter_w), .role = .table_grid });
+        try rule.append(arena, .{ .text = .{ .owned = try repeatCp(arena, "─", gutter_w) }, .role = .table_grid });
         for (widths) |wd| {
             // "─┼─" allinea il ┼ sotto il │ di sep_mid; poi ─ per la cella.
-            try rule.append(arena, .{ .text = "─┼─", .role = .table_grid });
-            try rule.append(arena, .{ .text = try repeatCp(arena, "─", wd), .role = .table_grid });
+            try rule.append(arena, .{ .text = .{ .owned = "─┼─" }, .role = .table_grid });
+            try rule.append(arena, .{ .text = .{ .owned = try repeatCp(arena, "─", wd) }, .role = .table_grid });
         }
-        try rows.append(arena, try rule.toOwnedSlice(arena));
+        try rows.append(rows_alloc, try rule.toOwnedSlice(arena));
     }
 
     // Righe dati: numero di riga (1-based) nel gutter + celle allineate.
     for (c.rows, 0..) |row, ri| {
         var line: std.ArrayList(Run) = .empty;
         const num = try std.fmt.allocPrint(arena, "{d}", .{ri + 1});
-        try line.append(arena, .{ .text = try padCell(arena, num, gutter_w, true), .role = .table_gutter });
+        try line.append(arena, .{ .text = .{ .owned = try padCell(arena, num, gutter_w, true) }, .role = .table_gutter });
         for (widths, 0..) |wd, i| {
             const cell = if (i < row.len) row[i] else "";
-            try line.append(arena, .{ .text = sep_mid, .role = .table_grid });
-            try line.append(arena, .{ .text = try padCell(arena, cell, wd, false), .role = .fg });
+            try line.append(arena, .{ .text = .{ .owned = sep_mid }, .role = .table_grid });
+            try line.append(arena, .{ .text = .{ .owned = try padCell(arena, cell, wd, false) }, .role = .fg });
         }
-        try rows.append(arena, try line.toOwnedSlice(arena));
+        try rows.append(rows_alloc, try line.toOwnedSlice(arena));
     }
 }
 
@@ -1703,6 +1941,7 @@ pub const PrintDoc = struct {
     arena: std.heap.ArenaAllocator,
     raster: glyph.Raster,
     rows: []const Row,
+    src_text: []const u8,
     page: PrintPage,
     rows_per_page: usize,
 
@@ -1716,7 +1955,8 @@ pub const PrintDoc = struct {
         const content_w = page.width - 2 * page.margin;
         var rows: std.ArrayList(Row) = .empty;
         const opts = RenderOpts{ .width = content_w + 2 * @as(usize, @intCast(pad_x)) };
-        _ = try buildRows(arena_state.allocator(), &rows, null, &raster, decoded, name, opts);
+        const arena_alloc = arena_state.allocator();
+        _ = try buildRows(arena_alloc, arena_alloc, &rows, null, &raster, decoded, name, opts, null);
 
         // Spazio per il piè di pagina: due righe sotto il testo.
         const line_h: usize = @intCast(raster.lineHeight());
@@ -1726,6 +1966,7 @@ pub const PrintDoc = struct {
             .arena = arena_state,
             .raster = raster,
             .rows = rows.items,
+            .src_text = decoded.text,
             .page = page,
             .rows_per_page = per_page,
         };
@@ -1755,9 +1996,10 @@ pub const PrintDoc = struct {
             const baseline = margin + @as(i32, @intCast(r)) * line_h + self.raster.ascent;
             var col: i32 = 0;
             for (row) |run| {
-                const n: i32 = @intCast(std.unicode.utf8CountCodepoints(run.text) catch run.text.len);
-                if (n > 0 and std.mem.trim(u8, run.text, " ").len > 0)
-                    try out.append(gpa, .{ .x = margin + col * advance, .baseline = baseline, .text = run.text, .color = printColor(run.role), .style = run.style });
+                const rtxt = run.slice(self.src_text);
+                const n: i32 = @intCast(std.unicode.utf8CountCodepoints(rtxt) catch rtxt.len);
+                if (n > 0 and std.mem.trim(u8, rtxt, " ").len > 0)
+                    try out.append(gpa, .{ .x = margin + col * advance, .baseline = baseline, .text = rtxt, .color = printColor(run.role), .style = run.style });
                 col += n;
             }
         };
@@ -1893,6 +2135,7 @@ fn layoutMarkdownDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, src: []c
 
     const mono = try cache.get(gpa, docTextPx(opts.pointsize), .mono);
     return .{
+        .gpa = gpa,
         .arena = arena_state,
         .rows = &.{},
         .raster = mono,
@@ -2788,4 +3031,147 @@ test "traduzione match tabella CSV: header, colonna fuori vista a destra e cella
     const rect_h = tableMatchRect(&dl, r_hdr.results.table[0]).?;
     try testing.expectEqual(@as(f32, @floatFromInt(pad_y)), rect_h.y0);
     try testing.expectEqual(@as(usize, 0), firstVisibleMatchIndex(&dl, r_hdr.results, 0, 0));
+}
+
+fn expectLayoutEqual(inc_dl: *const DocLayout, inc_lines: []const []const u8, full_dl: *const DocLayout, full_lines: []const []const u8, src: []const u8) !void {
+    try testing.expectEqual(full_dl.height, inc_dl.height);
+    try testing.expectEqual(full_dl.width, inc_dl.width);
+    try testing.expectEqual(full_dl.gutter_cols, inc_dl.gutter_cols);
+    try testing.expectEqual(full_dl.rows.len, inc_dl.rows.len);
+    try testing.expectEqual(full_dl.row_spans.len, inc_dl.row_spans.len);
+    try testing.expectEqual(full_lines.len, inc_lines.len);
+    for (full_dl.rows, inc_dl.rows) |frow, irow| {
+        try testing.expectEqual(frow.len, irow.len);
+        for (frow, irow) |fr, ir| {
+            try testing.expectEqual(fr.role, ir.role);
+            try testing.expectEqual(fr.style, ir.style);
+            try testing.expectEqualStrings(fr.slice(src), ir.slice(src));
+        }
+    }
+    for (full_dl.row_spans, inc_dl.row_spans) |fs, is| {
+        try testing.expectEqual(fs, is);
+    }
+    for (full_lines, inc_lines) |fl, il| {
+        try testing.expectEqualStrings(fl, il);
+    }
+}
+
+test "layout incrementale equivalente al layout completo su pezzi casuali (tab, UTF-8 spezzato, wrap, CRLF)" {
+    const gpa = testing.allocator;
+    var cache = glyph.RasterCache{};
+    defer cache.deinit(gpa);
+
+    // Costruisce un sorgente ricco di casi limite: CRLF, righe lunghe con wrap,
+    // tab multipli che si spezzano a capo, accenti UTF-8 multi-byte, emoji 4-byte,
+    // righe vuote, commenti e keyword Zig.
+    const corpus =
+        "const x = 42; // caffè e perché\r\n" ++
+        "\t\tlinea con tab iniziali e una coda molto lunga 0123456789abcdefghijKLMNOPQRSTUVWXYZ per forzare il wrap su piu righe\r\n" ++
+        "\r\n" ++
+        "UTF-8 multi-byte: àèìòù Σπυρίδων Жизнь 🚀🎉🔥 fine\n" ++
+        "pub fn main() void {\n" ++
+        "\tconst s = \"stringa\tcon\ttab\te\taccenti: èéàòù\";\n" ++
+        "}\r\n" ++
+        "riga finale senza newline e con\ttab\te\tcaratteri\tmulti-byte: 日本語テスト 1234567890abcdefghij";
+
+    const names = [_][]const u8{ "app.zig", "note.unknownext" };
+    for (names) |name| {
+        const opts = RenderOpts{ .width = 240, .pointsize = 15 };
+        var prng = std.Random.DefaultPrng.init(0xC0FFEE_82);
+        const rnd = prng.random();
+
+        var cur_buf: std.ArrayList(u8) = .empty;
+        defer cur_buf.deinit(gpa);
+
+        var inc_lines: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (inc_lines.items) |l| gpa.free(l);
+            inc_lines.deinit(gpa);
+        }
+        var inc_metrics: Metrics = undefined;
+        const dec0: decoder_mod.Decoded = .{ .text = "" };
+        var inc_dl = try layoutDoc(gpa, &cache, &dec0, name, opts, null, &inc_lines, &inc_metrics);
+        defer inc_dl.deinit();
+
+        var pos: usize = 0;
+        while (pos < corpus.len) {
+            // Pezzi da 1 a 19 byte (così spezziamo spesso UTF-8, `\r\n`, tab e parole).
+            const step = @min(corpus.len - pos, rnd.intRangeAtMost(usize, 1, 19));
+            try cur_buf.appendSlice(gpa, corpus[pos .. pos + step]);
+            pos += step;
+
+            const res = try inc_dl.appendText(cur_buf.items, &inc_lines);
+            switch (res) {
+                .appended => {},
+                .need_full_rebuild => {
+                    inc_dl.deinit();
+                    for (inc_lines.items) |l| gpa.free(l);
+                    inc_lines.clearRetainingCapacity();
+                    const dec_r: decoder_mod.Decoded = .{ .text = cur_buf.items };
+                    inc_dl = try layoutDoc(gpa, &cache, &dec_r, name, opts, null, &inc_lines, &inc_metrics);
+                },
+                .no_change => unreachable,
+            }
+
+            // Confronta a OGNI passo col layout completo costruito da zero.
+            var full_lines: std.ArrayList([]const u8) = .empty;
+            defer {
+                for (full_lines.items) |l| gpa.free(l);
+                full_lines.deinit(gpa);
+            }
+            var full_metrics: Metrics = undefined;
+            const dec_f: decoder_mod.Decoded = .{ .text = cur_buf.items };
+            var full_dl = try layoutDoc(gpa, &cache, &dec_f, name, opts, null, &full_lines, &full_metrics);
+            defer full_dl.deinit();
+
+            try expectLayoutEqual(&inc_dl, inc_lines.items, &full_dl, full_lines.items, cur_buf.items);
+        }
+    }
+}
+
+test "layout incrementale: allargamento gutter richiede rebuild e buffer spostato resta valido" {
+    const gpa = testing.allocator;
+    var cache = glyph.RasterCache{};
+    defer cache.deinit(gpa);
+
+    // 97 righe con '\n' (98 righe logiche, gutter a 2 cifre); +1 → 99 (ancora 2 cifre,
+    // incrementale); +1 → 100 (3 cifre → need_full_rebuild).
+    var b1: std.ArrayList(u8) = .empty;
+    for (0..97) |i| try b1.print(gpa, "riga {d}\n", .{i + 1});
+    const buf1 = try b1.toOwnedSlice(gpa);
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (lines.items) |l| gpa.free(l);
+        lines.deinit(gpa);
+    }
+    var metrics: Metrics = undefined;
+    const dec1: decoder_mod.Decoded = .{ .text = buf1 };
+    const opts = RenderOpts{ .width = 360, .pointsize = 15 };
+    var dl = try layoutDoc(gpa, &cache, &dec1, "server.log", opts, null, &lines, &metrics);
+    defer dl.deinit();
+
+    // Alloca un NUOVO buffer a indirizzo diverso, libera il vecchio e verifica
+    // che né appendText né paintDocViewport leggano memoria liberata.
+    const extra = "riga 99\n";
+    const buf2 = try gpa.alloc(u8, buf1.len + extra.len);
+    defer gpa.free(buf2);
+    @memcpy(buf2[0..buf1.len], buf1);
+    @memcpy(buf2[buf1.len..], extra);
+    gpa.free(buf1); // buf1 non esiste più!
+
+    const r_ok = try dl.appendText(buf2, &lines);
+    try testing.expect(r_ok == .appended);
+    const frame = try gpa.alignedAlloc(u8, .@"4", 360 * 120 * 4);
+    defer gpa.free(frame);
+    try paintDocViewport(&dl, buf2, frame, 360, 120, 0, 0, 0, &ui_theme.dark);
+
+    // Ora supera 99 righe → 3 cifre nel gutter → need_full_rebuild.
+    const more = "riga 100\nriga 101\n";
+    const buf3 = try gpa.alloc(u8, buf2.len + more.len);
+    defer gpa.free(buf3);
+    @memcpy(buf3[0..buf2.len], buf2);
+    @memcpy(buf3[buf2.len..], more);
+    const r_reb = try dl.appendText(buf3, &lines);
+    try testing.expect(r_reb == .need_full_rebuild);
 }

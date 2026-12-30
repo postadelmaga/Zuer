@@ -1683,7 +1683,7 @@ fn renderWorker(
                             text_render.drawMdLinkHover(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, hlink, th);
                         }
                     } else {
-                        text_render.paintDocViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th) catch |e| {
+                        text_render.paintDocViewport(doc, state.shared.decoded.textSlice() orelse "", composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th) catch |e| {
                             std.debug.print("[gui] paintDocViewport fallito: {s}\n", .{@errorName(e)});
                         };
                     }
