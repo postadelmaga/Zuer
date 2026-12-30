@@ -22,8 +22,9 @@ Di alcune issue di riordino una parte è già nel codice:
 - **#65**: framebuffer e sequenza degli overlay sono una funzione sola
   (`ensureFramebuffer`, `drawOverlaysLocked`); resta da dividere `renderWorker` in un
   ramo per funzione;
-- **#66**: `cvp9` rimosso e il disegno sta in `video_ui.zig`; resta
-  l'interfaccia comune ai due motori;
+- **#66**: fatta (`cvp9` rimosso, disegno in `video_ui.zig`, interfaccia comune ai due
+  motori in `video_decoder.zig` / `engine_mpv.zig` / `engine_ffmpeg.zig`); da provare a
+  mano su GPU, audio e YouTube reali prima di chiuderla;
 - **#67**: il decode passa da `decoder.decode`; manca la prova su un telefono.
 
 Lavori senza issue: Android M2–M4 (Storage Access Framework, griglia di anteprime, media e

@@ -135,16 +135,23 @@ prima del `dlclose` invece si aspetta.
 Di un file audio o video il plugin `media` produce solo la scheda (poster, durata, tag). La
 riproduzione è una **sessione**.
 
-- **`video.zig`** apre, chiude e avanza la sessione; **`video_ui.zig`** disegna controlli,
-  oscilloscopio e sottotitoli.
-- **`video_decoder.zig`** è la sessione: un thread possiede il motore e passa i frame con
-  una coda SPSC senza lock (`wake.zig`). Un seek non svuota la coda: alza una generazione e
-  i frame vecchi si scartano.
-- **mpv** (`decoders/mpv_video.zig`, Linux, preferito) fa tutto: decodifica, audio,
-  sincronia, rete. Il suo clock comanda; il motore resta vivo per il video dopo.
-- **FFmpeg** (`decoders/player.zig`; Windows, macOS o senza libmpv) decodifica in anticipo;
-  audio e clock sono di `audio_player.zig`.
-- **YouTube**: `yt-dlp` risolve gli indirizzi; video e audio separati li unisce mpv. Uno
+- **`video.zig`** apre, chiude e avanza la sessione da una sola strada (inoltra seek, pausa
+  e tonalità, legge posizione e durata); **`video_ui.zig`** disegna controlli, oscilloscopio
+  e sottotitoli. `VideoState.audio` resta solo per la modalità solo audio (mp3, oscilloscopio,
+  tasto `v`).
+- **`video_decoder.zig`** è l'interfaccia comune della sessione video: coda SPSC senza lock
+  (`wake.zig`), `gen`/seek, taglia, sveglia e `union(enum)` esaustiva sui due motori (gate a
+  livello di tipo per `-Dmpv=false`, `-Dffmpeg=false`, Windows, macOS e Android). Un seek non
+  svuota la coda: alza una generazione e i frame vecchi si scartano.
+- **mpv** (`engine_mpv.zig` + `decoders/mpv_video.zig`, Linux, preferito) fa tutto:
+  decodifica (hw quando c'è), audio, clock, sincronia, rete. Il pool `MpvEngine` tiene vivo
+  il motore per il video dopo.
+- **FFmpeg** (`engine_ffmpeg.zig` + `decoders/player.zig`; Windows, macOS o senza libmpv):
+  un thread decodifica in anticipo nella coda; il motore possiede l'`AudioPlayer`
+  (`audio_player.zig`) e il proprio clock (correzione verso l'audio, settle, loop). Al tasto
+  `v` consegna l'`AudioPlayer` già in corsa e lo riprende alla riaccensione.
+- **YouTube**: `yt-dlp` risolve gli indirizzi; video e audio separati li apre ciascun motore
+  (mpv con `audio-add`, FFmpeg nel suo `AudioPlayer` con l'origine dei tempi del video). Uno
   stream che cade si riapre dallo stesso punto con indirizzi nuovi.
 - **MIDI**: synth incluso (TinySoundFont).
 - **Tonalità** (`+` `-` `0`): un valore solo, `Shared.audio_pitch`, che resta da un file
