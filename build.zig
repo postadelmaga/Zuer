@@ -25,11 +25,6 @@ pub fn build(b: *std.Build) void {
     // Linux/Wayland-only (EGL + wl_display privato, vedi src/decoders/mpv_video.zig).
     const mpv_enabled = b.option(bool, "mpv", "Link libmpv render API for hw video (Linux only)") orelse
         (os_tag == .linux);
-    // compute_vp9 (decoder VP9 su GPU compute, libreria di sistema): solo Linux,
-    // spento di default (Fase B / #66: serve solo come ripiego quando manca mpv;
-    // attivabile con -Dcvp9=true).
-    const cvp9_enabled = os_tag == .linux and ffmpeg_enabled and
-        (b.option(bool, "cvp9", "Link compute_vp9 for GPU VP9 decode (Linux only)") orelse false);
     // Dati dimostrativi in memoria per testare il layout YouTube offline (#87):
     // spenti per default così non entrano mai nel binario distribuito.
     const yt_demo_enabled = b.option(bool, "yt-demo", "Abilita ZUER_YT_DEMO per test di layout offline YouTube") orelse false;
@@ -40,7 +35,6 @@ pub fn build(b: *std.Build) void {
     // gui.zig/player.zig read `gpu` as "Vulkan renderer available"; `video` as "libav available".
     build_opts.addOption(bool, "gpu", vulkan_enabled);
     build_opts.addOption(bool, "video", ffmpeg_enabled);
-    build_opts.addOption(bool, "cvp9", cvp9_enabled);
     build_opts.addOption(bool, "mpv", mpv_enabled);
     build_opts.addOption(bool, "yt_demo", yt_demo_enabled);
     // Solo per zuer-gui: i simboli libav si risolvono a runtime (LoadLibrary/dlopen
@@ -59,7 +53,6 @@ pub fn build(b: *std.Build) void {
     const build_opts_linked = b.addOptions();
     build_opts_linked.addOption(bool, "gpu", vulkan_enabled);
     build_opts_linked.addOption(bool, "video", ffmpeg_enabled);
-    build_opts_linked.addOption(bool, "cvp9", cvp9_enabled);
     build_opts_linked.addOption(bool, "av_runtime", false);
     // Plugin media su macOS: nessuna libav da linkare in cross-compilazione (e
     // nessuna di sistema), quindi anche il plugin risolve i simboli a runtime
@@ -67,7 +60,6 @@ pub fn build(b: *std.Build) void {
     const build_opts_media_runtime = b.addOptions();
     build_opts_media_runtime.addOption(bool, "gpu", vulkan_enabled);
     build_opts_media_runtime.addOption(bool, "video", ffmpeg_enabled);
-    build_opts_media_runtime.addOption(bool, "cvp9", cvp9_enabled);
     build_opts_media_runtime.addOption(bool, "av_runtime", true);
 
     // Il loader Vulkan NON si linka più: src/renderer/vk_loader.zig lo apre a
@@ -242,11 +234,6 @@ pub fn build(b: *std.Build) void {
         // anche senza FFmpeg installato o con un ffmpeg di sistema più recente/vecchio
         // (soname diverso), e aprire un file non multimediale non tocca mai libavformat.
         LinkAv.headersOnly(b, gui_exe.root_module, target);
-        // Decoder VP9 su GPU compute (Vulkan): Linux-only (compute_vp9 non è portato su
-        // Windows). Altrove player.zig ripiega sul decoder VP9 di libav (gate cvp9 in player).
-        if (os_tag == .linux) {
-            if (cvp9_enabled) addCvp9(b, gui_exe.root_module);
-        }
     }
     if (target.result.os.tag == .linux) {
         gui_exe.root_module.linkSystemLibrary("wayland-client", .{});
@@ -313,7 +300,6 @@ pub fn build(b: *std.Build) void {
         vbench.root_module.addImport("zrame", dep_zicro.module("zrame"));
         vbench.root_module.addOptions("build_options", build_opts);
         LinkAv.headersOnly(b, vbench.root_module, target);
-        if (cvp9_enabled) addCvp9(b, vbench.root_module);
         vbench.root_module.linkSystemLibrary("wayland-client", .{});
         vbench.root_module.linkSystemLibrary("asound", .{});
         if (mpv_enabled) {
@@ -427,9 +413,6 @@ pub fn build(b: *std.Build) void {
     if (ffmpeg_enabled) LinkAv.headersOnly(b, probe.root_module, target);
     if (os_tag == .linux) {
         probe.root_module.linkSystemLibrary("asound", .{});
-        if (ffmpeg_enabled) {
-            if (cvp9_enabled) addCvp9(b, probe.root_module);
-        }
     }
     if (os_tag == .windows) probe.root_module.linkSystemLibrary("winmm", .{});
     b.step("feature-probe", "Installa feature-probe (prove headless per la CI)").dependOn(&b.addInstallArtifact(probe, .{}).step);
@@ -488,7 +471,7 @@ pub fn build(b: *std.Build) void {
             });
         }
         if (comptime std.mem.eql(u8, name, "image")) addImageCodecs(b, lib.root_module);
-        // The media decoder needs FFmpeg (+ compute_vp9 on Linux). pdf rasterizes with
+        // The media decoder needs FFmpeg. pdf rasterizes with
         // poppler's tools (Linux: subprocess + POSIX temp dirs), CoreGraphics (macOS,
         // system framework) or PDFium (Windows, pdfium.dll shipped next to the exe by
         // scripts/fetch-pdfium.sh): the last two are opened at runtime, nothing links.
@@ -504,12 +487,7 @@ pub fn build(b: *std.Build) void {
                 b.installArtifact(lib);
             } else if (ffmpeg_enabled) {
                 LinkAv.link(b, lib.root_module, target);
-                // media importa player.zig (poster): serve build_options per il
-                // gate cvp9 e il link della lib (il poster resta però su libav).
                 lib.root_module.addOptions("build_options", build_opts_linked);
-                if (os_tag == .linux) {
-                    if (cvp9_enabled) addCvp9(b, lib.root_module);
-                }
                 // TinyMidiLoader (vendor/tsf): la scheda MIDI mostra la durata
                 // reale parsando il file con tml (vedi parseMidi in media.zig).
                 addTsf(b, lib.root_module);
@@ -601,6 +579,7 @@ pub fn build(b: *std.Build) void {
 
     // Benchmark di contesa: decode in primo piano mentre altri thread
     // decodificano in sfondo (`zig build bench-decode -- <fg> <bg...>`).
+    // Non installati dal default `zig build` (si installano con `zig build bench`).
     const bench_dbg = b.addExecutable(.{
         .name = "bench-decode",
         .root_module = b.createModule(.{
@@ -610,9 +589,6 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    // Strumenti solo Linux (getrusage, /proc, perf_event_open): installati
-    // solo lì, così la build Windows non li compila.
-    if (target.result.os.tag == .linux) b.installArtifact(bench_dbg);
     const bench_run = b.addRunArtifact(bench_dbg);
     bench_run.addPassthruArgs();
     b.step("bench-decode", "Latenza di un decode con altri decode in sfondo").dependOn(&bench_run.step);
@@ -629,12 +605,13 @@ pub fn build(b: *std.Build) void {
         }),
     });
     bench_th.root_module.addImport("zicro", dep_zicro.module("zicro")); // thumbs → card_grid
-    // Strumenti solo Linux (getrusage, /proc, perf_event_open): installati
-    // solo lì, così la build Windows non li compila.
-    if (target.result.os.tag == .linux) b.installArtifact(bench_th);
     const bench_th_run = b.addRunArtifact(bench_th);
     bench_th_run.addPassthruArgs();
     b.step("bench-thumbnails", "Pipeline miniature headless, uno scenario per processo").dependOn(&bench_th_run.step);
+
+    const bench_install = b.step("bench", "Installa i benchmark headless (bench-decode, bench-thumbnails)");
+    bench_install.dependOn(&b.addInstallArtifact(bench_dbg, .{}).step);
+    bench_install.dependOn(&b.addInstallArtifact(bench_th, .{}).step);
 
     // Tool di sviluppo: chiama decoder.decode() su un file e stampa il risultato.
     const decode_dbg = b.addExecutable(.{
@@ -652,8 +629,8 @@ pub fn build(b: *std.Build) void {
 
     // Tool di sviluppo: itera i frame di un video col motore player.zig (libav).
     // Stesso gating di gui_exe: LinkAv sceglie pkg-config (Linux) o vendor/ffmpeg
-    // (Windows), compute_vp9 resta Linux-only; senza -Dffmpeg lo step fallisce
-    // in configurazione con un messaggio chiaro.
+    // (Windows); senza -Dffmpeg lo step fallisce in configurazione con un
+    // messaggio chiaro.
     if (ffmpeg_enabled) {
         const player_dbg = b.addExecutable(.{
             .name = "player-test",
@@ -666,9 +643,6 @@ pub fn build(b: *std.Build) void {
         });
         LinkAv.link(b, player_dbg.root_module, target);
         player_dbg.root_module.addOptions("build_options", build_opts_linked);
-        if (os_tag == .linux) {
-            if (cvp9_enabled) addCvp9(b, player_dbg.root_module);
-        }
         const player_run = b.addRunArtifact(player_dbg);
         player_run.addPassthruArgs();
         b.step("player-test", "Itera i frame video di un file (libav)").dependOn(&player_run.step);
@@ -873,12 +847,6 @@ fn translateC(
     });
     mod.addImport(name, tc.createModule());
     return tc;
-}
-
-/// compute_vp9 (src/decoders/cvp9.zig): header del decoder VP9 su GPU compute.
-fn addCvp9(b: *std.Build, mod: *std.Build.Module) void {
-    mod.linkSystemLibrary("compute_vp9", .{});
-    _ = translateC(b, mod, "cvp9_c", "src/c/cvp9.h");
 }
 
 /// libmpv + EGL + GL (src/decoders/mpv_video.zig): header di sistema, nessun -I.

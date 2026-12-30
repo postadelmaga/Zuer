@@ -87,11 +87,10 @@ jobs:
       - name: Test unitari
         working-directory: Zuer
         run: zig build test --summary all
-      # Come il pacchetto .deb di release.yml: FFmpeg e mpv di sistema, senza compute_vp9
-      # (non è un pacchetto di Ubuntu).
+      # Come il pacchetto .deb di release.yml: FFmpeg e mpv di sistema.
       - name: Build
         working-directory: Zuer
-        run: zig build -Dcvp9=false
+        run: zig build
       # Senza display: lo script salta da sé la prova della GUI.
       - name: File limite (scripts/edge-check.sh)
         working-directory: Zuer

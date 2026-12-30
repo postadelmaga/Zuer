@@ -16,7 +16,7 @@ shift $(( $# < 3 ? $# : 3 ))
 scen=("$@")
 [ ${#scen[@]} -eq 0 ] && scen=(seq w1 w2 w3 w4 auto)
 bin=${BIN:-./zig-out/bin/bench-thumbnails}
-[ -x "$bin" ] || { echo "manca $bin: zig build" >&2; exit 1; }
+[ -x "$bin" ] || { echo "manca $bin: esegui zig build bench" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cache_arg=none

@@ -96,8 +96,7 @@ pub const Raster = struct {
     /// Fast-path ASCII: i codepoint < 128 (la quasi totalità del testo latino)
     /// saltano l'hash + il probe della hashmap e si risolvono con due indici.
     /// I glifi qui dentro sono posseduti dalla cache esattamente come quelli in
-    /// `cache` (stesso allocatore, liberati da `deinit`), e vanno enumerati
-    /// insieme a quelli (vedi `glyphIter`, usato da `buildAtlas`).
+    /// `cache` (stesso allocatore, liberati da `deinit`).
     ascii: [4][128]?Glyph,
 
     pub fn init(gpa: std.mem.Allocator, px_height: f32) !Raster {

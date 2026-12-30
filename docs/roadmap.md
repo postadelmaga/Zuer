@@ -22,7 +22,7 @@ Di alcune issue di riordino una parte è già nel codice:
 - **#65**: framebuffer e sequenza degli overlay sono una funzione sola
   (`ensureFramebuffer`, `drawOverlaysLocked`); resta da dividere `renderWorker` in un
   ramo per funzione;
-- **#66**: `cvp9` è spento di default e il disegno sta in `video_ui.zig`; resta
+- **#66**: `cvp9` rimosso e il disegno sta in `video_ui.zig`; resta
   l'interfaccia comune ai due motori;
 - **#67**: il decode passa da `decoder.decode`; manca la prova su un telefono.
 

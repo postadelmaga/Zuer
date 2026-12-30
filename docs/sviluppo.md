@@ -71,10 +71,9 @@ usa. Il commit è quello degli header in `vendor/ffmpeg`, quindi la stessa ABI;
 
 | Opzione | Default | Cosa fa |
 |---|---|---|
-| `-Dvulkan` | sì | 3D e testo GPU; il loader si apre a runtime |
+| `-Dvulkan` | sì | rendering 3D; il loader si apre a runtime |
 | `-Dffmpeg` | sì | player FFmpeg |
 | `-Dmpv` | sì, solo Linux | motore mpv |
-| `-Dcvp9` | no | decodifica VP9 su GPU senza mpv (Linux) |
 | `-Dyt-demo` | no | griglia di YouTube con dati finti (`ZUER_YT_DEMO=1`), per provarla senza rete |
 
 ## Variabili d'ambiente
@@ -112,9 +111,10 @@ zig build decode-test -- file            # decodifica un file
 zig build raster-debug -- file           # testo su PPM (stdout)
 zig build print-debug -- file out.pdf    # il PDF che Ctrl+P manderebbe in stampa
 zig build gpu-selftest                   # cubo senza finestra: prova la pipeline mesh
+zig build bench                          # installa bench-decode e bench-thumbnails
 zig build bench-decode -- fg bg...       # latenza di un decode con altri in sfondo
 zig build player-test -- video           # frame del motore FFmpeg
-scripts/bench-thumbnails.sh dir 5 none seq w1 w2 w3 w4   # miniature senza finestra
+scripts/bench-thumbnails.sh dir 5 none seq w1 w2 w3 w4   # miniature senza finestra (richiede `zig build bench`)
 ```
 
 Gli script di prova, tutti in `scripts/`:

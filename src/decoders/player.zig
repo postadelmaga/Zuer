@@ -16,13 +16,6 @@ const builtin = @import("builtin");
 // (`player.c`) per condividere i tipi del resampler.
 pub const c = @import("av_c");
 
-// Decoder VP9 su GPU compute (libcompute_vp9): Linux-only (la libreria non è portata su
-// Windows) e solo con il renderer Vulkan attivo. Altrove `cvp9` è uno struct vuoto e il
-// suo @cImport non viene mai analizzato — così player.zig compila senza la libreria, e i
-// VP9 li decodifica libav.
-const cvp9_enabled = builtin.os.tag == .linux and @import("build_options").gpu and @import("build_options").cvp9;
-const cvp9 = if (cvp9_enabled) @import("cvp9.zig") else struct {};
-
 // ── libav a runtime ──────────────────────────────────────────────────────────
 // Le firme sono esplicite ma verificate contro gli header nei build LLVM (vedi
 // il blocco comptime sotto `AvApi`). Nei build a link diretto (plugin media, player_dbg)
@@ -585,12 +578,6 @@ pub const Player = struct {
     target_w: c_int = 0,
     target_h: c_int = 0,
 
-    // Decoder VP9 su GPU (libcompute_vp9). `is_vp9` = stiamo instradando i packet a
-    // cvp9 invece che a libavcodec. Il contesto avcodec resta comunque aperto come
-    // fallback (es. se un seek non riesce a ricreare il contesto cvp9).
-    cvp9_ctx: if (cvp9_enabled) ?cvp9.Ctx else void = if (cvp9_enabled) null else {},
-    is_vp9: bool = false,
-
     // Decodifica hardware VAAPI: device context (ref del player, oltre a quella
     // trattenuta dal codec context), frame CPU riusato per il download GPU→CPU
     // dei frame AV_PIX_FMT_VAAPI e guardia per loggare una sola volta
@@ -646,13 +633,13 @@ pub const Player = struct {
         return self.scratch[0..need];
     }
 
-    /// `allow_cvp9` = consenti il decoder GPU per gli stream VP9 E la sonda
-    /// hardware VAAPI per H.264/HEVC. Il poster (`firstVideoFrame`) passa
-    /// false: un solo frame non giustifica un contesto GPU, VAAPI incluso —
-    /// e il file explorer genera i thumbnail in background mentre l'utente
-    /// può avere un video in riproduzione live: niente contesa di sessioni
-    /// hardware concorrenti sulla stessa GPU.
-    pub fn openEx(path: [*:0]const u8, allow_cvp9: bool) Error!Player {
+    /// `allow_hw` = consenti la sonda hardware (VAAPI / VideoToolbox / D3D11VA)
+    /// e salta eventuali copertine embedded (`AV_DISPOSITION_ATTACHED_PIC`).
+    /// Il poster (`firstVideoFrame`) passa false: un solo frame non giustifica
+    /// un contesto GPU, e il file explorer genera i thumbnail in background
+    /// mentre l'utente può avere un video in riproduzione live (niente contesa
+    /// di sessioni hardware concorrenti sulla stessa GPU).
+    pub fn openEx(path: [*:0]const u8, allow_hw: bool) Error!Player {
         if (!ensureAv()) return Error.OpenFailed; // libav assente o soname disallineato
         const intr = Interrupt.create() orelse return Error.OpenFailed;
         errdefer intr.destroy();
@@ -668,8 +655,8 @@ pub const Player = struct {
         // qui manderebbe l'audio nel player video, dove ogni nextFrame demuxa
         // l'intero file cercando un secondo frame che non esiste e il loop a EOF
         // fa ripartire la riproduzione da capo all'infinito. Il poster one-shot
-        // (allow_cvp9=false) invece la usa eccome: è la cover art dell'anteprima.
-        if (allow_cvp9 and (stream.*.disposition & c.AV_DISPOSITION_ATTACHED_PIC) != 0)
+        // (allow_hw=false) invece la usa eccome: è la cover art dell'anteprima.
+        if (allow_hw and (stream.*.disposition & c.AV_DISPOSITION_ATTACHED_PIC) != 0)
             return Error.NoVideoStream;
 
         var codec_ctx: [*c]c.AVCodecContext = null;
@@ -705,10 +692,9 @@ pub const Player = struct {
         // riferimento). Nessun device apribile → software puro, in silenzio (il
         // log è più giù).
         //
-        // Solo per `allow_cvp9`: il poster one-shot (`firstVideoFrame`, un solo
-        // frame) NON prova mai VAAPI, stessa logica del commento su
-        // `allow_cvp9` sopra ("un solo frame non giustifica un contesto GPU").
-        // Il file explorer genera i thumbnail dei video in background mentre
+        // Solo per `allow_hw`: il poster one-shot (`firstVideoFrame`, un solo
+        // frame) NON prova mai VAAPI ("un solo frame non giustifica un contesto
+        // GPU"). Il file explorer genera i thumbnail dei video in background mentre
         // l'utente può aprirne uno in riproduzione live: più Player in hardware
         // concorrenti sulla stessa iGPU hanno saturato in pratica il decoder
         // fisso (VA_STATUS_ERROR_DECODING_ERROR) — il poster non ne trae comunque
@@ -716,7 +702,7 @@ pub const Player = struct {
         var hw_devices: [max_hw_devices][max_hw_device_path]u8 = undefined;
         var hw_device_count: u8 = 0;
         var hw_device_idx: u8 = 0;
-        if (allow_cvp9) {
+        if (allow_hw) {
             hw_device_count = if (comptime builtin.os.tag == .linux) listHwDevices(&hw_devices) else 0;
             if (hw_device_count > 0) {
                 var i: u8 = 0;
@@ -787,23 +773,6 @@ pub const Player = struct {
             duration_s = @as(f64, @floatFromInt(stream.*.duration)) * time_base;
         }
 
-        // VP9 → prova il decoder GPU compute; se il backend non parte, resta libav.
-        var cvp9_ctx: if (cvp9_enabled) ?cvp9.Ctx else void = if (cvp9_enabled) null else {};
-        var is_vp9 = false;
-        if (comptime cvp9_enabled) {
-            const is_vp9_stream = stream.*.codecpar.*.codec_id == c.AV_CODEC_ID_VP9;
-            const forced_libav = std.c.getenv("ZUER_VP9_LIBAV") != null;
-            if (allow_cvp9 and is_vp9_stream and !forced_libav) {
-                if (cvp9.Ctx.create()) |cx| {
-                    cvp9_ctx = cx;
-                    is_vp9 = true;
-                    std.log.info("[cvp9] VP9 via GPU compute, backend {s}", .{cx.backendName()});
-                } else {
-                    std.log.warn("[cvp9] init fallita, VP9 via libav (libvpx)", .{});
-                }
-            }
-        }
-
         // Frame rate per il PTS sintetico: avg_frame_rate, poi r_frame_rate, poi 25.
         const afr = stream.*.avg_frame_rate;
         const rfr = stream.*.r_frame_rate;
@@ -825,8 +794,6 @@ pub const Player = struct {
             .origin_s = containerOrigin(fmt_ctx),
             .duration_s = duration_s,
             .frame_rate = frame_rate,
-            .cvp9_ctx = cvp9_ctx,
-            .is_vp9 = is_vp9,
             .hw_device_ctx = hw_device_ctx,
             .sw_frame = sw_frame,
             .hw_active = use_hw,
@@ -845,9 +812,6 @@ pub const Player = struct {
 
     pub fn deinit(self: *Player) void {
         if (self.scratch_gpa) |g| g.free(self.scratch);
-        if (comptime cvp9_enabled) {
-            if (self.cvp9_ctx) |cx| cx.destroy();
-        }
         if (self.sws) |s| av.sws_freeContext(s);
         // Risorse VAAPI: frame CPU di download e ref del device (il codec
         // context libera la propria in avcodec_free_context).
@@ -877,13 +841,6 @@ pub const Player = struct {
         return @as(f64, @floatFromInt(idx)) / self.frame_rate;
     }
 
-    /// Secondi da un timestamp grezzo nella time_base dello stream (per i frame cvp9,
-    /// il cui PTS è quello del packet che abbiamo sottomesso).
-    fn rawPtsSeconds(self: *Player, ts: i64) f64 {
-        if (ts == c.AV_NOPTS_VALUE) return 0;
-        return @max(0, @as(f64, @floatFromInt(ts)) * self.time_base - self.origin_s);
-    }
-
     /// Decodifica il prossimo frame video, scalato a `max_dim`, con il suo PTS.
     /// Ritorna `null` a fine stream. Il chiamante possiede `Frame.pixels`.
     ///
@@ -896,9 +853,6 @@ pub const Player = struct {
     /// comunque il transfer sincrono GPU→CPU, rendendo il seek percepibilmente
     /// lento sui file con GOP ampie (keyframe rade).
     pub fn nextFrame(self: *Player, max_dim: usize, allocator: std.mem.Allocator, skip_before_pts: ?f64) Error!?Frame {
-        if (comptime cvp9_enabled) {
-            if (self.is_vp9) return self.nextFrameCvp9(max_dim, allocator);
-        }
         while (true) {
             const rr = av.av_read_frame(self.fmt_ctx, self.packet);
             if (rr < 0) {
@@ -1057,54 +1011,6 @@ pub const Player = struct {
         return true;
     }
 
-    /// Percorso VP9 su GPU: sottomette i packet grezzi a cvp9 e raccoglie i frame
-    /// I420 in ordine di presentazione (pipeline: alcuni frame possono essere in
-    /// volo). A fine stream drena i frame residui in modo bloccante.
-    fn nextFrameCvp9(self: *Player, max_dim: usize, allocator: std.mem.Allocator) Error!?Frame {
-        var f: cvp9.Frame = undefined;
-        while (true) {
-            // Un frame potrebbe essere già pronto dalla pipeline.
-            if (self.cvp9_ctx.?.getFrame(&f) == .ok) return try self.scaleI420(f, max_dim, allocator);
-            const rr = av.av_read_frame(self.fmt_ctx, self.packet);
-            if (rr < 0) {
-                // Fine file: drena i frame ancora in volo (pipeline poco profonda),
-                // con un tetto di tentativi così un frame bloccato non appende il worker.
-                var tries: u32 = 0;
-                while (tries < 256) : (tries += 1) {
-                    switch (self.cvp9_ctx.?.getFrame(&f)) {
-                        .ok => return try self.scaleI420(f, max_dim, allocator),
-                        .none => return null,
-                        .again => std.Thread.yield() catch {},
-                    }
-                }
-                return null;
-            }
-            defer av.av_packet_unref(self.packet);
-            if (self.packet.*.stream_index != self.video_stream) continue;
-            self.cvp9_ctx.?.decode(self.packet.*.data, @intCast(self.packet.*.size), self.packet.*.pts);
-        }
-    }
-
-    /// Converte un frame I420 di cvp9 in RGB24 impacchettato scalato a `max_dim`.
-    fn scaleI420(self: *Player, f: cvp9.Frame, max_dim: usize, allocator: std.mem.Allocator) Error!Frame {
-        const src_w: c_int = @intCast(f.width);
-        const src_h: c_int = @intCast(f.height);
-        const dims = self.outDims(src_w, src_h, max_dim);
-        try self.ensureSws(src_w, src_h, c.AV_PIX_FMT_YUV420P, dims.w, dims.h);
-
-        const w: usize = @intCast(dims.w);
-        const h: usize = @intCast(dims.h);
-        const pixels = try self.outBuf(w * h * self.out_bpp, allocator);
-
-        var src_data = [_][*c]u8{ f.y, f.u, f.v, null };
-        var src_linesize = [_]c_int{ @intCast(f.stride_y), @intCast(f.stride_uv), @intCast(f.stride_uv), 0 };
-        var dst_data = [_][*c]u8{ pixels.ptr, null, null, null };
-        var dst_linesize = [_]c_int{ @intCast(w * self.out_bpp), 0, 0, 0 };
-        _ = av.sws_scale(self.sws, &src_data[0], &src_linesize[0], 0, src_h, &dst_data[0], &dst_linesize[0]);
-
-        return .{ .width = w, .height = h, .pixels = pixels, .pts_s = self.rawPtsSeconds(f.pts) };
-    }
-
     /// (Ri)crea il contesto swscale se dimensioni/formato sorgente o la
     /// destinazione sono cambiati.
     fn ensureSws(self: *Player, src_w: c_int, src_h: c_int, src_fmt: c_int, dst_w: c_int, dst_h: c_int) Error!void {
@@ -1192,20 +1098,6 @@ pub const Player = struct {
         // Rimappa il contatore del PTS sintetico al punto di seek (per gli AVI
         // senza timestamp, così il pacing riprende coerente dalla nuova posizione).
         self.frame_index = @intFromFloat(@max(0, seconds) * self.frame_rate);
-        if (comptime cvp9_enabled) {
-            if (self.is_vp9) {
-                // cvp9 non ha una flush: ricrea il contesto per azzerare i frame di
-                // riferimento (dal keyframe il decode riparte pulito). Se la ricreazione
-                // fallisce, ripiega su libav (il contesto avcodec è già aperto).
-                if (self.cvp9_ctx) |cx| cx.destroy();
-                self.cvp9_ctx = cvp9.Ctx.create();
-                if (self.cvp9_ctx == null) {
-                    self.is_vp9 = false;
-                    av.avcodec_flush_buffers(self.codec_ctx);
-                }
-                return;
-            }
-        }
         av.avcodec_flush_buffers(self.codec_ctx);
     }
 };
@@ -1213,8 +1105,8 @@ pub const Player = struct {
 /// Scorciatoia one-shot: primo frame video del file in RGB24 scalato a
 /// `max_dim`. Usata per poster/anteprima.
 pub fn firstVideoFrame(path: [*:0]const u8, max_dim: usize, allocator: std.mem.Allocator) Error!Frame {
-    // Poster via libav (allow_cvp9 = false): un singolo frame non giustifica il
-    // costo di un contesto GPU cvp9.
+    // Poster in software (`allow_hw = false`): un singolo frame non giustifica
+    // un contesto hardware né la contesa con un video live.
     var player = try Player.openEx(path, false);
     defer player.deinit();
     return (try player.nextFrame(max_dim, allocator, null)) orelse Error.NoFrameDecoded;

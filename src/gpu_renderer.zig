@@ -384,7 +384,7 @@ pub const Renderer = struct {
     frame_index: u64 = 0,
     /// Slot del readback restituito dall'ultimo `render` riuscito, per `lastFrame`.
     /// null dopo ogni altra scrittura degli slot (render in corso o fallito,
-    /// renderSync/renderVoxel/renderText sullo slot 0) e a target distrutto.
+    /// renderSync/renderVoxel sullo slot 0) e a target distrutto.
     last_frame_slot: ?u1 = null,
     readback_bufs: [2]VkBuffer = .{ VK_NULL, VK_NULL },
     readback_mems: [2]VkDeviceMemory = .{ VK_NULL, VK_NULL },

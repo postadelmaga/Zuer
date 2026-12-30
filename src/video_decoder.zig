@@ -33,9 +33,8 @@ const Wake = @import("wake.zig").Wake;
 const Once = @import("wake.zig").Once;
 
 // Backend video hardware-accelerato via libmpv (render API): Linux-only, gate
-// a livello di TIPO (non solo runtime) perché mpv_video.zig fa @cImport di
-// header (mpv/EGL) che su Windows/macOS non esistono — stesso pattern già
-// usato per cvp9 in decoders/player.zig.
+// a livello di TIPO (non solo runtime) perché mpv_video.zig importa header
+// (mpv/EGL) che su Windows/macOS non esistono.
 const mpv_enabled = builtin.os.tag == .linux and @import("build_options").mpv;
 const mpv_video = if (mpv_enabled) @import("decoders/mpv_video.zig") else struct {
     pub const MpvVideo = struct {};

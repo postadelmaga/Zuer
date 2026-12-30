@@ -18,6 +18,7 @@
 #
 # Modalità predefinita (prima di push/merge, ~1–2 min a cache calda):
 #   - fmt, build, test sulla cima del ramo contro .github/zicro.ref;
+#   - compilazione di feature-probe e dei benchmark (`zig build bench`);
 #   - edge-check, image-check, office-check, pdf-check;
 #   - gui-check (Debug, con SafeAllocator);
 #   - hostile-check solo se il diff tocca decoder/archivi;
@@ -217,6 +218,8 @@ if (( RAPIDA == 0 )); then
     git -C "$WORK/Zuer" checkout --detach --quiet --force "$HEAD_COMMIT"
 
     run_step "${HEAD_SHORT} build feature-probe" zig build feature-probe --cache-dir "$ZIG_CACHE" || true
+    # Il `zig build` normale non li compila.
+    run_step "${HEAD_SHORT} build benchmark" zig build bench --cache-dir "$ZIG_CACHE" || true
 
     if (( RILASCIO == 1 )); then
         run_step "${HEAD_SHORT} build ReleaseSafe" \

@@ -237,12 +237,6 @@ pub const MidiPlayer = struct {
         self.pitch.store(semis, .monotonic);
     }
 
-    /// Stato di riproduzione corrente. Serve alla GUI per il toggle con spazio:
-    /// a fine brano `playing` diventa false da solo (vedi threadMain).
-    pub fn isPlaying(self: *const MidiPlayer) bool {
-        return self.playing.load(.monotonic);
-    }
-
     /// Capacità del ring dell'oscilloscopio e cadenza di uscita (vedi `AudioPlayer`).
     pub const scope_capacity: usize = scope_len;
     pub const scope_rate: f64 = @floatFromInt(OUT_RATE);

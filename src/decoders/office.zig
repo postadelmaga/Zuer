@@ -559,16 +559,6 @@ fn isNameChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.';
 }
 
-/// `name` in `xml[i..]`, direttamente o dopo un prefisso `ns:`. Indice dopo il nome.
-fn nameAt(xml: []const u8, i: usize, comptime name: []const u8) ?usize {
-    if (std.mem.startsWith(u8, xml[i..], name)) return i + name.len;
-    var j = i;
-    while (j < xml.len and j - i < 32 and isNameChar(xml[j])) j += 1;
-    if (j == i or j >= xml.len or xml[j] != ':') return null;
-    if (std.mem.startsWith(u8, xml[j + 1 ..], name)) return j + 1 + name.len;
-    return null;
-}
-
 /// Prossimo tag di chiusura `</name>` o `</ns:name>` da `from`: [inizio, fine).
 fn findClose(xml: []const u8, from: usize, comptime name: []const u8) ?[2]usize {
     // Come findTag: si cerca `name>` (memmem veloce) e si guarda indietro.

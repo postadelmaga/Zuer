@@ -14,8 +14,6 @@ set -uo pipefail
 PROBE="$1"
 D="${2:-$(mktemp -d)}"
 FF="${FFMPEG_CLI:-ffmpeg}"
-# Su Linux VP9 andrebbe al decoder GPU compute (solo Linux): qui si prova FFmpeg.
-export ZUER_VP9_LIBAV=1
 mkdir -p "$D"
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) W() { cygpath -w "$1"; } ;;

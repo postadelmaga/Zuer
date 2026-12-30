@@ -5,9 +5,7 @@
 #
 #   scripts/build-deb.sh [--out DIR]
 #
-# Senza compute_vp9 (-Dcvp9=false): non è nei repository di Ubuntu, il VP9 passa da
-# libav come su macOS e Windows. Serve: zig, dpkg-dev, i -dev della build (vedi la
-# workflow di release).
+# Serve: zig, dpkg-dev, i -dev della build (vedi la workflow di release).
 #
 # Layout: binari e plugin in /usr/lib/zuer (zuer-gui cerca i plugin in
 # <eseguibile>/decoders, risolvendo i link), link in /usr/bin, voce di menu e icona in
@@ -36,8 +34,8 @@ trap 'rm -rf "$WORK"' EXIT
 PREFIX="$WORK/build"
 ROOT="$WORK/root"
 
-echo "→ build ReleaseSafe (senza compute_vp9)"
-zig build -Doptimize=ReleaseSafe -Dcvp9=false --prefix "$PREFIX"
+echo "→ build ReleaseSafe"
+zig build -Doptimize=ReleaseSafe --prefix "$PREFIX"
 
 echo "→ albero del pacchetto"
 LIB="$ROOT/usr/lib/zuer"
@@ -46,9 +44,6 @@ install -m755 "$PREFIX/bin/zuer" "$PREFIX/bin/zuer-gui" "$LIB/"
 install -m644 "$PREFIX"/lib/libdecoder_*.so "$LIB/decoders/"
 ln -s ../lib/zuer/zuer "$ROOT/usr/bin/zuer"
 ln -s ../lib/zuer/zuer-gui "$ROOT/usr/bin/zuer-gui"
-for f in "$LIB/zuer" "$LIB/zuer-gui" "$LIB"/decoders/*.so; do
-  if readelf -d "$f" | grep -q compute_vp9; then echo "✗ $f linka compute_vp9" >&2; exit 1; fi
-done
 
 # Icone già pronte in icons/ (le rigenera scripts/gen-icons.sh quando cambia l'SVG).
 ICON=zuer

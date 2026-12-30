@@ -772,12 +772,6 @@ pub fn isPdfPath(path: []const u8) bool {
     return std.mem.endsWith(u8, clean_path, ".pdf") or std.mem.endsWith(u8, clean_path, ".PDF");
 }
 
-/// Vero se il path (ignorando l'eventuale frammento `#voce`) è un archivio
-/// navigabile (zip/tar/…).
-pub fn isArchivePath(path: []const u8) bool {
-    return decoder_mod.isArchiveExt(decoder_mod.getExtension(decoder_mod.DocTarget.parse(path).path));
-}
-
 /// Vero quando è mostrato il LISTATO di un archivio (nessuna voce selezionata nel
 /// path): abilita selezione di riga + Invio per aprire la voce.
 pub fn isArchiveListing(path: []const u8) bool {
