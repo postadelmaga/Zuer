@@ -57,7 +57,10 @@ if command -v sway >/dev/null; then
         sleep 0.05
     done
     if [ -n "$sway_disp" ]; then
-        env -u DISPLAY -u SWAYSOCK XDG_RUNTIME_DIR="$W/sway-run" WAYLAND_DISPLAY="$sway_disp" \
+        mkdir -p "$W/home" "$W/cache"
+        env -u DISPLAY -u SWAYSOCK HOME="$W/home" XDG_CACHE_HOME="$W/cache" \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
+            XDG_RUNTIME_DIR="$W/sway-run" WAYLAND_DISPLAY="$sway_disp" \
             PIPEWIRE_RUNTIME_DIR=/nonexistent PULSE_SERVER=/nonexistent ZUER_MPV_OPTS=ao=null \
             "$ROOT/zig-out/bin/zuer-gui" "$W/fifo.mp4" > "$W/gui.log" 2>&1 &
         gp=$!; sleep 3

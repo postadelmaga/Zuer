@@ -2339,9 +2339,11 @@ pub fn main(init: std.process.Init) !void {
     // direttamente lo stream nel player nativo (yt-dlp risolve titolo e URL su
     // un thread mentre il worker mostra lo spinner, vedi openById più sotto).
     const yt_id: ?[]const u8 = if (has_video and !empty_start) yt_search.videoIdFromUrl(arg_path) else null;
-    const arg_is_dir: bool = if (!empty_start and yt_id == null) blk: {
-        if (std.Io.Dir.cwd().statFile(io, arg_path, .{})) |st| break :blk st.kind == .directory else |_| break :blk false;
-    } else false;
+    const arg_stat_kind: ?std.Io.File.Kind = if (!empty_start and yt_id == null) blk: {
+        if (std.Io.Dir.cwd().statFile(io, arg_path, .{})) |st| break :blk st.kind else |_| break :blk null;
+    } else null;
+    const arg_is_dir = arg_stat_kind == .directory;
+    const arg_is_regular = arg_stat_kind == .file;
     // Se l'argomento è una cartella, apri il primo file: la navigazione con le
     // frecce (e il prefetch) permette di sfogliare tutti i file della cartella.
     const file_path = if (empty_start or yt_id != null)
@@ -2606,9 +2608,9 @@ pub fn main(init: std.process.Init) !void {
         home_mod.open(&gui_state);
     } else if (launch_deferred) |p| {
         file_explorer.openFromSystem(&gui_state, p);
-    } else if (yt_id == null) {
-        // Registra nei recenti l'argomento aperto di proposito (file o cartella)
-        // in background, senza mai rallentare l'avvio.
+    } else if (yt_id == null and (arg_is_dir or arg_is_regular)) {
+        // Registra nei recenti l'argomento aperto di proposito (file regolare
+        // o cartella, mai FIFO/dispositivi) in background, senza rallentare l'avvio.
         home_mod.recordAsync(&gui_state, if (arg_is_dir) arg_path else file_path, arg_is_dir);
     }
 
