@@ -1170,9 +1170,11 @@ fn renderWorker(
 
     // La primitiva scrollbar `state.shared.sc` è condivisa coi callback input: qui la si usa
     // solo entro il lock del mutex (già preso attorno alla sezione compose).
-    // Secondi trascorsi dall'ultimo frame presentato (dal Pacer a fine loop); guida
-    // fade/hover/kinetica delle scrollbar. Primo giro: stima a 1/60.
+    // Secondi trascorsi dall'ultimo giro: misurati in Zuer sull'orologio `awake`
+    // così il passaggio tra 60 Hz e risveglio anticipato su `Wake` (#92) usa
+    // sempre il tempo reale e non fa scattare le dissolvenze. Primo giro: 1/60.
     var frame_dt: f32 = 1.0 / 60.0;
+    var last_tick_ns: i96 = std.Io.Clock.awake.now(state.io).nanoseconds;
     // Modalità follow (-f, #82): limite di RAM e ultima sessione agganciata al watcher.
     const follow_max_bytes: usize = if (state.follow) decoder_mod.maxFollowSize(state.io, state.gpa) else 0;
     var follow_synced_session: u32 = 0;
@@ -1191,9 +1193,14 @@ fn renderWorker(
             // Clamp: alternando pacer_60/pacer_20 quello inattivo ha `last` vecchio e
             // restituisce un dt enorme al primo tick → il fade delle barre scatterebbe.
             frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
+            last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
             continue;
         }
 
+        // Protocollo Wake (#92): snapshot PRIMA di acquisire il lock e leggere lo
+        // stato; i produttori notificano DOPO aver rilasciato il lock. Così una
+        // notifica arrivata in mezzo non si perde mai.
+        const wake_snap = state.render_wake.prepare();
         state.shared.mutex.lockUncancelable(state.io);
         const lock_t0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
         var iter_lock_ns: u64 = 0;
@@ -1240,6 +1247,7 @@ fn renderWorker(
                 loader_clean_w = 0;
                 if (overlay_open) state.shared.mutex.unlock(state.io);
                 frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
+                last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
                 continue;
             }
             const bbox_only = !overlay_open and loader_clean_w == cur_w and loader_clean_h == cur_h;
@@ -1258,6 +1266,7 @@ fn renderWorker(
             win.presentRgba(cur_w, cur_h, composited_rgba.*);
             spin_frame +%= 1;
             _ = pacer_60.tick();
+            last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
             continue;
         }
 
@@ -1282,6 +1291,7 @@ fn renderWorker(
             if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "video")) {
                 state.shared.mutex.unlock(state.io);
                 frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
+                last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
                 continue;
             }
             // Audio-only (mp3, wav…): nessun frame video da decodificare, il
@@ -1478,6 +1488,7 @@ fn renderWorker(
             // pacer NON dorme oltre e fornisce solo il dt. A riposo (pausa, controlli
             // fermi) 20 Hz. Video e audio condividono lo stesso percorso.
             frame_dt = @min(0.1, @as(f32, @floatCast(if (busy) pacer_vid.tick() else pacer_20.tick())));
+            last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
             continue;
         }
 
@@ -1744,6 +1755,7 @@ fn renderWorker(
                 state.shared.mutex.unlock(state.io);
                 if (retired_to_free.items.len > 0) gui_state_mod.freeRetiredDecoded(state.gpa, &retired_to_free);
                 frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
+                last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
                 continue;
             }
 
@@ -2216,11 +2228,20 @@ fn renderWorker(
         // Anche durante un caricamento (`now_loading`): così il contenuto appena
         // installato dal thread di decode viene composto entro ~16 ms invece
         // che fino a 50 ms dopo — pesa proprio sui file veloci, sotto la soglia
-        // dello spinner.
-        frame_dt = @min(0.1, @as(f32, @floatCast(if (mesh_moved or text_animating or present_pulse > 0 or now_loading or anim_running or hires_debouncing)
-            pacer_60.tick()
-        else
-            pacer_20.tick())));
+        // dello spinner. A riposo su Linux dorme su `render_wake` con scadenza a
+        // 50 ms (#92): il primo input sveglia subito il worker, e se una notifica
+        // manca resta la cadenza a 20 Hz. Altrove `Wake.wait` dorme al più 4 ms,
+        // quindi resta `pacer_20`.
+        if (mesh_moved or text_animating or present_pulse > 0 or now_loading or anim_running or hires_debouncing) {
+            _ = pacer_60.tick();
+        } else if (comptime builtin.os.tag == .linux) {
+            state.render_wake.wait(wake_snap, 50 * std.time.ns_per_ms);
+        } else {
+            _ = pacer_20.tick();
+        }
+        const now_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
+        frame_dt = @min(0.1, @as(f32, @floatFromInt(@max(0, now_ns - last_tick_ns))) / 1e9);
+        last_tick_ns = now_ns;
     }
 }
 
@@ -2307,9 +2328,35 @@ fn uiFonts(body: *?glyph.Raster, small: *?glyph.Raster) ?overlay_ui.Fonts {
     return .{ .body = b, .small = sm };
 }
 
+fn onKeyWake(win: *zrame.Window, key: u32, key_state: u32, user: ?*anyopaque) void {
+    input.keyCallback(win, key, key_state, user);
+    if (user) |u| {
+        const state: *GuiAppState = @ptrCast(@alignCast(u));
+        state.render_wake.notify();
+    }
+}
+
+fn onTextWake(win: *zrame.Window, bytes: [4]u8, len: u8, user: ?*anyopaque) void {
+    input.textCallback(win, bytes, len, user);
+    if (user) |u| {
+        const state: *GuiAppState = @ptrCast(@alignCast(u));
+        state.render_wake.notify();
+    }
+}
+
+fn onMouseWake(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopaque) bool {
+    const consumed = input.mouseCallback(win, event, user);
+    if (user) |u| {
+        const state: *GuiAppState = @ptrCast(@alignCast(u));
+        state.render_wake.notify();
+    }
+    return consumed;
+}
+
 fn openFileFromSystem(_: *zrame.Window, path: []const u8, user: ?*anyopaque) void {
     const state: *GuiAppState = @ptrCast(@alignCast(user orelse return));
     file_explorer.openFromSystem(state, path);
+    state.render_wake.notify();
 }
 
 /// Callback `on_draw` sul thread finestra: applica `win.setStyle` quando il render
@@ -2762,9 +2809,9 @@ pub fn main(init: std.process.Init) !void {
         .width = win_size.w,
         .height = win_size.h,
         .on_draw = syncStyleOnDraw,
-        .on_key = input.keyCallback,
-        .on_text = input.textCallback,
-        .on_mouse = input.mouseCallback,
+        .on_key = onKeyWake,
+        .on_text = onTextWake,
+        .on_mouse = onMouseWake,
         .on_open_file = openFileFromSystem,
         .user = &gui_state,
         .style = gui_state_mod.minimalFrame(zrame.Style.fluent(), ui_theme.get(initial_theme)),
@@ -2802,6 +2849,7 @@ pub fn main(init: std.process.Init) !void {
     // Spawna il thread lavoratore per il rendering offscreen e compositing
     const thread = try std.Thread.spawn(.{}, renderWorker, .{ win, &gui_state, &composited_rgba });
     defer thread.join();
+    defer gui_state.render_wake.notify();
 
     if (yt_id) |vid| {
         // Link YouTube: risoluzione yt-dlp + apertura container su un thread

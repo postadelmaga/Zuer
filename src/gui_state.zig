@@ -28,6 +28,7 @@ const search_bar = @import("search_bar.zig");
 const hud_mod = @import("hud.zig");
 const info_popup = @import("info_popup.zig");
 const ui_theme = @import("ui_theme.zig");
+const wake_mod = @import("wake.zig");
 const compose = @import("compose.zig");
 const TabBarState = compose.TabBarState;
 const zrame = @import("zrame");
@@ -534,6 +535,10 @@ pub const GuiAppState = struct {
     media_active: std.atomic.Value(bool) = .init(false),
     /// Tema del vetro applicato alla finestra (diagnostica, riga `[state]`).
     glass_mode: std.atomic.Value(u8) = .init(@backingInt(ui_theme.Mode.dark)),
+    /// Sveglia del render worker a riposo (Linux futex, #92): notificata dai
+    /// callback di input e da `nav.commitInstall` così il primo input dopo una
+    /// pausa non aspetta il giro successivo a 20 Hz.
+    render_wake: wake_mod.Wake = .{},
 
     // Stato file (lista della cartella): popolata da `initFileList` prima dello
     // spawn dei thread; `current_file_index` è poi mutato solo dal thread

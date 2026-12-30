@@ -1637,12 +1637,16 @@ case_follow_append_scrolled_up() {
 
     start_app follow_append_scrolled_up -f "$flog" || return 1
     wait_state 'load=0 file=app\.log .*static=1000x[0-9]{4,}' 4000 || return 1
-    # Scorri un po' giù ma resta lontano dal fondo
+    # Scorri un po' giù ma resta lontano dal fondo e attendi la fine dell'inerzia
     kb "k 109"
     wait_state 'scroll=0,[1-9][0-9]+' 3000 || return 1
-    sleep 0.25
-    local y0 h0
-    y0="$(get_scroll_y)"
+    local y0="" y_prev="" h0
+    for _ in $(seq 1 20); do
+        sleep 0.08
+        y0="$(get_scroll_y)"
+        if [[ -n "$y0" && "$y0" == "$y_prev" ]]; then break; fi
+        y_prev="$y0"
+    done
     h0="$(get_static_h)"
 
     for i in $(seq 81 100); do printf 'riga extra %03d: nuova coda\n' "$i"; done >> "$flog"

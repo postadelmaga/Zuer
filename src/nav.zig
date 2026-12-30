@@ -1181,6 +1181,7 @@ pub fn commitInstall(state: *GuiAppState, install_in: PreparedInstall, gen: ?u32
         break :blk r;
     };
     install.deinit(state);
+    if (res == .committed or res == .failed) state.render_wake.notify();
     if (release_pdf) decoder_mod.releasePluginCache("pdf", state.io);
     if (anim_path) |p| {
         defer state.gpa.free(p);
