@@ -46,13 +46,14 @@ SWAY_PID=""
 DBUS_PID=""
 MOCK_DBUS_PID=""
 PORTAL_PID=""
+PW_PID=""
 KBM_PID=""
 VP_PID=""
 ZUER_PID=""
 
 cleanup() {
     set +e
-    for pid in "$ZUER_PID" "$KBM_PID" "$VP_PID" "$PORTAL_PID" "$MOCK_DBUS_PID" "$DBUS_PID" "$SWAY_PID"; do
+    for pid in "$ZUER_PID" "$KBM_PID" "$VP_PID" "$PW_PID" "$PORTAL_PID" "$MOCK_DBUS_PID" "$DBUS_PID" "$SWAY_PID"; do
         if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
@@ -314,6 +315,64 @@ for _ in range(640):
 idat_4200.extend(co.flush())
 with open(os.path.join(root, "big4200.png"), "wb") as f:
     f.write(b"\x89PNG\r\n\x1a\n" + chunk_raw(b"IHDR", ihdr_4200) + chunk_raw(b"IDAT", bytes(idat_4200)) + chunk_raw(b"IEND", b""))
+
+# Fixture per #91 (PipeWire senza uscite): WAV stereo 48kHz 2s + MIDI + SoundFont SF2 minimale
+import math
+pw_aud = os.path.join(root, "pw_audio")
+pw_mid = os.path.join(root, "pw_midi")
+os.makedirs(pw_aud, exist_ok=True)
+os.makedirs(pw_mid, exist_ok=True)
+
+# 01_tone.wav: 2 s, 48 kHz, stereo PCM 16-bit
+sr, dur_s = 48000, 2
+n_fr = sr * dur_s
+pcm = bytearray()
+for i in range(n_fr):
+    v = int(6000 * math.sin(2.0 * math.pi * 440.0 * i / sr))
+    pcm.extend(struct.pack("<hh", v, v))
+wav_hdr = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(pcm), b"WAVE", b"fmt ", 16, 1, 2, sr, sr * 4, 4, 16, b"data", len(pcm))
+with open(os.path.join(pw_aud, "01_tone.wav"), "wb") as f:
+    f.write(wav_hdr + pcm)
+with open(os.path.join(pw_aud, "02_text.txt"), "w", encoding="utf-8") as f:
+    f.write("passato da audio a testo\n")
+
+# 01_song.mid: Type 0, 480 tpq, nota C4 per 3 secondi
+trk = bytes([
+    0x00, 0x90, 60, 100,        # t=0: Note On C4 vel 100
+    0x96, 0x00, 0x80, 60, 0,    # t=2816 tick (~3 s a 120 bpm): Note Off C4
+    0x00, 0xFF, 0x2F, 0x00,     # End of Track
+])
+mid = struct.pack(">4sIHHH4sI", b"MThd", 6, 0, 1, 480, b"MTrk", len(trk)) + trk
+with open(os.path.join(pw_mid, "01_song.mid"), "wb") as f:
+    f.write(mid)
+with open(os.path.join(pw_mid, "02_text.txt"), "w", encoding="utf-8") as f:
+    f.write("passato da midi a testo\n")
+
+# tiny.sf2: SoundFont 2.01 minimale (1 preset 0:0, 1 strumento, 1 campione 64 frame)
+def riff_chunk(tag, data):
+    pad = b"\x00" if len(data) & 1 else b""
+    return tag + struct.pack("<I", len(data)) + data + pad
+def riff_list(tag, body):
+    return riff_chunk(b"LIST", tag + body)
+
+info_list = riff_list(b"INFO", riff_chunk(b"ifil", struct.pack("<HH", 2, 1)) + riff_chunk(b"INAM", b"tiny\x00\x00"))
+smpl_pcm = b"".join(struct.pack("<h", int(8000 * math.sin(2.0 * math.pi * i / 32))) for i in range(64)) + b"\x00" * 92
+sdta_list = riff_list(b"sdta", riff_chunk(b"smpl", smpl_pcm))
+phdr = struct.pack("<20sHHHIII", b"Piano\x00".ljust(20, b"\x00"), 0, 0, 0, 0, 0, 0) + struct.pack("<20sHHHIII", b"EOP\x00".ljust(20, b"\x00"), 0, 0, 1, 0, 0, 0)
+pbag = struct.pack("<HH", 0, 0) + struct.pack("<HH", 1, 0)
+pmod = b"\x00" * 10
+pgen = struct.pack("<HH", 41, 0) + struct.pack("<HH", 0, 0) # genOper 41 = instrument 0
+inst = struct.pack("<20sH", b"Sine\x00".ljust(20, b"\x00"), 0) + struct.pack("<20sH", b"EOI\x00".ljust(20, b"\x00"), 1)
+ibag = struct.pack("<HH", 0, 0) + struct.pack("<HH", 1, 0)
+imod = b"\x00" * 10
+igen = struct.pack("<HH", 53, 0) + struct.pack("<HH", 0, 0) # genOper 53 = sampleID 0
+shdr = struct.pack("<20sIIIIIBbHH", b"S0\x00".ljust(20, b"\x00"), 0, 64, 0, 64, 48000, 60, 0, 0, 1) + struct.pack("<20sIIIIIBbHH", b"EOS\x00".ljust(20, b"\x00"), 0, 0, 0, 0, 0, 0, 0, 0, 0)
+pdta_list = riff_list(b"pdta",
+    riff_chunk(b"phdr", phdr) + riff_chunk(b"pbag", pbag) + riff_chunk(b"pmod", pmod) + riff_chunk(b"pgen", pgen) +
+    riff_chunk(b"inst", inst) + riff_chunk(b"ibag", ibag) + riff_chunk(b"imod", imod) + riff_chunk(b"igen", igen) +
+    riff_chunk(b"shdr", shdr))
+with open(os.path.join(pw_mid, "tiny.sf2"), "wb") as f:
+    f.write(riff_chunk(b"RIFF", b"sfbk" + info_list + sdta_list + pdta_list))
 PY
 
 # ── 4. Avvia dbus-daemon isolato + mock FileManager1 ─────────────────────────
@@ -1382,6 +1441,136 @@ case_theme_from_system() {
     return $rc
 }
 
+# 20. PipeWire senza uscite: lasciare un audio o un MIDI non blocca la finestra (#91)
+case_audio_pipewire_no_sink() {
+    if ! command -v pipewire >/dev/null 2>&1; then
+        echo "    [SKIP] pipewire non installato" >&2
+        return 0
+    fi
+    local pw_dir="$WORK/pw_rt"
+    rm -rf "$pw_dir"
+    mkdir -p "$pw_dir"
+    chmod 700 "$pw_dir"
+    # Avvia pipewire da solo (nessun session manager, nessun bus D-Bus, nessuna uscita).
+    env -u WAYLAND_DISPLAY -u DISPLAY \
+        XDG_RUNTIME_DIR="$pw_dir" PIPEWIRE_RUNTIME_DIR="$pw_dir" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent" \
+        pipewire >"$WORK/logs/pipewire.log" 2>&1 &
+    PW_PID=$!
+    local ready=0 i
+    for i in $(seq 1 60); do
+        if [[ -S "$pw_dir/pipewire-0" ]]; then
+            ready=1
+            break
+        fi
+        if ! kill -0 "$PW_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+    if (( ready == 0 )); then
+        echo "    pipewire privato non ha aperto il socket pipewire-0" >&2
+        cat "$WORK/logs/pipewire.log" >&2 || true
+        kill "$PW_PID" 2>/dev/null || true
+        wait "$PW_PID" 2>/dev/null || true
+        PW_PID=""
+        return 1
+    fi
+
+    local rc=0
+    local step_kind file_arg sf_env
+    for step_kind in audio midi; do
+        if [[ "$step_kind" == "audio" ]]; then
+            file_arg="$WORK/fixtures/pw_audio/01_tone.wav"
+            sf_env=""
+        else
+            file_arg="$WORK/fixtures/pw_midi/01_song.mid"
+            sf_env="$WORK/fixtures/pw_midi/tiny.sf2"
+        fi
+        CUR_NAME="audio_pipewire_no_sink_${step_kind}"
+        CUR_LOG="$WORK/logs/${CUR_NAME}.log"
+        : > "$CUR_LOG"
+        if [[ -n "$sf_env" ]]; then
+            PIPEWIRE_RUNTIME_DIR="$pw_dir" DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent" \
+                ZUER_SOUNDFONT="$sf_env" ZUER_TEST_STATE=1 \
+                "$BIN" "$file_arg" >"$CUR_LOG" 2>&1 &
+        else
+            PIPEWIRE_RUNTIME_DIR="$pw_dir" DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent" \
+                ZUER_TEST_STATE=1 \
+                "$BIN" "$file_arg" >"$CUR_LOG" 2>&1 &
+        fi
+        ZUER_PID=$!
+        # Attendi che il player apra PipeWire e riempia l'anello (cap = 1024 frame ≈ 21 ms).
+        sleep 1.8
+        if ! kill -0 "$ZUER_PID" 2>/dev/null; then
+            echo "    zuer-gui terminato prematuramente su $step_kind" >&2
+            rc=1
+            break
+        fi
+        # Passa al file di testo accanto (Freccia giù): oltre 2 s = fallimento.
+        local t0 t1 dt
+        t0="$(date +%s%3N)"
+        kb "k 108"
+        if ! wait_state 'load=0 file=02_text\.txt ' 2000; then
+            t1="$(date +%s%3N)"
+            echo "    blocco superato 2 s passando da $step_kind a 02_text.txt ($(( t1 - t0 )) ms)" >&2
+            rc=1
+            break
+        fi
+        t1="$(date +%s%3N)"
+        dt=$(( t1 - t0 ))
+        if (( dt > 2000 )); then
+            echo "    cambio da $step_kind troppo lento: ${dt} ms (> 2000 ms)" >&2
+            rc=1
+            break
+        fi
+        # Chiudi entro 2 s.
+        t0="$(date +%s%3N)"
+        kb "k 1"
+        local closed=0
+        for i in $(seq 1 40); do
+            if ! kill -0 "$ZUER_PID" 2>/dev/null; then
+                closed=1
+                break
+            fi
+            sleep 0.05
+        done
+        if (( closed == 0 )); then
+            echo "    chiusura dopo $step_kind bloccata oltre 2 s" >&2
+            kill -9 "$ZUER_PID" 2>/dev/null || true
+            wait "$ZUER_PID" 2>/dev/null || true
+            ZUER_PID=""
+            rc=1
+            break
+        fi
+        local zrc=0
+        wait "$ZUER_PID" || zrc=$?
+        ZUER_PID=""
+        if (( zrc != 0 )); then
+            echo "    uscita non zero su $step_kind: rc=$zrc" >&2
+            rc=1
+            break
+        fi
+        if grep -qiE 'panic:|Segmentation fault|reached unreachable|memory leak|error\(gpa\)' "$CUR_LOG"; then
+            echo "    panic/crash/leak nel log su $step_kind" >&2
+            rc=1
+            break
+        fi
+    done
+
+    if [[ -n "$ZUER_PID" ]] && kill -0 "$ZUER_PID" 2>/dev/null; then
+        kill -9 "$ZUER_PID" 2>/dev/null || true
+        wait "$ZUER_PID" 2>/dev/null || true
+        ZUER_PID=""
+    fi
+    if [[ -n "$PW_PID" ]] && kill -0 "$PW_PID" 2>/dev/null; then
+        kill "$PW_PID" 2>/dev/null || true
+        wait "$PW_PID" 2>/dev/null || true
+    fi
+    PW_PID=""
+    return $rc
+}
+
 run_case "home_empty_launch"           case_home_empty_launch
 run_case "home_keys"                   case_home_keys
 run_case "theme_from_system"           case_theme_from_system
@@ -1390,6 +1579,7 @@ run_case "home_deleted_recent_hidden"  case_home_deleted_recent_hidden
 run_case "home_esc_from_overlays"      case_home_esc_from_overlays
 run_case "theme_toggle_and_persist"    case_theme_toggle_and_persist
 run_case "theme_t_in_search_field"     case_theme_t_in_search_field
+run_case "audio_pipewire_no_sink"      case_audio_pipewire_no_sink
 
 TOTAL_S=$(( $(date +%s) - START_ALL ))
 echo "gui-check: $PASS ok, $FAIL falliti (${TOTAL_S}s)"

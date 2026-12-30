@@ -269,6 +269,7 @@ pub const MidiPlayer = struct {
     /// Ferma il thread e libera tutto (chiamare una volta e azzerare il puntatore).
     pub fn stopAndDestroy(self: *MidiPlayer) void {
         self.stop.store(true, .monotonic);
+        self.dev.interrupt(); // sblocca una playRaw ferma su PipeWire/WASAPI/CoreAudio/waveOut (#91)
         if (self.thread) |t| t.join();
         self.thread = null;
         self.dev.close();

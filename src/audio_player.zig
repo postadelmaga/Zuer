@@ -273,6 +273,7 @@ pub const AudioPlayer = struct {
     pub fn stopAndDestroy(self: *AudioPlayer) void {
         self.stop.store(true, .monotonic);
         self.intr.trigger(); // una lettura ferma sulla rete torna subito
+        self.dev.interrupt(); // sblocca una playRaw ferma su PipeWire/WASAPI/CoreAudio/waveOut (#91)
         if (self.thread) |t| t.join();
         self.thread = null;
         self.teardown();
