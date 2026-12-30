@@ -938,7 +938,7 @@ fn emitTestStateLocked(state: *const GuiAppState, prev: *[1536]u8, prev_len: *us
         },
     ) catch return;
     w.print(
-        "srch={d}:{d}:{d}:{d}:{d} fx={d}:{d}:{d}:{d}:{s}:{s} home={d}:{d}:{d} yt={d} theme={s} print={s} pjump={d} trunc={d} hov={d} anim={d}:{d} static={d}x{d}{s} hit={s}\n",
+        "srch={d}:{d}:{d}:{d}:{d} fx={d}:{d}:{d}:{d}:{s}:{s} home={d}:{d}:{d} yt={d} theme={s} glass={s} print={s} pjump={d} trunc={d} hov={d} anim={d}:{d} static={d}x{d}{s} hit={s}\n",
         .{
             @intFromBool(srch.open),
             @intFromBool(srch.searching or srch.pending_restart),
@@ -956,6 +956,7 @@ fn emitTestStateLocked(state: *const GuiAppState, prev: *[1536]u8, prev_len: *us
             if (sh.home.isActive()) sh.home.items.len else 0,
             @intFromBool(sh.yt.isActive()),
             @tagName(state.themeMode()),
+            @tagName(ui_theme.Mode.fromU8(state.glass_mode.load(.acquire))),
             @tagName(sh.print.phase),
             @intFromBool(sh.page_jump_open),
             @intFromBool(sh.truncation_reason.len > 0),
@@ -1172,7 +1173,13 @@ fn renderWorker(
         // reale (accumulo di `frame_dt`), compone il frame corrente e vi disegna
         // sopra i controlli overlay stile YouTube, poi presenta e ricomincia.
         // `has_video` only: the player is libav-backed, gated out when video is off.
-        if (has_video and state.video.isActive()) {
+        const media_active = has_video and state.video.isActive();
+        if (media_active != state.media_active.load(.monotonic)) {
+            state.media_active.store(media_active, .release);
+            state.style_dirty.store(true, .release);
+            state.shared.file_changed = true; // il present sveglia `on_draw`
+        }
+        if (media_active) {
             print_mod.button.store(0, .monotonic);
             gui_state_mod.label_rect.store(0, .monotonic);
             gui_state_mod.trunc_badge_rect.clear();
@@ -1415,7 +1422,7 @@ fn renderWorker(
             need_render = true;
             text_animating = true;
         }
-        if (state.shared.home.isActive() and state.shared.home.checking) {
+        if (state.shared.home.isActive() and state.shared.home.checking and state.shared.home.items.len == 0) {
             need_render = true;
             text_animating = true;
         }
@@ -2127,12 +2134,12 @@ fn openFileFromSystem(_: *zrame.Window, path: []const u8, user: ?*anyopaque) voi
     file_explorer.openFromSystem(state, path);
 }
 
-/// Callback `on_draw` sul thread finestra: applica `win.setStyle` quando il
-/// rilevamento asincrono del tema di sistema ha aggiornato `theme_mode`.
+/// Callback `on_draw` sul thread finestra: applica `win.setStyle` quando il render
+/// worker o il rilevamento del tema di sistema hanno segnato `style_dirty`.
 fn syncStyleOnDraw(_: *paint.Canvas, _: zrame.Rect, user: ?*anyopaque) void {
     const state: *GuiAppState = @ptrCast(@alignCast(user orelse return));
     if (!state.style_dirty.swap(false, .acq_rel)) return;
-    if (state.win) |w| gui_state_mod.applyWindowStyle(w, state.uiTheme());
+    if (state.win) |w| gui_state_mod.applyWindowStyle(state, w);
 }
 
 /// Rileva il tema di sistema una volta all'avvio fuori dal thread finestra.
@@ -2403,6 +2410,7 @@ pub fn main(init: std.process.Init) !void {
         .io = io,
         .follow = follow,
         .theme_mode = .init(@backingInt(initial_theme)),
+        .glass_mode = .init(@backingInt(initial_theme)),
         .text_gpu = text_gpu: {
             if (!native) break :text_gpu false; // GPU text needs the Vulkan renderer
             if (getenv("ZUER_TEXT_ENGINE")) |v| break :text_gpu std.mem.eql(u8, std.mem.span(v), "gpu");
@@ -2582,7 +2590,7 @@ pub fn main(init: std.process.Init) !void {
         .on_mouse = input.mouseCallback,
         .on_open_file = openFileFromSystem,
         .user = &gui_state,
-        .style = gui_state_mod.minimalFrameForTheme(zrame.Style.fluent(), ui_theme.get(initial_theme)),
+        .style = gui_state_mod.minimalFrame(zrame.Style.fluent(), ui_theme.get(initial_theme)),
         // Esc lo gestisce Zuer (`input.keyCallback`): chiude prima popup, overlay,
         // schermo intero e voce d'archivio, e solo alla fine la finestra.
         .close_on_esc = false,

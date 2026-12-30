@@ -28,14 +28,12 @@ const hud_mod = @import("hud.zig");
 const doc_search = @import("doc_search.zig");
 const print_mod = @import("print.zig");
 const pitch_shift = @import("pitch_shift.zig");
-const ui_theme = @import("ui_theme.zig");
 const theme_pref = @import("theme_pref.zig");
 const gui_state_mod = @import("gui_state.zig");
 const decoder_mod = @import("decoder.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
 const resetScroll = gui_state_mod.resetScroll;
 const isPdfPath = gui_state_mod.isPdfPath;
-const minimalFrame = gui_state_mod.minimalFrame;
 const build_options = @import("build_options");
 /// Vulkan renderer available: gates the voxel view (GPU-only feature).
 const native = build_options.gpu;
@@ -915,7 +913,8 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     // Stampa: Ctrl+P (⌘P) apre la conferma; col pannello aperto Invio/Esc sono suoi.
     if (print_mod.handleKey(app_state, key)) return;
     if (ctrl and key == KEY_P) {
-        print_mod.request(app_state);
+        // Sulla schermata iniziale non c'è niente da stampare.
+        if (!app_state.shared.home.isActive()) print_mod.request(app_state);
         return;
     }
     // Chiusura rapida: Ctrl+Q / Ctrl+W (Cmd su macOS) valgono sempre.
@@ -926,11 +925,15 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     // Esc chiude prima un eventuale popup guida/info aperto sopra il documento.
     if (key == KEY_ESC and closePopup(app_state)) return;
 
-    // Schermata iniziale (#88): frecce/Invio/Canc/e/y/Esc (lascia passare `h` e `t`).
+    // Schermata iniziale (#88): frecce/Invio/Canc/e/y/Esc (il resto qui sotto).
     if (home_mod.handleKey(app_state, win, key)) return;
     if (app_state.shared.home.isActive()) {
-        if (!ctrl and key == KEY_H) togglePopup(app_state, .help);
-        if (!ctrl and key == KEY_T) toggleTheme(app_state, win);
+        if (!ctrl) switch (key) {
+            KEY_H => togglePopup(app_state, .help),
+            KEY_T => toggleTheme(app_state, win),
+            KEY_F, KEY_F11 => win.toggleFullscreen(),
+            else => {},
+        };
         return;
     }
 
@@ -1248,7 +1251,7 @@ fn toggleTheme(app_state: *GuiAppState, win: *zrame.Window) void {
     const next = theme_pref.toggleDefault(app_state.io, app_state.gpa, app_state.themeMode(), app_state.knownSystemTheme());
     app_state.theme_mode.store(@backingInt(next), .release);
     app_state.style_dirty.store(false, .release);
-    gui_state_mod.applyWindowStyle(win, ui_theme.get(next));
+    gui_state_mod.applyWindowStyle(app_state, win);
     app_state.shared.mutex.lockUncancelable(app_state.io);
     app_state.shared.file_changed = true;
     app_state.shared.mutex.unlock(app_state.io);

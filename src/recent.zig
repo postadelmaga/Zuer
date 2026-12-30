@@ -38,6 +38,19 @@ pub fn freeEntries(gpa: std.mem.Allocator, entries: []Entry) void {
     gpa.free(entries);
 }
 
+pub fn dupeEntries(gpa: std.mem.Allocator, entries: []const Entry) ![]Entry {
+    const out = try gpa.alloc(Entry, entries.len);
+    var n: usize = 0;
+    errdefer {
+        for (out[0..n]) |e| gpa.free(e.path);
+        gpa.free(out);
+    }
+    while (n < entries.len) : (n += 1) {
+        out[n] = .{ .path = try gpa.dupe(u8, entries[n].path), .is_dir = entries[n].is_dir };
+    }
+    return out;
+}
+
 /// Serializza al più `max_entries` voci nel formato binario `ZREC\x01`.
 pub fn encode(gpa: std.mem.Allocator, entries: []const Entry) ![]u8 {
     var out: std.ArrayList(u8) = .empty;

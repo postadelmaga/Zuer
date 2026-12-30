@@ -3,6 +3,8 @@
 
 Si registra come org.freedesktop.FileManager1 su un dbus-daemon --session privato
 e annota ogni chiamata ShowItems(as, s) nel file di log passato come primo argomento.
+Con un terzo argomento N si registra invece come org.freedesktop.portal.Desktop e
+risponde N a Settings.Read (color-scheme: 1 = scuro, 2 = chiaro).
 Nessuna dipendenza Python esterna.
 """
 import os
@@ -109,6 +111,7 @@ def read_msg(sock: socket.socket):
 
 def main() -> None:
     log_path, ready_path = sys.argv[1], sys.argv[2]
+    scheme = int(sys.argv[3]) if len(sys.argv) > 3 else None
     addr = os.environ["DBUS_SESSION_BUS_ADDRESS"]
     sock_path = addr.split("unix:path=", 1)[1].split(",", 1)[0]
 
@@ -132,7 +135,7 @@ def main() -> None:
     serial += 1
 
     rn_body = bytearray()
-    enc_str(rn_body, "org.freedesktop.FileManager1")
+    enc_str(rn_body, "org.freedesktop.FileManager1" if scheme is None else "org.freedesktop.portal.Desktop")
     enc_u32(rn_body, 0)
     s.sendall(build_msg(1, serial, [
         (1, "o", "/org/freedesktop/DBus"),
@@ -152,6 +155,15 @@ def main() -> None:
         if mtype == 2 and fmap.get(5) == rn_serial:
             with open(ready_path, "w", encoding="utf-8") as f:
                 f.write("ready\n")
+        elif mtype == 1 and fmap.get(3) == "Read" and scheme is not None:
+            rbody = bytearray()
+            enc_sig(rbody, "v")
+            enc_sig(rbody, "u")
+            enc_u32(rbody, scheme)
+            s.sendall(build_msg(2, serial, [
+                (5, "u", mser), (6, "s", fmap.get(7, "")), (8, "g", "v"),
+            ], bytes(rbody)))
+            serial += 1
         elif mtype == 1 and fmap.get(3) == "ShowItems":
             pos = 0
             arr_len = struct.unpack(e + "I", body[pos : pos + 4])[0]

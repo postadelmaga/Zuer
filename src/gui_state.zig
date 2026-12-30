@@ -522,9 +522,13 @@ pub const GuiAppState = struct {
     theme_mode: std.atomic.Value(u8) = .init(@backingInt(ui_theme.Mode.dark)),
     /// Ultimo tema di sistema rilevato in background (0 = ignoto, 1 = dark, 2 = light).
     system_theme: std.atomic.Value(u8) = .init(0),
-    /// Segnale per il thread finestra (`on_draw`): applicare `win.setStyle` con
-    /// il tema aggiornato dal rilevamento asincrono di avvio.
+    /// Segnale per il thread finestra (`on_draw`): riapplicare `win.setStyle`
+    /// (tema di sistema rilevato dopo l'avvio, o `media_active` cambiato).
     style_dirty: std.atomic.Value(bool) = .init(false),
+    /// C'è un video o un audio sullo schermo: lo scrive il render worker.
+    media_active: std.atomic.Value(bool) = .init(false),
+    /// Tema del vetro applicato alla finestra (diagnostica, riga `[state]`).
+    glass_mode: std.atomic.Value(u8) = .init(@backingInt(ui_theme.Mode.dark)),
 
     // Stato file (lista della cartella): popolata da `initFileList` prima dello
     // spawn dei thread; `current_file_index` è poi mutato solo dal thread
@@ -585,6 +589,12 @@ pub const GuiAppState = struct {
 
     pub fn uiTheme(self: *const GuiAppState) *const ui_theme.Theme {
         return ui_theme.get(self.themeMode());
+    }
+
+    /// Tema del vetro: sotto un video o un audio è sempre quello scuro, o un film a
+    /// schermo intero avrebbe le bande chiare e l'oscilloscopio un fondo grigio.
+    pub fn windowTheme(self: *const GuiAppState) *const ui_theme.Theme {
+        return if (self.media_active.load(.acquire)) &ui_theme.dark else self.uiTheme();
     }
 
     pub fn knownSystemTheme(self: *const GuiAppState) ?ui_theme.Mode {
@@ -784,34 +794,51 @@ pub fn isInsideArchive(path: []const u8) bool {
 /// più contenuta, mantenendo il carattere di ogni preset. Un solo frame di vetro,
 /// minimale ed elegante, uguale per ogni tipo di file (immagine, video, pdf, mesh…).
 /// Il margin resta abbastanza ampio da ospitare l'ombra senza tagliarla.
-pub fn minimalFrame(s: zrame.Style) zrame.Style {
-    return minimalFrameForTheme(s, &ui_theme.dark);
-}
-
-pub fn minimalFrameForTheme(s: zrame.Style, th: *const ui_theme.Theme) zrame.Style {
+pub fn minimalFrame(s: zrame.Style, th: *const ui_theme.Theme) zrame.Style {
     var out = s;
+    // Il contenuto occupa TUTTA la finestra: nessun gutter, nessuna ombra (che
+    // dovrebbe vivere nel gutter). Della cornice resta solo la forma: gli angoli
+    // arrotondati del pannello (`corner_radius`) ritagliano il contenuto in modo
+    // concentrico e anti-aliasato, senza fascia di dissolvenza lungo i bordi —
+    // il vetro/fumo del preset si vede solo negli angoli, dove il contenuto è
+    // ritagliato, non come cornice.
+    // Nessun gutter e nessuna ombra: con una fascia trasparente intorno al
+    // pannello il compositor vi applicava blur/tinta e l'ombra diventava una banda
+    // scura netta (provato: non va). La definizione la danno l'anello da 1 px e
+    // la dissolvenza degli angoli qui sotto.
     out.margin = 0;
     out.shadow_blur = 0;
     out.shadow_offset_y = 0;
+    // Vetro di ciò che resta scoperto (angoli, contenuti con alpha, documenti di
+    // testo col fondo trasparente): quasi nero o quasi bianco secondo il tema, e
+    // coprente, così il testo stacca sul blur del compositor; lo sheen dà il
+    // gradiente «fumo» verticale.
     out.glass = th.glass_tint;
     out.sheen = th.glass_sheen;
     out.content_fade_width = 0;
     out.content_radius = out.corner_radius; // concentrico: margine 0
+    // Niente dissolvenza negli angoli: il pannello di vetro sta SOTTO il contenuto,
+    // quindi sfumare il contenuto scopre il vetro e l'angolo mostra un arco invece
+    // di fondersi col desktop (provato: non va). Il ritaglio anti-aliasato basta.
     out.corner_fade_width = 0;
+    // Anello di definizione 1 px sopra il contenuto (chiaro in alto, scuro in
+    // basso): una finestra chiara senza cornice altrimenti «sparisce» su fondo chiaro.
     out.edge_ring_alpha = th.edge_ring_alpha;
     return out;
 }
 
-/// Applica alla finestra il vetro del tema `th` preservando la geometria di
-/// schermo intero. Da chiamare SEMPRE sul thread della finestra.
-pub fn applyWindowStyle(win: *zrame.Window, th: *const ui_theme.Theme) void {
-    var st = minimalFrameForTheme(zrame.Style.fluent(), th);
+/// Applica alla finestra il vetro giusto (`windowTheme`) conservando la geometria
+/// di schermo intero. Da chiamare SEMPRE sul thread della finestra.
+pub fn applyWindowStyle(state: *GuiAppState, win: *zrame.Window) void {
+    const th = state.windowTheme();
+    var st = minimalFrame(zrame.Style.fluent(), th);
     if (win.fullscreen) {
         st.margin = 0;
         st.corner_radius = 0;
         st.content_radius = 0;
     }
-    win.setStyle(st) catch {};
+    win.setStyle(st) catch return;
+    state.glass_mode.store(@backingInt(th.mode), .release);
 }
 
 /// Nome da mostrare per ciò che è aperto: il titolo dello stream, o il nome del

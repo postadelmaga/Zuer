@@ -370,7 +370,7 @@ fn buildLight() Theme {
         .pill_border = alpha(mixColor(tk.outline, tk.on_surface_var, 0.18), 0.90),
         .pill_border_hi = alpha(text_link, 0.70),
 
-        .glass_tint = .{ .r = 0.965, .g = 0.970, .b = 0.980, .a = 0.90 },
+        .glass_tint = .{ .r = 0.965, .g = 0.970, .b = 0.980, .a = 0.95 },
         .glass_sheen = 0.06,
         .edge_ring_alpha = 0.08,
 

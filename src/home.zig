@@ -210,49 +210,38 @@ fn runRefresh(state: *GuiAppState, gen: u32) void {
     defer recent.freeEntries(state.gpa, raw);
 
     var shown: std.ArrayList(recent.Entry) = .empty;
-    errdefer {
-        for (shown.items) |e| state.gpa.free(e.path);
-        shown.deinit(state.gpa);
-    }
+    defer shown.deinit(state.gpa); // le voci sono di `raw`
 
     for (raw) |e| {
-        if (!genStillCurrent(state, gen)) {
-            for (shown.items) |s| state.gpa.free(s.path);
-            shown.deinit(state.gpa);
-            return;
-        }
+        if (!genStillCurrent(state, gen)) return;
         // Un percorso mancante o su disco non montato si nasconde in RAM, ma
         // NON si rimuove dal file `recenti`.
         if (!pathExists(state.io, e.path, e.is_dir)) continue;
-        const dup = state.gpa.dupe(u8, e.path) catch break;
-        shown.append(state.gpa, .{ .path = dup, .is_dir = e.is_dir }) catch {
-            state.gpa.free(dup);
-            break;
-        };
+        shown.append(state.gpa, e) catch break;
+        // Via via che si trovano: un disco di rete che non risponde ferma il
+        // controllo (non l'interfaccia), e non deve nascondere le altre voci.
+        if (!publish(state, gen, shown.items, false)) return;
     }
+    _ = publish(state, gen, shown.items, true);
+}
 
-    const owned = shown.toOwnedSlice(state.gpa) catch {
-        for (shown.items) |s| state.gpa.free(s.path);
-        shown.deinit(state.gpa);
-        return;
-    };
-
+/// Installa una copia di `found` fra i recenti mostrati. Prima della fine
+/// (`final`) solo se sono più di quelli già a schermo: riaprendo la schermata non
+/// si svuota l'elenco per poi riempirlo. Ritorna false se la richiesta è superata.
+fn publish(state: *GuiAppState, gen: u32, found: []const recent.Entry, final: bool) bool {
     state.shared.mutex.lockUncancelable(state.io);
     defer state.shared.mutex.unlock(state.io);
     const h = &state.shared.home;
-    if (!h.isActive() or h.gen != gen) {
-        recent.freeEntries(state.gpa, owned);
-        return;
-    }
-    recent.freeEntries(state.gpa, h.items);
-    h.items = owned;
-    h.checking = false;
-    if (owned.len == 0) {
-        h.sel = -1;
-    } else if (h.sel < 0 or h.sel >= @as(i32, @intCast(owned.len))) {
-        h.sel = 0;
-    }
+    if (!h.isActive() or h.gen != gen) return false;
+    if (final) h.checking = false;
     state.shared.file_changed = true;
+    if (!final and found.len <= h.items.len) return true;
+    const copy = recent.dupeEntries(state.gpa, found) catch return true;
+    recent.freeEntries(state.gpa, h.items);
+    h.items = copy;
+    const n: i32 = @intCast(copy.len);
+    if (n == 0) h.sel = -1 else if (h.sel < 0 or h.sel >= n) h.sel = 0;
+    return true;
 }
 
 /// Avvia fuori lock e fuori dal thread finestra la verifica dei recenti.

@@ -45,13 +45,14 @@ FAIL_SHOTS="$REPO/zig-out/tmp/gui-check-fail"
 SWAY_PID=""
 DBUS_PID=""
 MOCK_DBUS_PID=""
+PORTAL_PID=""
 KBM_PID=""
 VP_PID=""
 ZUER_PID=""
 
 cleanup() {
     set +e
-    for pid in "$ZUER_PID" "$KBM_PID" "$VP_PID" "$MOCK_DBUS_PID" "$DBUS_PID" "$SWAY_PID"; do
+    for pid in "$ZUER_PID" "$KBM_PID" "$VP_PID" "$PORTAL_PID" "$MOCK_DBUS_PID" "$DBUS_PID" "$SWAY_PID"; do
         if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
@@ -316,7 +317,23 @@ with open(os.path.join(root, "big4200.png"), "wb") as f:
 PY
 
 # ── 4. Avvia dbus-daemon isolato + mock FileManager1 ─────────────────────────
-dbus-daemon --session --fork --print-address --print-pid > "$WORK/dbus.info"
+# Configurazione propria senza cartelle di servizi: con quella di sistema il bus
+# avviava da sé il vero xdg-desktop-portal (e ksecretd) alla prima richiesta di
+# stampa o di tema, e quei processi restavano in piedi sul desktop dopo le prove.
+cat > "$WORK/dbus.conf" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=$WORK/bus</listen>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
+dbus-daemon --config-file="$WORK/dbus.conf" --fork --print-address --print-pid > "$WORK/dbus.info"
 DBUS_ADDR="$(sed -n '1p' "$WORK/dbus.info")"
 DBUS_PID="$(sed -n '2p' "$WORK/dbus.info")"
 export DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR"
@@ -1324,7 +1341,50 @@ run_case "workbook_sheet_switch_search" case_workbook_sheet_switch_search
 run_case "archive_bsdtar_entry"        case_archive_bsdtar_entry
 run_case "animated_image"              case_animated_image
 run_case "hires_zoom_and_copy"         case_hires_zoom_and_copy
+# 18. Schermata iniziale: `f` va a schermo intero, Ctrl+P non stampa il nulla (#88)
+case_home_keys() {
+    rm -f "$WORK/home/.cache/zuer/recenti"
+    start_app home_keys || return 1
+    wait_state 'home=1:0:0 ' 4000 || return 1
+    ctrl_key 25 # Ctrl+P
+    sleep 0.4
+    if ! grep -q 'print=none' <<<"$(last_state_line)"; then
+        echo "    Ctrl+P sulla schermata iniziale propone di stampare" >&2
+        return 1
+    fi
+    kb "k 33" # f -> schermo intero: il primo Esc esce da lì, il secondo chiude
+    sleep 0.4
+    kb "k 1"
+    sleep 0.6
+    if ! kill -0 "$ZUER_PID" 2>/dev/null; then
+        echo "    'f' non è andato a schermo intero (il primo Esc ha chiuso)" >&2
+        return 1
+    fi
+    finish_app 1
+}
+
+# 19. Il portale risponde «tema chiaro»: la finestra già aperta cambia tema e vetro (#86)
+case_theme_from_system() {
+    rm -f "$WORK/home/.cache/zuer/tema" "$WORK/portal.ready"
+    python3 "$HARNESS/mock_dbus_fm.py" /dev/null "$WORK/portal.ready" 2 >"$WORK/logs/portal.log" 2>&1 &
+    PORTAL_PID=$!
+    local rc=0
+    for _ in $(seq 1 60); do [[ -f "$WORK/portal.ready" ]] && break; sleep 0.05; done
+    start_app theme_from_system "$WORK/fixtures/long.txt" || rc=1
+    if (( rc == 0 )) && ! wait_state 'load=0 file=long\.txt .*theme=light glass=light ' 4000; then
+        echo "    il tema chiaro del sistema non è arrivato a testo e vetro" >&2
+        rc=1
+    fi
+    finish_app 1 || rc=1
+    kill "$PORTAL_PID" 2>/dev/null; wait "$PORTAL_PID" 2>/dev/null || true
+    PORTAL_PID=""
+    rm -f "$WORK/home/.cache/zuer/tema"
+    return $rc
+}
+
 run_case "home_empty_launch"           case_home_empty_launch
+run_case "home_keys"                   case_home_keys
+run_case "theme_from_system"           case_theme_from_system
 run_case "home_open_recent_kb_and_mouse" case_home_open_recent_kb_and_mouse
 run_case "home_deleted_recent_hidden"  case_home_deleted_recent_hidden
 run_case "home_esc_from_overlays"      case_home_esc_from_overlays
