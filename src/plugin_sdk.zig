@@ -12,6 +12,7 @@ pub const detect = @import("detect.zig");
 pub const formats = @import("formats.zig");
 pub const diskcache = @import("diskcache.zig");
 pub const proc = @import("proc.zig");
+pub const text_sanitize = @import("text_sanitize.zig");
 const pathfrag = @import("fragment.zig");
 const rawfile = @import("rawfile.zig");
 

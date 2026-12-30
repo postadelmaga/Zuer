@@ -1606,7 +1606,9 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
         else => return false, // mesh: dati CPU già liberati dopo l'upload; err: inutile
     }
     if (layout.isMediaKind(layout.winKindFromExt(old_path))) return false; // il player è già fermato
-    if (state.shared.follow_backing != null) return false;
+    // Con `-f` il testo mostrato non è più il file com'era (coda aggiunta, testa
+    // tagliata): riaprendolo si rilegge.
+    if (state.follow and d.* == .text) return false;
     if (d.* == .text and d.text.len == 0) return false;
     // Di un'animazione resterebbe in cache il fotogramma a metà, non il primo.
     if (state.shared.anim_active) return false;

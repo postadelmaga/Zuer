@@ -48,6 +48,9 @@ Difetti conosciuti e accettati, senza issue. Chi ne corregge uno toglie la riga.
 - `texture_tante.glb` in `hostile-check.sh` è al limite: in Debug usa 54 dei 60 secondi, e
   con la macchina carica li supera.
 
+- `-f` oltre il tetto di memoria taglia la testa del log: se si era scorsi in su, la vista
+  salta.
+
 **Ricerca**
 
 - Nei PDF non c'è su macOS: CoreGraphics non cerca il testo.

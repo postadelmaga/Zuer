@@ -51,7 +51,7 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
 | `anim_image.zig`, `anim_ctrl.zig` | immagini animate (GIF, WebP, APNG) in streaming con pausa `Spazio` e tetto 64 MiB |
 | `hires.zig` | nitidezza allo zoom profondo (PDF e immagini > 4096 px, tetto 128 MiB) |
 | `text_render.zig`, `table_render.zig` | layout ritenuto (con aggiunta incrementale per `-f`), tabelle, barra linguette; dipinge solo la parte visibile |
-| `follow.zig` | thread dedicato per `-f`: `inotify` su Linux (con rete di sicurezza periodica), polling su macOS/Windows, rotazione per inode |
+| `follow.zig`, `text_sanitize.zig` | thread dedicato per `-f` (pulizia del testo a pezzi, la stessa del decoder): `inotify` su Linux (con rete di sicurezza periodica), polling su macOS/Windows, rotazione per inode |
 | `md_parse.zig`, `md_layout.zig`, `highlight.zig` | Markdown: blocchi, impaginazione (schermo e stampa), ruoli del codice |
 | `md_link.zig` | link: quali si aprono e dove, percorsi relativi, ancore in stile GitHub |
 | `doc_search.zig`, `search_bar.zig` | ricerca: motore puro; barra, worker e salto al risultato |

@@ -195,6 +195,8 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32, preserve_selec
 const FollowOutcome = struct {
     changed: bool = false,
     pin_bottom: bool = false,
+    /// Byte già letti che non si sono potuti mostrare: serve una ricarica.
+    lost: bool = false,
 };
 
 fn appendRetiredList(gpa: std.mem.Allocator, dst: *std.ArrayList(decoder_mod.Decoded), src: *std.ArrayList(decoder_mod.Decoded)) void {
@@ -311,12 +313,12 @@ fn applyFollowEvent(
                 var ret = gui_state_mod.unpinDecodedTakeRetiredLocked(state);
                 appendRetiredList(state.gpa, retired_to_free, &ret);
 
-                const kept = trimmed orelse return .{};
+                const kept = trimmed orelse return .{ .lost = true };
                 if (state.shared.follow_session != sess or state.shared.load_seq != seq0 or
                     state.shared.decoded != .text or state.shared.loading)
                 {
                     retired_to_free.append(state.gpa, .{ .text = kept }) catch state.gpa.free(kept);
-                    return .{};
+                    return .{ .lost = true };
                 }
 
                 gui_state_mod.freeTextDoc(state);
@@ -349,10 +351,10 @@ fn applyFollowEvent(
                     @memcpy(backing[old_len .. old_len + delta.len], delta);
                     state.shared.decoded.text = backing[0 .. old_len + delta.len];
                 } else {
-                    if (!growFollowBacking(state, delta, max_bytes, retired_to_free)) return .{};
+                    if (!growFollowBacking(state, delta, max_bytes, retired_to_free)) return .{ .lost = true };
                 }
             } else {
-                if (!growFollowBacking(state, delta, max_bytes, retired_to_free)) return .{};
+                if (!growFollowBacking(state, delta, max_bytes, retired_to_free)) return .{ .lost = true };
             }
 
             // 3) Aggiornamento incrementale del layout (senza toccare le righe
@@ -1171,9 +1173,6 @@ fn renderWorker(
 
     while (!win.closed) {
         var follow_ev: follow_mod.Event = .none;
-        if (state.follow and state.follow_watcher.hasPending()) {
-            follow_ev = state.follow_watcher.takeEvent(state.io);
-        }
         defer follow_ev.deinit(state.gpa);
         // Dimensione FISICA del content rect (non `panel_w/h`, che sono logici):
         // su output scalati (HiDPI/frazionario) un frame logico verrebbe centrato
@@ -1553,33 +1552,43 @@ fn renderWorker(
         // Modalità follow (-f, #82): applica gli eventi già letti fuori dal lock
         // dal thread dedicato (`follow_watcher`), aggiornando il layout in modo
         // incrementale e lasciando ferma la vista se l'utente ha scorso in su.
+        //
+        // L'evento si ritira solo quando si può applicare: durante il caricamento di
+        // un altro file resta in attesa (se quello fallisce, qui si continua).
         var follow_pin = false;
-        if (state.follow and follow_ev != .none) {
-            const fo = applyFollowEvent(state, &follow_ev, cur_h, follow_max_bytes, &retired_to_free);
-            if (fo.changed) {
-                need_render = true;
-                non_label_render = true;
-                follow_pin = fo.pin_bottom;
-            }
-        }
-        var follow_sync_buf: [1024]u8 = undefined;
+        var follow_sync_buf: [std.fs.max_path_bytes]u8 = undefined;
         var follow_sync_len: usize = 0;
         var follow_sync_sess: u32 = 0;
-        var follow_sync_off: u64 = 0;
+        var follow_sync_shown: u64 = 0;
+        var follow_reload = false;
         var follow_want_clear = false;
-        if (state.follow) {
-            if (!state.shared.loading and state.shared.is_text and state.shared.decoded == .text and
-                state.shared.source == .file and state.shared.current_file_path.len > 0)
-            {
-                if (follow_synced_session != state.shared.follow_session) {
-                    const clean = decoder_mod.stripFragment(state.shared.current_file_path);
-                    if (clean.len > 0 and clean.len <= follow_sync_buf.len) {
-                        @memcpy(follow_sync_buf[0..clean.len], clean);
-                        follow_sync_len = clean.len;
-                        follow_sync_sess = state.shared.follow_session;
-                        follow_sync_off = state.shared.decoded.text.len;
-                        follow_synced_session = state.shared.follow_session;
+        if (state.follow and !state.shared.loading) {
+            const path = state.shared.current_file_path;
+            // Una voce d'archivio (`log.zip#a.txt`) non cresce: seguirne il contenitore
+            // accoderebbe al testo i byte compressi.
+            const followable = state.shared.is_text and state.shared.decoded == .text and
+                state.shared.source == .file and path.len > 0 and path.len <= follow_sync_buf.len and
+                decoder_mod.stripFragment(path).len == path.len;
+            if (followable) {
+                if (follow_synced_session == state.shared.follow_session and state.follow_watcher.hasPending()) {
+                    follow_ev = state.follow_watcher.takeEvent(state.io);
+                    const fo = applyFollowEvent(state, &follow_ev, cur_h, follow_max_bytes, &retired_to_free);
+                    if (fo.changed) {
+                        need_render = true;
+                        non_label_render = true;
+                        follow_pin = fo.pin_bottom;
                     }
+                    if (fo.lost) {
+                        follow_reload = true;
+                        follow_synced_session = 0;
+                    }
+                }
+                if (follow_synced_session != state.shared.follow_session and state.shared.decoded == .text) {
+                    @memcpy(follow_sync_buf[0..path.len], path);
+                    follow_sync_len = path.len;
+                    follow_sync_sess = state.shared.follow_session;
+                    follow_sync_shown = state.shared.decoded.text.len;
+                    follow_synced_session = state.shared.follow_session;
                 }
             } else if (follow_synced_session != 0) {
                 follow_want_clear = true;
@@ -1991,7 +2000,7 @@ fn renderWorker(
         const fx_need_kick = state.shared.fx.need_kick;
         state.shared.mutex.unlock(state.io);
         if (follow_sync_len > 0) {
-            state.follow_watcher.setTarget(state.io, state.gpa, follow_sync_buf[0..follow_sync_len], follow_sync_sess, follow_sync_off, follow_max_bytes);
+            state.follow_watcher.setTarget(state.io, state.gpa, follow_sync_buf[0..follow_sync_len], follow_sync_sess, follow_sync_shown, follow_max_bytes, follow_reload);
         } else if (follow_want_clear) {
             state.follow_watcher.clearTarget(state.io, state.gpa);
         }
@@ -2816,9 +2825,9 @@ pub fn main(init: std.process.Init) !void {
     // quindi niente distruttori.
     // Unica attesa: una copia negli appunti appena chiesta (Ctrl+C e subito Esc).
     clipboard.waitCopies(io);
-    // Ferma il thread di eventuali immagini animate e del watcher `-f` prima di chiudere.
+    // Ferma il thread di eventuali immagini animate prima di chiudere il processo.
+    // Quello di `-f` no: può essere fermo su un disco di rete, e finisce col processo.
     gui_state.anim.stop(io, gpa);
-    gui_state.follow_watcher.deinit(io, gpa);
     // Un decode ancora in corso può avere un processo esterno vivo: non deve
     // sopravvivere alla finestra.
     decoder_mod.proc.killAll();

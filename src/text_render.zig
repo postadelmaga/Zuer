@@ -151,7 +151,12 @@ pub const IncrementalState = struct {
     blank_gutter: []const u8,
     lang: ?highlight.Lang,
     rich_eligible: bool,
+    /// Righe visive rifatte e rimaste nell'arena, che libera solo tutto insieme.
+    wasted_rows: usize = 0,
 };
+
+/// Scarti tollerati da `appendText` oltre al numero di righe del documento.
+const max_wasted_rows: usize = 50_000;
 
 /// Esito di `DocLayout.appendText`.
 pub const AppendResult = union(enum) {
@@ -239,6 +244,10 @@ pub const DocLayout = struct {
         }
 
         const first_changed = inc.last_line_row;
+        // Un file enorme senza `\n` rifà la sua unica riga a ogni aggiunta: quando gli
+        // scarti superano ciò che serve, si riparte da un'arena pulita.
+        inc.wasted_rows += self.rows_list.items.len - first_changed;
+        if (inc.wasted_rows > max_wasted_rows + self.rows_list.items.len) return .need_full_rebuild;
         // Rimuovi le sole righe visive appartenenti all'ultima riga logica
         // precedente (che potrebbe aver ricevuto nuovi byte, `\n`, o la seconda
         // metà di un carattere UTF-8).
@@ -1837,4 +1846,27 @@ test "layout incrementale: allargamento gutter richiede rebuild e buffer spostat
     @memcpy(buf3[buf2.len..], more);
     const r_reb = try dl.appendText(buf3, &lines);
     try testing.expect(r_reb == .need_full_rebuild);
+}
+
+test "layout incrementale: una riga infinita non accumula scarti senza limite" {
+    const gpa = testing.allocator;
+    var cache = glyph.RasterCache{};
+    defer cache.deinit(gpa);
+    const buf = try gpa.alloc(u8, 400_000);
+    defer gpa.free(buf);
+    @memset(buf, 'x');
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (lines.items) |l| gpa.free(l);
+        lines.deinit(gpa);
+    }
+    var metrics: Metrics = undefined;
+    const dec: decoder_mod.Decoded = .{ .text = buf[0..300_000] };
+    var dl = try layoutDoc(gpa, &cache, &dec, "a.unknownext", .{ .width = 240, .pointsize = 15 }, null, &lines, &metrics);
+    defer dl.deinit();
+    for (1..100) |i| {
+        const r = try dl.appendText(buf[0 .. 300_000 + i], &lines);
+        if (r == .need_full_rebuild) return;
+    }
+    return error.ScartiSenzaLimite;
 }

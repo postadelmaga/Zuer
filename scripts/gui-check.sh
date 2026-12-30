@@ -1783,12 +1783,58 @@ run_case "home_deleted_recent_hidden"  case_home_deleted_recent_hidden
 run_case "home_esc_from_overlays"      case_home_esc_from_overlays
 run_case "theme_toggle_and_persist"    case_theme_toggle_and_persist
 run_case "theme_t_in_search_field"     case_theme_t_in_search_field
+# -f su un log con colori ANSI e CRLF: il testo mostrato è più corto del file, e la
+# posizione da cui riprendere non è la sua lunghezza (le ultime righe si ripetevano).
+# Poi si cambia file, il log cresce, e al ritorno non deve mancare né avanzare niente.
+wait_static_h() { # <altezza esatta>
+    local _i
+    for _i in $(seq 1 60); do
+        [[ "$(get_static_h)" == "$1" ]] && return 0
+        sleep 0.05
+    done
+    echo "    altezza $(get_static_h), attesa $1" >&2
+    return 1
+}
+
+case_follow_ansi_crlf() {
+    local fdir="$WORK/follow_ansi"
+    rm -rf "$fdir" && mkdir -p "$fdir"
+    local flog="$fdir/a.log" i h0 lh=20
+    printf 'altro file\n' > "$fdir/b.txt"
+    for i in $(seq 1 60); do printf '\033[32mINFO\033[0m riga %03d\r\n' "$i"; done > "$flog"
+
+    start_app follow_ansi_crlf -f "$flog" || return 1
+    wait_state 'load=0 file=a\.log .*static=1000x' 4000 || return 1
+    h0="$(get_static_h)"
+    # Oltre il giro di sicurezza del thread (1 s): nessuna riga in più da sola.
+    sleep 1.3
+    wait_static_h "$h0" || return 1
+    printf '\033[31mERRORE\033[0m uno\r\n' >> "$flog"
+    wait_static_h $(( h0 + lh )) || return 1
+
+    kb "k 108"
+    wait_state 'load=0 file=b\.txt ' 4000 || return 1
+    printf '\033[31mERRORE\033[0m due\r\n' >> "$flog"
+    kb "k 103"
+    wait_state 'load=0 file=a\.log ' 4000 || return 1
+    wait_static_h $(( h0 + 2 * lh )) || return 1
+    printf '\033[31mERRORE\033[0m tre\r\n' >> "$flog"
+    wait_static_h $(( h0 + 3 * lh )) || return 1
+
+    ctrl_key 33 # Ctrl+F
+    wait_state 'srch=1:' 3000 || return 1
+    type_text "errore" 0.02
+    wait_state 'srch=1:0:1:3:' 4000 || { echo "    attese 3 occorrenze di «errore»" >&2; return 1; }
+    finish_app 2
+}
+
 run_case "audio_pipewire_no_sink"      case_audio_pipewire_no_sink
 run_case "follow_append_bottom"        case_follow_append_bottom
 run_case "follow_append_scrolled_up"   case_follow_append_scrolled_up
 run_case "follow_selection_preserved"  case_follow_selection_preserved
 run_case "follow_rotate_rename"        case_follow_rotate_rename
 run_case "follow_truncate"             case_follow_truncate
+run_case "follow_ansi_crlf"            case_follow_ansi_crlf
 
 TOTAL_S=$(( $(date +%s) - START_ALL ))
 echo "gui-check: $PASS ok, $FAIL falliti (${TOTAL_S}s)"

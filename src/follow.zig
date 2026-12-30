@@ -13,6 +13,10 @@
 //! GUI e consegna un evento coalescito (`.append` o `.reset`) che il render worker
 //! installa in `Shared` in pochi microsecondi.
 //!
+//! Il testo mostrato passa da `text_sanitize` (come nel decoder), quindi la sua
+//! lunghezza NON è una posizione nel file: `rawOffsetFor` ricava da dove riprendere,
+//! e in caso di dubbio si ricarica tutto (`Tracker.reload`).
+//!
 //! Politica sul tetto di memoria (`defaultMaxSize` / `ZUER_MAX_MB`): se il file
 //! supera il limite, si conserva la seconda metà del budget allineata al primo
 //! `\n` (così non si spezzano né righe né caratteri UTF-8) e si segnala il taglio
@@ -20,6 +24,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const text_sanitize = @import("text_sanitize.zig");
 
 const is_linux = builtin.os.tag == .linux;
 const fallback_poll_ms: i32 = 1000;
@@ -138,7 +143,8 @@ pub const Watcher = struct {
     // Bersaglio corrente (posseduto da Watcher sotto `mutex`).
     target_path: ?[]u8 = null,
     target_seq: u32 = 0,
-    target_init_off: u64 = 0,
+    target_shown_len: u64 = 0,
+    target_reload: bool = false,
     target_max_bytes: usize = 128 * 1024 * 1024,
     target_gen: u64 = 0,
 
@@ -163,15 +169,18 @@ pub const Watcher = struct {
     }
 
     /// Imposta o aggiorna il file da sorvegliare (idempotente su stesso
-    /// `(path, seq)`). Avvia il thread dedicato al primo utilizzo.
+    /// `(path, seq)`). `shown_len` è la lunghezza del testo già mostrato; con
+    /// `reload` si riparte dal contenuto intero (qualcosa è andato perso). Avvia il
+    /// thread dedicato al primo utilizzo.
     pub fn setTarget(
         self: *Watcher,
         io: std.Io,
         gpa: std.mem.Allocator,
         path: []const u8,
         seq: u32,
-        init_off: u64,
+        shown_len: u64,
         max_bytes: usize,
+        reload: bool,
     ) void {
         if (path.len == 0) {
             self.clearTarget(io, gpa);
@@ -182,7 +191,7 @@ pub const Watcher = struct {
             self.mutex.unlock(io);
             return;
         }
-        if (self.target_seq == seq) {
+        if (self.target_seq == seq and !reload) {
             if (self.target_path) |cur| {
                 if (std.mem.eql(u8, cur, path)) {
                     self.mutex.unlock(io);
@@ -197,7 +206,8 @@ pub const Watcher = struct {
         if (self.target_path) |old| gpa.free(old);
         self.target_path = dup;
         self.target_seq = seq;
-        self.target_init_off = init_off;
+        self.target_shown_len = shown_len;
+        self.target_reload = reload;
         self.target_max_bytes = @max(max_bytes, 4096);
         self.target_gen +%= 1;
         self.pending.deinit(gpa);
@@ -393,8 +403,7 @@ fn workerMain(w: *Watcher) void {
     defer if (cur_path) |p| gpa.free(p);
     var cur_seq: u32 = 0;
     var cur_max_bytes: usize = 128 * 1024 * 1024;
-    var tracked_inode: ?std.Io.File.INode = null;
-    var tracked_off: u64 = 0;
+    var t: Tracker = .{};
 
     while (true) {
         var should_stop = false;
@@ -415,8 +424,7 @@ fn workerMain(w: *Watcher) void {
                 }
                 cur_seq = w.target_seq;
                 cur_max_bytes = w.target_max_bytes;
-                tracked_inode = null;
-                tracked_off = w.target_init_off;
+                t = .{ .shown_len = w.target_shown_len, .reload = w.target_reload };
                 new_target = true;
             }
         }
@@ -427,13 +435,13 @@ fn workerMain(w: *Watcher) void {
                 lw.attach(gpa, p);
                 // Sonda subito (coglie byte arrivati fra il decode iniziale e
                 // l'avvio del watcher e registra l'inode iniziale).
-                pollFileOnce(w, io, gpa, cur_gen, p, cur_seq, cur_max_bytes, &tracked_inode, &tracked_off, false, &lw);
+                pollFileOnce(w, io, gpa, cur_gen, p, cur_seq, cur_max_bytes, &t, &lw);
             } else {
                 lw.clearWatches();
             }
         }
 
-        const watch_replaced = waitForEvent(w, io, &lw, cur_path != null);
+        if (waitForEvent(w, io, &lw, cur_path != null)) t.replaced = true;
         if (cur_path) |p| {
             // Verifica di non essere stati fermati o cambiati di bersaglio prima di leggere.
             const still_same = blk: {
@@ -442,7 +450,7 @@ fn workerMain(w: *Watcher) void {
                 break :blk !w.stop and w.target_gen == cur_gen;
             };
             if (!still_same) continue;
-            pollFileOnce(w, io, gpa, cur_gen, p, cur_seq, cur_max_bytes, &tracked_inode, &tracked_off, watch_replaced, &lw);
+            pollFileOnce(w, io, gpa, cur_gen, p, cur_seq, cur_max_bytes, &t, &lw);
         }
     }
 }
@@ -490,6 +498,65 @@ fn waitForEvent(w: *Watcher, io: std.Io, lw: *LinuxWatches, has_target: bool) bo
     return false;
 }
 
+/// Punto del file fino a cui è arrivato il thread. Di chi è il file lo dicono
+/// `inode` e `replaced`; `reload` resta vero finché un `.reset` non è consegnato.
+const Tracker = struct {
+    inode: ?std.Io.File.INode = null,
+    off: u64 = 0,
+    /// Lunghezza del testo già mostrato, da tradurre in `off` (null = già fatto).
+    shown_len: ?u64 = null,
+    reload: bool = false,
+    /// Il file seguito è stato spostato o cancellato, e il nuovo non si è ancora
+    /// visto: va ricordato fra un giro e l'altro (l'inode può essere riusato).
+    replaced: bool = false,
+};
+
+/// Byte del file che, puliti, danno esattamente `shown_len` byte di testo. null se
+/// non tornano (file cambiato nel frattempo, o finito a metà di una sequenza).
+fn rawOffsetFor(io: std.Io, gpa: std.mem.Allocator, f: std.Io.File, shown_len: u64) !?u64 {
+    if (shown_len == 0) return 0;
+    const buf = try gpa.alloc(u8, 1024 * 1024);
+    defer gpa.free(buf);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var off: u64 = 0;
+    var left = shown_len;
+    while (left > 0) {
+        const n = try f.readPositionalAll(io, buf, off);
+        if (n == 0) return null;
+        if (!text_sanitize.needsSanitization(buf[0..n])) {
+            const take = @min(n, left);
+            off += take;
+            left -= take;
+            continue;
+        }
+        out.clearRetainingCapacity();
+        const used = try text_sanitize.sanitizePrefix(gpa, &out, buf[0..n], false, @intCast(@min(left, std.math.maxInt(usize))));
+        if (used == 0) return null;
+        off += used;
+        left -= out.items.len;
+    }
+    return off;
+}
+
+const Clean = struct { data: []u8, used: usize };
+
+/// Legge fino a `len` byte da `off` e li pulisce. `skip_line` scarta la prima riga,
+/// che comincia a metà. `used` conta i byte del file consumati, riga scartata
+/// compresa. Il chiamante libera `data`.
+fn readClean(io: std.Io, gpa: std.mem.Allocator, f: std.Io.File, off: u64, len: usize, skip_line: bool) !Clean {
+    const raw = try gpa.alloc(u8, len);
+    defer gpa.free(raw);
+    const n = try f.readPositionalAll(io, raw, off);
+    const start = if (skip_line) trimHeadOffset(raw[0..n]) else 0;
+    const body = raw[start..n];
+    if (!text_sanitize.needsSanitization(body)) return .{ .data = try gpa.dupe(u8, body), .used = n };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const used = try text_sanitize.sanitizePrefix(gpa, &out, body, false, std.math.maxInt(usize));
+    return .{ .data = try out.toOwnedSlice(gpa), .used = start + used };
+}
+
 fn pollFileOnce(
     w: *Watcher,
     io: std.Io,
@@ -498,198 +565,102 @@ fn pollFileOnce(
     path: []const u8,
     seq: u32,
     max_bytes: usize,
-    tracked_inode: *?std.Io.File.INode,
-    tracked_off: *u64,
-    watch_replaced: bool,
+    t: *Tracker,
     lw: *LinuxWatches,
 ) void {
-    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch {
-        // File temporaneamente assente fra `mv` e creazione (logrotate):
-        // mantieni il watch sulla cartella e riprova al prossimo evento.
-        return;
-    };
+    // File assente fra `mv` e creazione (logrotate): resta il watch sulla cartella.
+    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return;
     defer f.close(io);
     const st = f.stat(io) catch return;
     if (st.kind != .file) return;
 
-    const kind = classifyChange(tracked_inode.*, tracked_off.*, st.inode, st.size, watch_replaced);
-    if (tracked_inode.* == null) {
-        tracked_inode.* = st.inode;
+    if (t.shown_len) |shown| {
+        if (!t.reload) {
+            // Lettura fallita: si riprova al prossimo giro.
+            if (rawOffsetFor(io, gpa, f, shown) catch return) |off| t.off = off else t.reload = true;
+        }
+        t.shown_len = null;
     }
+
+    const kind = classifyChange(t.inode, t.off, st.inode, st.size, t.replaced);
     if (comptime is_linux) {
         if (kind == .rotated or lw.file_wd < 0) lw.attachFile(gpa, path);
     }
+    t.inode = st.inode;
+    t.replaced = false;
+    if (kind == .rotated or kind == .truncated) t.reload = true;
 
-    switch (kind) {
-        .unchanged => return,
-        .rotated, .truncated => {
-            tracked_inode.* = st.inode;
-            var read_off: u64 = 0;
-            var truncated_head = false;
-            var to_read: usize = @intCast(@min(st.size, @as(u64, max_bytes)));
-            if (st.size > max_bytes) {
-                // Il file nuovo supera già il tetto di memoria: leggi solo la coda.
-                read_off = st.size - max_bytes;
-                to_read = max_bytes;
-                truncated_head = true;
-            }
-            const raw = gpa.alloc(u8, to_read) catch return;
-            const n = if (to_read > 0) (f.readPositionalAll(io, raw, read_off) catch {
-                gpa.free(raw);
-                return;
-            }) else 0;
-            var final_buf: []u8 = raw;
-            if (truncated_head and n > 0) {
-                const cut = trimHeadOffset(raw[0..n]);
-                const kept = n - cut;
-                if (gpa.alloc(u8, kept)) |aligned| {
-                    @memcpy(aligned, raw[cut..n]);
-                    gpa.free(raw);
-                    final_buf = aligned;
-                } else |_| {
-                    final_buf = gpa.realloc(raw, n) catch raw;
-                }
-            } else if (n < raw.len) {
-                final_buf = gpa.realloc(raw, n) catch raw;
-            }
-            tracked_off.* = read_off + n;
-            publishEvent(w, io, gpa, expected_gen, .{ .reset = .{
-                .seq = seq,
-                .data = final_buf,
-                .truncated_head = truncated_head,
-            } });
-        },
-        .append => {
-            const avail: u64 = st.size - tracked_off.*;
-            // Se un'esplosione improvvisa supera da sola `max_bytes`, salta alla
-            // coda (evita allocazioni fuori budget).
-            if (avail > max_bytes) {
-                const read_off = st.size - max_bytes;
-                const raw = gpa.alloc(u8, max_bytes) catch return;
-                const n = f.readPositionalAll(io, raw, read_off) catch {
-                    gpa.free(raw);
-                    return;
-                };
-                const cut = trimHeadOffset(raw[0..n]);
-                const kept = n - cut;
-                const aligned = gpa.alloc(u8, kept) catch {
-                    gpa.free(raw);
-                    return;
-                };
-                @memcpy(aligned, raw[cut..n]);
-                gpa.free(raw);
-                tracked_off.* = read_off + n;
-                publishEvent(w, io, gpa, expected_gen, .{ .reset = .{
-                    .seq = seq,
-                    .data = aligned,
-                    .truncated_head = true,
-                } });
-                return;
-            }
-            const add: usize = @intCast(avail);
-            const buf = gpa.alloc(u8, add) catch return;
-            const n = f.readPositionalAll(io, buf, tracked_off.*) catch {
-                gpa.free(buf);
-                return;
-            };
-            if (n == 0) {
-                gpa.free(buf);
-                return;
-            }
-            var final_buf = buf;
-            if (n < add) {
-                final_buf = gpa.realloc(buf, n) catch blk: {
-                    const shrunk = gpa.alloc(u8, n) catch {
-                        gpa.free(buf);
-                        return;
-                    };
-                    @memcpy(shrunk, buf[0..n]);
-                    gpa.free(buf);
-                    break :blk shrunk;
-                };
-            }
-            tracked_off.* += n;
-            publishEvent(w, io, gpa, expected_gen, .{ .append = .{
-                .seq = seq,
-                .data = final_buf,
-            } });
-        },
+    // Anche una coda arrivata tutta insieme può superare il tetto: si riparte da lì.
+    if (t.reload or (kind == .append and st.size - t.off > max_bytes)) {
+        t.reload = true;
+        const head_cut = st.size > max_bytes;
+        const from: u64 = if (head_cut) st.size - max_bytes else 0;
+        // Memoria o lettura: `reload` resta vero e si riprova.
+        const c = readClean(io, gpa, f, from, @intCast(st.size - from), head_cut) catch return;
+        t.off = from + c.used;
+        t.reload = !publishEvent(w, io, gpa, expected_gen, .{ .reset = .{
+            .seq = seq,
+            .data = c.data,
+            .truncated_head = head_cut,
+        } });
+        return;
     }
+    if (kind != .append) return;
+    const c = readClean(io, gpa, f, t.off, @intCast(st.size - t.off), false) catch return;
+    t.off += c.used;
+    if (c.data.len == 0) return gpa.free(c.data);
+    if (!publishEvent(w, io, gpa, expected_gen, .{ .append = .{ .seq = seq, .data = c.data } })) t.reload = true;
 }
 
-fn publishEvent(w: *Watcher, io: std.Io, gpa: std.mem.Allocator, expected_gen: u64, ev_in: Event) void {
+/// Consegna `ev_in` (di cui prende possesso) fondendolo con quello non ancora
+/// ritirato. Ritorna false se è mancata la memoria: nell'evento in attesa ci sarebbe
+/// un buco, quindi si butta e il chiamante deve ricaricare tutto.
+fn publishEvent(w: *Watcher, io: std.Io, gpa: std.mem.Allocator, expected_gen: u64, ev_in: Event) bool {
     var ev = ev_in;
     w.mutex.lockUncancelable(io);
     defer w.mutex.unlock(io);
     if (w.stop or w.target_gen != expected_gen) {
         ev.deinit(gpa);
-        return;
+        return true;
     }
-    switch (ev) {
-        .none => return,
-        .reset => {
-            w.pending.deinit(gpa);
-            w.pending = ev;
-        },
-        .append => |new_a| {
+    merge: {
+        const added = switch (ev) {
+            .append => |a| a,
+            else => break :merge,
+        };
+        const old: []u8 = switch (w.pending) {
+            .none => break :merge,
+            .append => |a| a.data,
+            .reset => |r| r.data,
+        };
+        // Un evento in attesa è sempre dello stesso bersaglio: `setTarget` lo svuota.
+        defer gpa.free(added.data);
+        if (old.len + added.data.len <= w.target_max_bytes) {
+            const grown = gpa.realloc(old, old.len + added.data.len) catch return dropPending(w, gpa);
+            @memcpy(grown[old.len..], added.data);
             switch (w.pending) {
-                .none => w.pending = ev,
-                .append => |*old_a| {
-                    if (old_a.seq == new_a.seq) {
-                        // Coalesci i chunk arrivati prima che il render worker li consumi.
-                        if (old_a.data.len + new_a.data.len <= w.target_max_bytes) {
-                            if (gpa.realloc(old_a.data, old_a.data.len + new_a.data.len)) |grown| {
-                                @memcpy(grown[grown.len - new_a.data.len ..], new_a.data);
-                                old_a.data = grown;
-                                gpa.free(new_a.data);
-                            } else |_| {
-                                // OOM sulla coalescenza: tieni almeno la coda più recente.
-                                gpa.free(old_a.data);
-                                old_a.data = new_a.data;
-                            }
-                        } else {
-                            if (trimHeadForCap(gpa, old_a.data, new_a.data, w.target_max_bytes)) |trimmed| {
-                                gpa.free(old_a.data);
-                                gpa.free(new_a.data);
-                                w.pending = .{ .reset = .{ .seq = new_a.seq, .data = trimmed, .truncated_head = true } };
-                            } else |_| {
-                                gpa.free(new_a.data);
-                            }
-                        }
-                    } else {
-                        w.pending.deinit(gpa);
-                        w.pending = ev;
-                    }
-                },
-                .reset => |*old_r| {
-                    if (old_r.seq == new_a.seq) {
-                        if (old_r.data.len + new_a.data.len <= w.target_max_bytes) {
-                            if (gpa.realloc(old_r.data, old_r.data.len + new_a.data.len)) |grown| {
-                                @memcpy(grown[grown.len - new_a.data.len ..], new_a.data);
-                                old_r.data = grown;
-                                gpa.free(new_a.data);
-                            } else |_| {
-                                gpa.free(new_a.data);
-                            }
-                        } else {
-                            if (trimHeadForCap(gpa, old_r.data, new_a.data, w.target_max_bytes)) |trimmed| {
-                                gpa.free(old_r.data);
-                                gpa.free(new_a.data);
-                                old_r.data = trimmed;
-                                old_r.truncated_head = true;
-                            } else |_| {
-                                gpa.free(new_a.data);
-                            }
-                        }
-                    } else {
-                        w.pending.deinit(gpa);
-                        w.pending = ev;
-                    }
-                },
+                .append => |*a| a.data = grown,
+                .reset => |*r| r.data = grown,
+                .none => unreachable,
             }
-        },
+        } else {
+            const trimmed = trimHeadForCap(gpa, old, added.data, w.target_max_bytes) catch return dropPending(w, gpa);
+            gpa.free(old);
+            w.pending = .{ .reset = .{ .seq = added.seq, .data = trimmed, .truncated_head = true } };
+        }
+        w.has_event.store(true, .release);
+        return true;
     }
+    w.pending.deinit(gpa);
+    w.pending = ev;
     w.has_event.store(true, .release);
+    return true;
+}
+
+fn dropPending(w: *Watcher, gpa: std.mem.Allocator) bool {
+    w.pending.deinit(gpa);
+    w.has_event.store(false, .release);
+    return false;
 }
 
 // ── Test unitari ─────────────────────────────────────────────────────────────
@@ -743,7 +714,7 @@ test "Watcher: append, rotazione per rinomina (file nuovo più lungo) e troncame
 
     var w: Watcher = .{};
     defer w.deinit(io, gpa);
-    w.setTarget(io, gpa, log_path, 1, 6, 1024 * 1024);
+    w.setTarget(io, gpa, log_path, 1, 6, 1024 * 1024, false);
 
     // Dai al watcher il tempo di agganciarsi al file iniziale.
     io.sleep(.fromMilliseconds(40), .awake) catch {};
@@ -832,4 +803,50 @@ test "Watcher: append, rotazione per rinomina (file nuovo più lungo) e troncame
     }
     try testing.expect(got_trunc_reset);
     try testing.expectEqualStrings("corto\n", trunc_buf.items);
+}
+
+test "Watcher: con ANSI e CRLF la coda non si ripete e arriva pulita" {
+    const gpa = testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const log_path = try std.fs.path.join(gpa, &.{ dir_path, "colori.log" });
+    defer gpa.free(log_path);
+
+    const first = "\x1b[32mINFO\x1b[0m uno\r\n\x1b[32mINFO\x1b[0m due\r\n";
+    const shown = "INFO uno\nINFO due\n";
+    // Il file ha già una riga in più di quella mostrata, e finisce a metà di «è».
+    const more = "\x1b[31mERR\x1b[0m tre\r\ncaff\xc3";
+    {
+        var f = try std.Io.Dir.cwd().createFile(io, log_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, first ++ more);
+    }
+    var w: Watcher = .{};
+    defer w.deinit(io, gpa);
+    w.setTarget(io, gpa, log_path, 1, shown.len, 1024 * 1024, false);
+
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
+    const want = "ERR tre\ncaffè\n";
+    var completed = false;
+    for (0..80) |_| {
+        var ev = w.takeEvent(io);
+        defer ev.deinit(gpa);
+        try testing.expect(ev != .reset);
+        if (ev == .append) try got.appendSlice(gpa, ev.append.data);
+        if (!completed and std.mem.eql(u8, got.items, "ERR tre\ncaff")) {
+            completed = true;
+            var f = try std.Io.Dir.cwd().openFile(io, log_path, .{ .mode = .read_write });
+            defer f.close(io);
+            try f.writePositionalAll(io, "\xa8\n", first.len + more.len);
+        }
+        if (std.mem.eql(u8, got.items, want)) break;
+        io.sleep(.fromMilliseconds(25), .awake) catch {};
+    }
+    try testing.expectEqualStrings(want, got.items);
 }

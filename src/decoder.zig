@@ -532,6 +532,7 @@ extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 /// I processi esterni (cattura dello stdout, lancio staccato, scadenze): proc.zig.
 /// Riesportati qui perché i plugin li raggiungono dal modulo `decoder`.
 pub const proc = @import("proc.zig");
+pub const text_sanitize = @import("text_sanitize.zig");
 pub const RunResult = proc.RunResult;
 pub const default_run_timeout_ms = proc.default_run_timeout_ms;
 pub const default_capture_capacity = proc.default_capture_capacity;
