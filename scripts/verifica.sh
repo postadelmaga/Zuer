@@ -167,6 +167,8 @@ run_step() {
     RES_TIME+=("${dt}s")
     printf '[%-4s] %-52s (%3ds)\n' "$status" "$label" "$dt"
     if [[ "$status" == "FAIL" ]]; then
+        # I controlli falliti possono stare molto prima della fine del log.
+        grep -a "FALLITO" "$log" | sed 's/^/  ! /' >&2 || true
         echo "  --- ultime 25 righe del log ($label) ---" >&2
         tail -n 25 "$log" | sed 's/^/  | /' >&2
     fi
