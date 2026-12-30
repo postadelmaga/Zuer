@@ -11,8 +11,8 @@ verificare sulla macchina Linux di sviluppo.
 
 | Tema | Issue | Prova |
 |---|---|---|
-| **Prestazioni** | #82 `-f` su log grandi · #81 composizione parallela | sì |
-| **Riordino** | #85 dividere `yt_search.zig` e `text_render.zig`, insieme a #69 (un solo motore di testo) · #65 `renderWorker` · #66 motore media | #65 e #66 vogliono GPU e audio veri |
+| **Prestazioni** | #81 composizione parallela | sì |
+| **Riordino** | #65 `renderWorker` · #66 motore media | vogliono GPU e audio veri |
 | **Distribuzione** | #90 aggiornamento automatico | in parte: serve provare su Windows e macOS |
 | **Altri sistemi** | #79 scale-on-decode · #23 colori WIC · #24 colori ImageIO · #5 TUI su Windows · #67 Android | no: servono le macchine |
 | **Lungo termine** | #16 GUI sul bus di zicro | da decidere prima di riordinare ancora `renderWorker` |
@@ -60,6 +60,8 @@ Difetti conosciuti e accettati, senza issue. Chi ne corregge uno toglie la riga.
   seek riparte da capo.
 - Audio e video in contenitori separati (ripiego FFmpeg): se l'audio comincia prima del
   video, quei millisecondi si perdono.
+- Ripiego ALSA: se `snd_pcm_writei` è bloccato sul driver, `libasound` non consente di
+  interromperlo in sicurezza da un altro thread (`close()` usa comunque `snd_pcm_drop`).
 
 **Sistemi**
 

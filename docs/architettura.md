@@ -14,7 +14,7 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
                                          estrazione
 
  rendering GPU:  gpu_renderer.zig (Vulkan) · renderer/ (binding, pipeline) · voxel.zig · vtex.zig
- rendering CPU:  text_render.zig · md_layout.zig · highlight.zig · glyph.zig (stb_truetype) · compose.zig
+ rendering CPU:  text_render.zig · table_render.zig · md_layout.zig · highlight.zig · glyph.zig (stb_truetype) · compose.zig
  per sistema:    terminal.zig · clipboard.zig · dynlib.zig · proc.zig · diskcache.zig
                  (finestra, input e audio: zicro/zrame)
 ```
@@ -50,7 +50,8 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
 | `compose.zig` | immagini (zoom, rotazione senza copie, quattro sfondi per la trasparenza) e blit del testo |
 | `anim_image.zig`, `anim_ctrl.zig` | immagini animate (GIF, WebP, APNG) in streaming con pausa `Spazio` e tetto 64 MiB |
 | `hires.zig` | nitidezza allo zoom profondo (PDF e immagini > 4096 px, tetto 128 MiB) |
-| `text_render.zig` | impagina testo, codice e tabelle; dipinge solo la parte visibile |
+| `text_render.zig`, `table_render.zig` | layout ritenuto (con aggiunta incrementale per `-f`), tabelle, barra linguette; dipinge solo la parte visibile |
+| `follow.zig` | thread dedicato per `-f`: `inotify` su Linux (con rete di sicurezza periodica), polling su macOS/Windows, rotazione per inode |
 | `md_parse.zig`, `md_layout.zig`, `highlight.zig` | Markdown: blocchi, impaginazione (schermo e stampa), ruoli del codice |
 | `md_link.zig` | link: quali si aprono e dove, percorsi relativi, ancore in stile GitHub |
 | `doc_search.zig`, `search_bar.zig` | ricerca: motore puro; barra, worker e salto al risultato |
@@ -58,7 +59,7 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
 | `ui_theme.zig`, `theme_pref.zig`, `dbus.zig` | palette unica (scuro/chiaro da `zicro.theme`), preferenza `tema`, rilevamento sistema e client D-Bus |
 | `home.zig`, `recent.zig` | schermata iniziale all'avvio senza file, elenco recenti (max 12, verifica asincrona) |
 | `file_explorer.zig`, `thumbs.zig`, `card_grid.zig` | esploratore (`e`), miniature, griglia da 2 a 8 colonne |
-| `yt_search.zig`, `yt_queue.zig`, `yt_vtt.zig`, `ytdlp.zig` | YouTube (`y`): ricerca, coda, sottotitoli, `yt-dlp` |
+| `yt_state.zig`, `yt_backend.zig`, `yt_search.zig`, `yt_queue.zig`, `yt_vtt.zig`, `ytdlp.zig` | YouTube (`y`): stato puro, piano dati/rete `yt-dlp`, UI overlay, coda, sottotitoli |
 | `clipboard.zig`, `png_encode.zig`, `reveal.zig` | appunti, copia immagine (fino a 64 MP), «Mostra nella cartella» |
 | `print.zig`, `print_pdf.zig` | stampa (Ctrl+P) |
 
@@ -163,8 +164,9 @@ Il lavoro CPU passa da **uno scheduler condiviso** (`scheduler.zig`):
 - `beginForeground`/`endForeground` attorno al decode chiesto dall'utente: i lavori di
   sfondo li leggono e si fanno da parte.
 
-Hanno **thread propri**, di proposito: finestra, render, loader e prefetch (cicli
-permanenti); audio, MIDI e video (tempo reale); YouTube, appunti e browser (aspettano
+Hanno **thread propri**, di proposito: finestra, render, loader, prefetch e `follow.zig`
+(cicli permanenti / `inotify`); audio, MIDI e video (tempo reale; chiusura con
+`DeviceOut.interrupt()` prima del `join`); YouTube, appunti e browser (aspettano
 processi esterni); scrittura della cache mesh (nel pool ritardava il file in primo piano).
 
 I test dello scheduler impongono l'ordine delle corse con hook e lock, non con attese.
