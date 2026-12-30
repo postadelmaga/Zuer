@@ -11,13 +11,16 @@ verificare sulla macchina Linux di sviluppo.
 
 | Tema | Issue | Prova |
 |---|---|---|
-| **Prestazioni** | #81 composizione parallela · #92 risveglio immediato del disegno | sì |
+| **Prestazioni** | #81 present GPU 2D e consegna a 4K | vuole GPU vera |
 | **Riordino** | #65 `renderWorker` | vuole GPU e audio veri |
 | **Distribuzione** | #90 aggiornamento automatico | in parte: serve provare su Windows e macOS |
 | **Altri sistemi** | #79 scale-on-decode · #23 colori WIC · #24 colori ImageIO · #5 TUI su Windows · #67 Android | no: servono le macchine |
 
-Di alcune issue di riordino una parte è già nel codice:
+Di alcune issue una parte è già nel codice:
 
+- **#81**: composizione parallela per fasce di `composeFrame` (opaco e alpha) e
+  `MipChain.ensure` oltre 1 MP fatta; resta la valutazione del present GPU 2D e della
+  consegna a 4K;
 - **#65**: framebuffer e sequenza degli overlay sono una funzione sola
   (`ensureFramebuffer`, `drawOverlaysLocked`); resta da dividere `renderWorker` in un
   ramo per funzione;

@@ -42,12 +42,12 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
 
 | File | Mestiere |
 |---|---|
-| `gui.zig` | avvio, finestra, render worker |
+| `gui.zig` | avvio, finestra, render worker (a riposo su Linux dorme su `Wake` con scadenza 50 ms e si sveglia subito su input/install) |
 | `gui_state.zig` | stato condiviso, raggruppato per lock (`shared`, `nav`, `pf`); la sorgente aperta è la union `Shared.source` |
 | `nav.zig` | file della cartella, caricamento, prefetch dei vicini, installazione |
 | `input.zig` | tastiera, rotella, mouse, selezione, comandi di vista |
 | `layout.zig` | dal tipo di contenuto a forma, zoom e misura iniziale della finestra |
-| `compose.zig` | immagini (zoom, rotazione senza copie, quattro sfondi per la trasparenza) e blit del testo |
+| `compose.zig` | immagini (zoom, rotazione senza copie, quattro sfondi per la trasparenza, `MipChain`; oltre 1 MP per fasce di righe sullo scheduler), selezione e barra linguette |
 | `anim_image.zig`, `anim_ctrl.zig` | immagini animate (GIF, WebP, APNG) in streaming con pausa `Spazio` e tetto 64 MiB |
 | `hires.zig` | nitidezza allo zoom profondo (PDF e immagini > 4096 px, tetto 128 MiB) |
 | `text_render.zig`, `table_render.zig` | layout ritenuto (con aggiunta incrementale per `-f`), tabelle, barra linguette; dipinge solo la parte visibile |
@@ -167,10 +167,12 @@ riproduzione è una **sessione**.
 Il lavoro CPU passa da **uno scheduler condiviso** (`scheduler.zig`):
 
 - worker creati quando servono, al massimo `ZUER_WORKERS`; dopo 2 s fermi escono;
-- quattro priorità: `critical`, `interactive` (il file aperto), `normal` (miniature),
-  `background` (prefetch, ricerca nei PDF), con anti-starvation;
-- `parallelFor`: il chiamante lavora anche lui, e i worker cedono il posto a chi è più
-  urgente;
+- quattro priorità: `critical` (composizione del fotogramma sul render worker),
+  `interactive` (il file aperto), `normal` (miniature), `background` (prefetch, ricerca
+  nei PDF), con anti-starvation;
+- `parallelFor`: il chiamante lavora anche lui (usato da `composeFrame` e
+  `MipChain.ensure` oltre 1 MP, e in decode/staging), e i worker cedono il posto a chi è
+  più urgente;
 - i plugin lo ricevono come tabella C (`HostServices`); senza, usano thread propri;
 - `beginForeground`/`endForeground` attorno al decode chiesto dall'utente: i lavori di
   sfondo li leggono e si fanno da parte.
