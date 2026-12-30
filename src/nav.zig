@@ -528,7 +528,6 @@ pub const PreparedInstall = union(enum) {
     video_reopen: struct {
         expected_src: []const u8,
         dec: ?*videomod.VideoDecoder = null,
-        audio: ?*videomod.AudioPlayer = null,
         rgba: []align(4) u8 = &.{},
         w: u32 = 0,
         h: u32 = 0,
@@ -560,12 +559,8 @@ pub const PreparedInstall = union(enum) {
                 s.* = .{};
             },
             .video_reopen => |*r| {
-                if (has_video) {
-                    if (r.audio) |a| a.stopAndDestroy();
-                    if (r.dec) |d| d.stopAndDestroy();
-                }
+                if (has_video) if (r.dec) |d| d.stopAndDestroy();
                 state.gpa.free(r.rgba);
-                r.audio = null;
                 r.dec = null;
                 r.rgba = &.{};
             },
@@ -686,7 +681,6 @@ pub fn prepareVideoReopenInstall(expected_src: []const u8, vo: videomod.VideoOnl
     return .{ .video_reopen = .{
         .expected_src = expected_src,
         .dec = vo.dec,
-        .audio = vo.audio,
         .rgba = vo.rgba,
         .w = vo.w,
         .h = vo.h,
@@ -881,35 +875,11 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
             // Riaggancio alla posizione VERA: il clock audio ha continuato ad
             // avanzare durante l'apertura del container; `start_pos` è il fallback.
             const now_s = if (vs.audio) |a| a.clockSeconds() else @max(r.start_pos, 0);
-            if (dec.hasInternalAudio()) {
-                if (vs.audio) |a| a.stopAndDestroy();
-                vs.audio = null;
-                if (vs.detached_audio_src) |a| std.heap.smp_allocator.free(a);
-                vs.detached_audio_src = null;
-                if (@abs(now_s - r.start_pos) > 0.03) dec.seekAndFlush(now_s);
-                vs.pos_s = now_s;
-            } else {
-                // Ripiego FFmpeg: se l'`AudioPlayer` del toggle sta già suonando
-                // continua senza interruzioni e resta il clock (solo il video fa
-                // seek); se mancava (es. ripartenza da un motore mpv perso) si
-                // installa quello aperto fuori dal lock e si posizionano entrambi.
-                if (vs.audio) |a| {
-                    a.loop.store(false, .monotonic);
-                    dec.seekAndFlush(now_s);
-                    vs.pos_s = now_s;
-                    vs.audio_clk_prev = -1;
-                    vs.settle_seek = true;
-                } else {
-                    if (r.audio) |a| {
-                        r.audio = null;
-                        a.loop.store(false, .monotonic);
-                        a.setPitch(vs.pitch);
-                        vs.audio = a;
-                    }
-                    vs.seek_to = now_s;
-                }
-            }
-            dec.setPlaying(vs.playing);
+            dec.attachAudio(&vs.audio, now_s, r.start_pos, vs.pitch, vs.playing);
+            if (vs.detached_audio_src) |a| std.heap.smp_allocator.free(a);
+            vs.detached_audio_src = null;
+            vs.pos_s = dec.positionSeconds();
+            vs.settle_seek = dec.isSettling();
             state.gpa.free(state.shared.static_rgba);
             state.shared.static_serial +%= 1;
             state.shared.static_rgba = r.rgba;
@@ -1286,28 +1256,33 @@ pub fn toggleVideoTrack(state: *GuiAppState) void {
         return;
     }
     if (!vs.audio_only) {
-        // Video → solo audio (vedi `detachVideo`). Con l'audio nel motore va
-        // riaperto in un `AudioPlayer`: apertura (rete inclusa) su un thread, fuori
-        // dal mutex — sotto, uno stream lento fermava la GUI per tutta l'apertura.
+        // Video → solo audio (vedi `detachVideo`). FFmpeg consegna il suo
+        // `AudioPlayer` già in corsa; mpv dice quale sorgente riaprire su un
+        // thread fuori dal mutex (rete inclusa).
         const dec = vs.decoder.?;
-        const asrc_ref = dec.audioSource() orelse {
-            if (videomod.installDetached(vs, null)) state.shared.file_changed = true;
-            state.shared.mutex.unlock(state.io);
-            return;
-        };
-        const asrc = state.gpa.dupe(u8, asrc_ref) catch {
-            state.shared.mutex.unlock(state.io);
-            return;
-        };
-        const vsrc: ?[]u8 = if (state.shared.av_src_video) |v| (state.gpa.dupe(u8, v) catch null) else null;
-        state.shared.mutex.unlock(state.io);
-        const t = std.Thread.spawn(.{}, audioDetachWorker, .{ state, asrc, vsrc }) catch {
-            state.gpa.free(asrc);
-            if (vsrc) |v| state.gpa.free(v);
-            return;
-        };
-        t.detach();
-        return;
+        switch (dec.detachAudio()) {
+            .handed => |a| {
+                vs.audio = a;
+                if (videomod.installDetached(vs, null)) state.shared.file_changed = true;
+                state.shared.mutex.unlock(state.io);
+                return;
+            },
+            .reopen_src => |asrc_ref| {
+                const asrc = state.gpa.dupe(u8, asrc_ref) catch {
+                    state.shared.mutex.unlock(state.io);
+                    return;
+                };
+                const vsrc: ?[]u8 = if (state.shared.av_src_video) |v| (state.gpa.dupe(u8, v) catch null) else null;
+                state.shared.mutex.unlock(state.io);
+                const t = std.Thread.spawn(.{}, audioDetachWorker, .{ state, asrc, vsrc }) catch {
+                    state.gpa.free(asrc);
+                    if (vsrc) |v| state.gpa.free(v);
+                    return;
+                };
+                t.detach();
+                return;
+            },
+        }
     }
     const src_ref = state.shared.av_src_video orelse {
         state.shared.mutex.unlock(state.io);
@@ -1378,7 +1353,7 @@ pub fn restartLostEngineLocked(state: *GuiAppState) void {
     const dec = vs.decoder orelse return;
     const src_ref = state.shared.av_src_video orelse return;
     const src = state.gpa.dupe(u8, src_ref) catch return;
-    const audio_ref = dec.audioSource() orelse state.shared.av_src_audio orelse src_ref;
+    const audio_ref = state.shared.av_src_audio orelse src_ref;
     const audio_src = state.gpa.dupe(u8, audio_ref) catch {
         state.gpa.free(src);
         return;
@@ -1410,7 +1385,7 @@ fn audioDetachWorker(state: *GuiAppState, asrc: []u8, vsrc: ?[]u8) void {
     state.shared.mutex.lockUncancelable(state.io);
     const vs = &state.video;
     const same_src = if (state.shared.av_src_video) |cur| (if (vsrc) |v| std.mem.eql(u8, cur, v) else false) else vsrc == null;
-    const still = vs.decoder != null and !vs.audio_only and same_src and vs.decoder.?.audioSource() != null;
+    const still = vs.decoder != null and !vs.audio_only and same_src;
     if (still and videomod.installDetached(vs, opened)) state.shared.file_changed = true;
     state.shared.mutex.unlock(state.io);
     // Superato (navigato altrove, riacceso, già spento): si chiude fuori dal lock.

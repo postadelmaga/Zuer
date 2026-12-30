@@ -121,6 +121,10 @@ pub const Session = struct {
     pause_req: std.atomic.Value(bool) = .init(false),
     /// Tonalità chiesta per l'audio dentro il motore (mpv), in semitoni.
     pitch_req: std.atomic.Value(i8) = .init(0),
+    /// Posizione esposta al present e stato di settle post-seek (lato consumatore,
+    /// toccati solo sotto `state.shared.mutex`).
+    pos_s: f64 = 0,
+    settle_seek: bool = false,
 
     /// Ferma la sessione sul motore e restituisce il motore al pool.
     pub fn stop(self: *Session) void {
@@ -159,6 +163,69 @@ pub const Session = struct {
         dec.cmd_wake.notify();
     }
 
+    pub fn seek(self: *Session, dec: *VideoDecoder, seconds: f64) void {
+        dec.seekAndFlush(seconds);
+        self.pos_s = seconds;
+        self.settle_seek = true;
+    }
+
+    /// Il motore (mpv) possiede audio, clock, seek e loop: qui si legge la sua
+    /// posizione e, senza piano dmabuf, si presenta l'ultimo frame arrivato
+    /// (dopo un seek il primo della posizione nuova, anche in pausa).
+    pub fn advance(
+        self: *Session,
+        dec: *VideoDecoder,
+        dt: f32,
+        gpa: std.mem.Allocator,
+        rgba: *[]align(4) u8,
+        w: *u32,
+        h: *u32,
+    ) bool {
+        _ = dt;
+        // Piano dmabuf: i frame vanno a schermo dal thread del motore; qui solo
+        // clock e chiusura del settle (seek arrivato a schermo).
+        if (self.gpuPresenting()) {
+            if (self.settle_seek and self.settled(dec)) self.settle_seek = false;
+            if (!self.settle_seek) self.pos_s = self.clockSeconds();
+            return false;
+        }
+        // Durante il settle la testina resta sul target (il clock di mpv salta lì
+        // solo a seek finito): niente salto all'indietro sulla timeline.
+        if (!self.settle_seek) self.pos_s = self.clockSeconds();
+        const picked = dec.pickInto(std.math.inf(f64), self.settle_seek, gpa, rgba, w, h);
+        if (picked.presented and self.settle_seek) {
+            self.settle_seek = false;
+            self.pos_s = self.clockSeconds();
+        }
+        return picked.presented;
+    }
+
+    /// L'audio è dentro mpv: indica la sorgente da riaprire fuori dal lock.
+    pub fn detachAudio(self: *const Session) vd.DetachAudio {
+        return .{ .reopen_src = self.audioSource() };
+    }
+
+    /// L'audio è già nel motore: chiude l'eventuale `AudioPlayer` del solo-audio
+    /// e riallinea mpv se l'audio era andato avanti durante l'apertura.
+    pub fn attachAudio(
+        self: *Session,
+        dec: *VideoDecoder,
+        audio: *?*vd.AudioPlayer,
+        now_s: f64,
+        opened_at: f64,
+        pitch: i8,
+        playing: bool,
+    ) void {
+        if (audio.*) |a| {
+            a.stopAndDestroy();
+            audio.* = null;
+        }
+        self.setPitch(dec, pitch);
+        if (@abs(now_s - opened_at) > 0.03) dec.seekAndFlush(now_s);
+        self.pos_s = now_s;
+        self.setPlaying(dec, playing);
+    }
+
     pub fn engineLost(self: *const Session) bool {
         return self.engine_lost.load(.acquire);
     }
@@ -177,15 +244,23 @@ pub const Session = struct {
         return @bitCast(self.clock_bits.load(.acquire));
     }
 
+    pub fn positionSeconds(self: *const Session) f64 {
+        return self.pos_s;
+    }
+
     pub fn durationSeconds(self: *const Session) f64 {
         return @bitCast(self.duration_bits.load(.acquire));
+    }
+
+    pub fn isSettling(self: *const Session) bool {
+        return self.settle_seek;
     }
 
     pub fn gpuPresenting(self: *const Session) bool {
         return self.gpu_active.load(.acquire);
     }
 
-    pub fn settled(self: *const Session, dec: *const VideoDecoder) bool {
+    fn settled(self: *const Session, dec: *const VideoDecoder) bool {
         return self.shown_gen.load(.acquire) == dec.gen.load(.monotonic);
     }
 
@@ -193,7 +268,7 @@ pub const Session = struct {
         return self.buffering.load(.monotonic);
     }
 
-    pub fn audioSource(self: *const Session) []const u8 {
+    fn audioSource(self: *const Session) []const u8 {
         return self.audio_url_owned orelse self.path_owned;
     }
 
@@ -549,6 +624,7 @@ pub fn start(path_z: [*:0]const u8, gpa: std.mem.Allocator, max_dim: usize, opts
         return e;
     };
     @memcpy(poster, s0.pixels[0..need]);
+    es.pos_s = s0.pts_s;
     return .{ .dec = self, .rgba = poster, .w = s0.w, .h = s0.h, .pts_s = s0.pts_s };
 }
 

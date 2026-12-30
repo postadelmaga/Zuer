@@ -1,18 +1,17 @@
-//! Player video nativo per zuer-gui: apertura container, avanzamento della
-//! riproduzione, decodifica dei frame in `static_rgba` e disegno dei controlli
-//! overlay (timeline + play/pausa, stile YouTube).
+//! Player video nativo per zuer-gui: apertura, chiusura e avanzamento della
+//! sessione di riproduzione (video tramite `VideoDecoder`, solo-audio tramite
+//! `AudioPlayer` o `MidiPlayer`) e riesportazione dei controlli overlay di
+//! `video_ui.zig`.
 //!
-//! È la controparte a finestra del decoder `media` (poster). Tutta l'interazione
-//! con libav vive in `player.zig`, importato qui **solo** quando il player video è
-//! abilitato (`build_options.video`); altrimenti è uno stub e ogni funzione reale
-//! resta non-analizzata perché gui.zig la chiama solo sotto `if (has_video)`.
-//! Il resto del viewer (testo/immagini/mesh) non dipende da questo modulo:
-//! `has_video` è così un vero confine di modulo, non solo un flag sparso.
+//! È la controparte a finestra del decoder `media` (poster). I motori video
+//! vivono in `video_decoder.zig` (`engine_mpv.zig`, `engine_ffmpeg.zig`),
+//! importati **solo** quando il player video è abilitato (`build_options.video`);
+//! altrimenti restano stub vuoti e ogni funzione reale resta non-analizzata perché
+//! gui.zig la chiama solo sotto `if (has_video)`.
 
 const std = @import("std");
 const pathfrag = @import("fragment.zig");
 const layout = @import("layout.zig");
-const builtin = @import("builtin");
 const ui = @import("video_ui.zig");
 
 // Riesporta le primitive di disegno/hit-test estratte in `video_ui.zig` (#66):
@@ -28,22 +27,11 @@ pub const VideoHit = ui.VideoHit;
 pub const videoControlsHit = ui.videoControlsHit;
 pub const videoTimelineFrac = ui.videoTimelineFrac;
 
-// player.zig fa un @cImport degli header libav: importalo solo quando il video è
-// attivo, con uno stub minimale altrimenti (vedi il gate `has_video` in gui.zig).
-const player_mod = if (@import("build_options").video) @import("decoders/player.zig") else struct {
-    pub const Player = struct {
-        pub fn deinit(_: *Player) void {}
-    };
-    pub const Frame = struct {};
-};
-
-// Audio del player (thread + device zicro). Solo con video attivo; altrimenti uno
-// stub, mai usato (gui chiama il path video sotto `if (has_video)` comptime).
+// Audio per la modalità solo-audio (mp3, oscilloscopio, tasto `v`). Solo con
+// video attivo; altrimenti uno stub, mai usato.
 pub const AudioPlayer = if (@import("build_options").video) @import("audio_player.zig").AudioPlayer else struct {};
 
-// Thread di decodifica video + coda di frame (vedi `video_decoder.zig`). Gated
-// come AudioPlayer: importa libav solo con il video attivo, stub vuoto altrimenti
-// (usato solo dentro i rami `has_video`, comptime-eliminati quando il video è off).
+// Sessione video dietro l'interfaccia comune dei due motori (`video_decoder.zig`).
 pub const VideoDecoder = if (@import("build_options").video) @import("video_decoder.zig").VideoDecoder else struct {};
 
 // Synth MIDI (TinySoundFont, vendorizzato): non dipende da libav, ma il player che
@@ -54,15 +42,10 @@ const MidiPlayer = @import("midi_player.zig").MidiPlayer;
 /// e tempo di rasterizzazione: i 4K si riscalano a 1920 sul lato lungo).
 const video_max_dim: usize = 1920;
 
-/// Stato del player video nativo (libav). Il *thread di decodifica* (`decoder`)
-/// è l'unico a toccare il `Player`; il present e il thread finestra comunicano
-/// solo via la coda del decoder e via flag sotto `mutex` (play/pausa, `seek_to`,
-/// attività del mouse per l'auto-hide dei controlli).
+/// Stato del player media in `GuiAppState`. In modalità video la sessione
+/// (`decoder`) possiede il motore, il suo audio e il suo clock; `audio` e `midi`
+/// sono usati solo nella modalità solo-audio (mp3, MIDI, video spento con `v`).
 pub const VideoState = struct {
-    // Decodifica su thread dedicato con coda di read-ahead. Il present sceglie
-    // dalla coda il frame all'altezza del clock audio (`advanceVideo`), invece
-    // di decodificare inline: uno stallo di rete non congela più il present e il
-    // video si riaggancia all'audio scartando i frame in ritardo.
     decoder: ?*VideoDecoder = null,
     playing: bool = true,
     pos_s: f64 = 0, // posizione di riproduzione corrente (secondi)
@@ -75,15 +58,11 @@ pub const VideoState = struct {
     // Seek richiesto dall'input (secondi, <0 = nessuno) e stato scrubbing.
     seek_to: f64 = -1,
     scrubbing: bool = false,
-    // Settle post-seek: finché true il present chiama `pickInto` (anche in pausa)
-    // e mostra il PRIMO frame fresco dal target (`force_first`); poi `pos_s` viene
-    // agganciato a quel frame e il campo torna false. Tiene fermo `pos_s` durante
-    // l'attesa così la ripresa non fa un mini fast-forward pari alla latenza.
+    // Specchio di `decoder.isSettling()`: true mentre un seek attende il primo
+    // frame della posizione nuova (tiene sveglio il render worker anche in pausa).
     settle_seek: bool = false,
-    // Riproduzione audio (thread + device). null se il file non ha audio o il
-    // device non si apre → il video va muto. Quando presente E in avanzamento, è
-    // il clock master; `audio_clk_prev` traccia il valore precedente per capire se
-    // sta davvero drenando (device muto → clock fermo → NON congelare il video).
+    /// Riproduzione solo-audio (mp3, wav, flac, o video spento col tasto `v`).
+    /// null in modalità video (l'audio appartiene al motore dentro `decoder`).
     audio: ?*AudioPlayer = null,
     /// File MIDI: synth al posto di `audio`, stesso player solo-audio
     /// (`audio_only`, oscilloscopio, controlli, seek).
@@ -91,10 +70,8 @@ pub const VideoState = struct {
     /// Toggle 'v' da una sessione mpv: la sorgente audio (file o URL DASH) che
     /// `AudioPlayer` ha riaperto, per rimetterla nel motore quando il video torna.
     detached_audio_src: ?[:0]u8 = null,
-    audio_clk_prev: f64 = -1,
-    // Modalità audio-only (mp3, wav, flac…): nessun `player` video, il frame è un
-    // oscilloscopio disegnato dai campioni live (`drawOscilloscope`). La stessa
-    // macchina di controlli/seek/pausa del video vale identica.
+    // Modalità audio-only (mp3, wav, flac, o video spento con `v`): nessun
+    // `decoder` video, il frame è un oscilloscopio disegnato dai campioni live.
     audio_only: bool = false,
     // Testina di lettura dell'oscilloscopio (indice ASSOLUTO di campione, stesse
     // unità di `AudioPlayer.scopeWritten`). Avanza al wall-clock (`dt·rate`) così il
@@ -109,9 +86,9 @@ pub const VideoState = struct {
         return self.decoder != null or self.audio_only;
     }
 
-    /// Ferma il thread di decodifica (che chiude il container) e l'audio.
-    /// Idempotente: azzera `decoder` così una seconda chiamata è un no-op e lo
-    /// stato è pronto per un eventuale `setupVideo` successivo (navigazione).
+    /// Ferma la sessione (audio/MIDI o decoder video). Idempotente: azzera i
+    /// puntatori così una seconda chiamata è un no-op e lo stato è pronto per
+    /// un eventuale `setupVideo` successivo (navigazione).
     pub fn deinit(self: *VideoState) void {
         if (self.midi) |m| m.stopAndDestroy();
         self.midi = null;
@@ -120,18 +97,14 @@ pub const VideoState = struct {
             self.audio = null;
             if (self.detached_audio_src) |s| std.heap.smp_allocator.free(s);
             self.detached_audio_src = null;
-            // Ferma e joina il thread di decodifica PRIMA di tornare: dopo questo
-            // nessuno tocca più il Player (chiuso da stopAndDestroy).
             if (self.decoder) |d| d.stopAndDestroy();
         }
         self.decoder = null;
         // Riporta a sentinella lo stato di riproduzione residuo: un seek o uno
-        // scrubbing pendenti non devono applicarsi al PROSSIMO video aperto, e
-        // il clock audio precedente non deve inquinare la drift-correction.
+        // scrubbing pendenti non devono applicarsi al PROSSIMO video aperto.
         self.seek_to = -1;
         self.scrubbing = false;
         self.settle_seek = false;
-        self.audio_clk_prev = -1;
         self.audio_only = false;
         self.scope_head = 0;
     }
@@ -151,10 +124,9 @@ pub const FrameSink = struct {
 /// (diventa `static_rgba`).
 pub const VideoFirst = struct { rgba: []align(4) u8, w: u32, h: u32 };
 
-/// Apre il player video su un thread di decodifica dedicato, decodifica il primo
-/// frame (poster) in RGBA e inizializza `vs` (durata, posizione, `playing`). Il
-/// chiamante prende possesso di `.rgba` (→ `static_rgba`) e del decoder in
-/// `vs.decoder` (fermato/chiuso da `deinit`).
+/// Apre il player video, decodifica il primo frame (poster) in RGBA e inizializza
+/// `vs` (durata, posizione, `playing`). Il chiamante prende possesso di `.rgba`
+/// (→ `static_rgba`) e del decoder in `vs.decoder` (fermato/chiuso da `deinit`).
 ///
 /// Tutte le `setup*` aprono IN PAUSA, con `vs.playing = true`: chi le chiama le
 /// usa fuori dal lock, prima di installare (e a volte senza installare affatto:
@@ -166,22 +138,15 @@ pub fn setupVideo(vs: *VideoState, path: []const u8, gpa: std.mem.Allocator) !Vi
     const path_z = try gpa.dupeSentinel(u8, clean, 0);
     defer gpa.free(path_z);
 
-    const r = try VideoDecoder.start(path_z.ptr, gpa, video_max_dim, .{ .paused = true, .pitch = pitch_now.load(.monotonic) });
-    errdefer r.dec.stopAndDestroy();
+    const r = try VideoDecoder.start(path_z.ptr, gpa, video_max_dim, .{
+        .paused = true,
+        .pitch = pitch_now.load(.monotonic),
+    });
 
     vs.dur_s = r.dec.durationSeconds();
     vs.pos_s = r.pts_s;
     vs.playing = true;
     vs.decoder = r.dec;
-    // Col motore mpv l'audio è già suo (stessa apertura, stesso clock). Col
-    // ripiego FFmpeg serve un `AudioPlayer` (handle libav separato + thread),
-    // null se il file è muto.
-    if (!r.dec.hasInternalAudio()) {
-        vs.audio = AudioPlayer.startPaused(path_z.ptr, gpa);
-        // Audio come clock master del video: il loop lo coordina il present, non
-        // l'auto-loop del thread audio (vedi campo `loop` in AudioPlayer).
-        if (vs.audio) |a| a.loop.store(false, .monotonic);
-    }
     return .{ .rgba = r.rgba, .w = r.w, .h = r.h };
 }
 
@@ -212,20 +177,26 @@ pub fn wrongThreadCalls() u32 {
 }
 
 /// Toggle 'v', video → solo audio: ferma il decoder e lascia suonare l'audio,
-/// che torna a fare auto-loop da sé (oscilloscopio, come per gli mp3). Se l'audio
-/// era dentro il motore (mpv), prima lo si riapre in un `AudioPlayer` alla
-/// stessa posizione. false se l'audio non si riapre: il video resta com'è.
+/// che torna a fare auto-loop da sé (oscilloscopio, come per gli mp3). FFmpeg
+/// consegna il suo `AudioPlayer` già in corsa; mpv indica la sorgente da
+/// riaprire in un `AudioPlayer` alla stessa posizione. false se l'audio non si
+/// riapre: il video resta com'è.
 ///
 /// In un colpo solo (banco, test). La GUI apre l'audio FUORI dal lock
 /// (`openDetachedAudio`, rete inclusa) e installa sotto (`installDetached`).
 pub fn detachVideo(vs: *VideoState, gpa: std.mem.Allocator) bool {
     if (comptime !@import("build_options").video) return false;
     const dec = vs.decoder orelse return false;
-    var opened: ?DetachedAudio = null;
-    if (dec.audioSource()) |asrc| {
-        opened = openDetachedAudio(asrc, gpa) orelse return false;
+    switch (dec.detachAudio()) {
+        .handed => |a| {
+            vs.audio = a;
+            return installDetached(vs, null);
+        },
+        .reopen_src => |asrc| {
+            const opened = openDetachedAudio(asrc, gpa) orelse return false;
+            return installDetached(vs, opened);
+        },
     }
-    return installDetached(vs, opened);
 }
 
 /// L'audio riaperto per il toggle 'v': il player e la sua sorgente (per riaprire
@@ -257,8 +228,8 @@ pub fn openDetachedAudio(src: []const u8, gpa: std.mem.Allocator) ?DetachedAudio
 
 /// Sotto il mutex: l'audio (se riaperto) prende il posto del motore, alla sua
 /// posizione di ADESSO (non a quella di quando l'apertura è partita), e il
-/// decoder video si chiude. Con `opened` null l'audio è già separato (ripiego
-/// FFmpeg: `vs.audio`). false se non c'è più un video da staccare: allora
+/// decoder video si chiude. Con `opened` null l'audio è già stato ceduto dal
+/// motore (`vs.audio`). false se non c'è più un video da staccare: allora
 /// `opened` è chiuso qui.
 pub fn installDetached(vs: *VideoState, opened: ?DetachedAudio) bool {
     if (comptime !@import("build_options").video) return false;
@@ -277,6 +248,7 @@ pub fn installDetached(vs: *VideoState, opened: ?DetachedAudio) bool {
     dec.stopAndDestroy();
     vs.decoder = null;
     vs.audio_only = true;
+    vs.settle_seek = false;
     if (vs.audio) |a| a.loop.store(true, .monotonic);
     return true;
 }
@@ -284,11 +256,10 @@ pub fn installDetached(vs: *VideoState, opened: ?DetachedAudio) bool {
 /// Decoder + poster per la RIACCENSIONE del video (toggle 'v' o ripartenza del
 /// motore perso): apre `path` (file o URL) da `start_s`, passando SEMPRE anche
 /// `audio_src` (la sorgente audio vera della sessione, che per un DASH è l'URL
-/// audio). Con mpv l'audio è suo (`dec.audio_inside`); col ripiego FFmpeg, se
-/// `need_audio` è vero (ripartenza da un motore che aveva l'audio dentro, senza
-/// `AudioPlayer` già acceso) apre anche l'`AudioPlayer` fuori dal lock.
+/// audio). `need_audio` è false quando un `AudioPlayer` sta già suonando (FFmpeg
+/// lo adotterà con `attachAudio` senza aprirne un secondo).
 /// Il chiamante installa tutto in `VideoState` sotto `mutex`.
-pub const VideoOnly = struct { dec: *VideoDecoder, audio: ?*AudioPlayer = null, rgba: []align(4) u8, w: u32, h: u32 };
+pub const VideoOnly = struct { dec: *VideoDecoder, rgba: []align(4) u8, w: u32, h: u32 };
 
 pub fn openVideoOnly(path: []const u8, audio_src: []const u8, start_s: f64, need_audio: bool, gpa: std.mem.Allocator) !VideoOnly {
     if (comptime @import("build_options").video) {
@@ -299,20 +270,9 @@ pub fn openVideoOnly(path: []const u8, audio_src: []const u8, start_s: f64, need
             .start_s = start_s,
             .paused = true,
             .pitch = pitch_now.load(.monotonic),
+            .open_audio = need_audio,
         });
-        errdefer r.dec.stopAndDestroy();
-        errdefer gpa.free(r.rgba);
-        var audio: ?*AudioPlayer = null;
-        if (!r.dec.hasInternalAudio() and need_audio) {
-            const asrc_z = try gpa.dupeSentinel(u8, audio_src, 0);
-            defer gpa.free(asrc_z);
-            audio = AudioPlayer.startPausedAt(asrc_z.ptr, gpa, r.dec.originSeconds());
-            if (audio) |a| {
-                a.loop.store(false, .monotonic);
-                a.setPitch(pitch_now.load(.monotonic));
-            }
-        }
-        return .{ .dec = r.dec, .audio = audio, .rgba = r.rgba, .w = r.w, .h = r.h };
+        return .{ .dec = r.dec, .rgba = r.rgba, .w = r.w, .h = r.h };
     }
     return error.NoVideo;
 }
@@ -320,40 +280,28 @@ pub fn openVideoOnly(path: []const u8, audio_src: []const u8, start_s: f64, need
 /// Come `setupVideo`, ma per uno stream remoto con URL video e URL audio
 /// SEPARATI (yt-dlp risolve i formati DASH di YouTube su due URL distinti; con
 /// un formato muxed i due URL coincidono). Nessuno stripping di frammenti `#`:
-/// gli URL vanno passati a libav così come sono. Usato dalla ricerca YouTube
-/// (`yt_search.openWorker`) su uno stato LOCALE, fuori dai lock.
+/// gli URL vanno passati così come sono. Usato dalla ricerca YouTube
+/// (`yt_backend.openWorker`) su uno stato LOCALE, fuori dai lock.
 ///
 /// `start_s` è la posizione da cui partire (cambio di qualità: si riprende da
-/// dove si era). Il motore mpv apre direttamente lì; col ripiego FFmpeg resta un
-/// seek pendente, applicato al primo `advanceVideo`. Prima la sessione nuova
-/// partiva da zero e in riproduzione: si vedeva il primo fotogramma del video e
-/// se ne sentiva l'inizio sopra lo stream vecchio, poi il salto.
+/// dove si era). Ogni motore apre in pausa e con entrambe le tracce (mpv con
+/// `audio-add`, FFmpeg col suo `AudioPlayer` sulla stessa origine del video).
 pub fn setupStream(vs: *VideoState, video_url: []const u8, audio_url: []const u8, start_s: f64, gpa: std.mem.Allocator) !VideoFirst {
     if (comptime !@import("build_options").video) return error.NoVideo;
     const vurl_z = try gpa.dupeSentinel(u8, video_url, 0);
     defer gpa.free(vurl_z);
-    const aurl_z = try gpa.dupeSentinel(u8, audio_url, 0);
-    defer gpa.free(aurl_z);
 
-    // mpv apre entrambe le tracce in una sessione sola (l'audio con
-    // `audio-add`): due connessioni, il minimo per un DASH, un solo clock.
-    const r = try VideoDecoder.start(vurl_z.ptr, gpa, video_max_dim, .{ .audio_url = audio_url, .start_s = start_s, .paused = true, .pitch = pitch_now.load(.monotonic) });
-    errdefer r.dec.stopAndDestroy();
+    const r = try VideoDecoder.start(vurl_z.ptr, gpa, video_max_dim, .{
+        .audio_url = audio_url,
+        .start_s = start_s,
+        .paused = true,
+        .pitch = pitch_now.load(.monotonic),
+    });
 
     vs.dur_s = r.dec.durationSeconds();
     vs.pos_s = r.pts_s;
     vs.playing = true;
     vs.decoder = r.dec;
-    if (!r.dec.hasInternalAudio()) {
-        // Ripiego FFmpeg: audio dal SUO URL con `AudioPlayer`. null se non si
-        // apre: video muto. Loop coordinato dal present (vedi `loop`).
-        // Stessa origine dei tempi del video: sono due container, e ognuno
-        // togliendo il proprio inizio sposterebbe l'audio della differenza.
-        vs.audio = AudioPlayer.startPausedAt(aurl_z.ptr, gpa, r.dec.originSeconds());
-        if (vs.audio) |a| a.loop.store(false, .monotonic);
-        // FFmpeg apre sempre dall'inizio: la posizione si raggiunge con un seek.
-        if (start_s > 0.05) vs.seek_to = start_s;
-    }
     return .{ .rgba = r.rgba, .w = r.w, .h = r.h };
 }
 
@@ -389,146 +337,24 @@ pub fn setupAudio(vs: *VideoState, path: []const u8, gpa: std.mem.Allocator) !Vi
     return error.NoAudio;
 }
 
-/// Il motore (mpv) possiede audio, clock, seek e loop: qui si inoltrano solo i
-/// comandi e si legge la sua posizione. mpv consegna i frame quando sono dovuti,
-/// quindi si presenta sempre l'ultimo arrivato; dopo un seek il primo della
-/// posizione nuova (anche in pausa).
-fn advanceEngineClock(sink: FrameSink, vs: *VideoState, dec: *VideoDecoder) bool {
-    // Piano dmabuf: i frame vanno a schermo dal thread del motore; qui solo
-    // comandi, clock e chiusura del settle (seek arrivato a schermo).
-    if (dec.gpuPresenting()) {
-        if (vs.seek_to >= 0) {
-            dec.seekAndFlush(vs.seek_to);
-            vs.pos_s = vs.seek_to;
-            vs.settle_seek = true;
-            vs.seek_to = -1;
-        }
-        dec.setPlaying(vs.playing);
-        const dg = dec.durationSeconds();
-        if (dg > 0) vs.dur_s = dg;
-        if (vs.settle_seek and dec.settled()) vs.settle_seek = false;
-        if (!vs.settle_seek) vs.pos_s = dec.clockSeconds();
-        return false;
-    }
+/// Avanza la riproduzione video di `dt` secondi: inoltra seek e play/pausa al
+/// motore, gli chiede di avanzare (clock, loop, settle e presentazione frame) e
+/// legge posizione, durata e stato di settle. Ritorna `true` se `sink.rgba` è
+/// stato aggiornato con un nuovo frame.
+pub fn advanceVideo(sink: FrameSink, vs: *VideoState, dt: f32) bool {
+    if (comptime !@import("build_options").video) return false;
+    const dec = vs.decoder orelse return false;
     if (vs.seek_to >= 0) {
-        dec.seekAndFlush(vs.seek_to);
-        vs.pos_s = vs.seek_to;
-        vs.settle_seek = true;
+        dec.seek(vs.seek_to);
         vs.seek_to = -1;
     }
     dec.setPlaying(vs.playing);
+    const presented = dec.advance(dt, sink.gpa, sink.rgba, sink.w, sink.h);
     const d = dec.durationSeconds();
     if (d > 0) vs.dur_s = d;
-    // Durante il settle la testina resta sul target (il clock di mpv salta lì
-    // solo a seek finito): niente salto all'indietro sulla timeline.
-    if (!vs.settle_seek) vs.pos_s = dec.clockSeconds();
-    const picked = dec.pickInto(std.math.inf(f64), vs.settle_seek, sink.gpa, sink.rgba, sink.w, sink.h);
-    if (picked.presented and vs.settle_seek) {
-        vs.settle_seek = false;
-        vs.pos_s = dec.clockSeconds();
-    }
-    return picked.presented;
-}
-
-/// Avanza la riproduzione di `dt` secondi: applica un seek pendente, fa avanzare
-/// `pos_s` agganciandolo al clock audio master, gestisce il loop a fine video e
-/// SCEGLIE dalla coda del decoder il frame all'altezza di `pos_s` (scartando i
-/// più vecchi). NON decodifica qui: il thread del decoder produce in anticipo,
-/// quindi uno stallo di rete/decode non blocca il present — che intanto tiene
-/// l'ultimo frame — e il video si riaggancia scartando i frame in ritardo invece
-/// di accumularlo. Ritorna `true` se ha aggiornato il frame in `sink.rgba`.
-pub fn advanceVideo(sink: FrameSink, vs: *VideoState, dt: f32) bool {
-    const dec = vs.decoder orelse return false;
-    if (comptime @import("build_options").video) {
-        if (dec.hasInternalAudio()) return advanceEngineClock(sink, vs, dec);
-    }
-
-    // 1. Seek richiesto dall'input: svuota la coda del decoder e riposiziona
-    // decoder e audio. `audio_clk_prev` a sentinella così la drift riparte pulita.
-    // `settle_seek` fa presentare il frame di destinazione anche in pausa.
-    if (vs.seek_to >= 0) {
-        dec.seekAndFlush(vs.seek_to);
-        if (comptime @import("build_options").video) {
-            if (vs.audio) |a| a.seek(vs.seek_to);
-        }
-        vs.pos_s = vs.seek_to;
-        vs.audio_clk_prev = -1;
-        vs.settle_seek = true;
-        vs.seek_to = -1;
-    }
-
-    // 2. `pos_s` avanza col wall-clock (`dt`) — cadenza regolare, non eredita gli
-    // scatti da ~20 ms del clock audio — e, se l'audio DRENA davvero, si corregge
-    // verso di esso (clock master): deriva grande (avvio/seek/loop) → snap duro,
-    // piccola → nudge impercettibile. Audio fermo o assente → puro wall-clock, così
-    // il video non si congela mai per colpa dell'audio.
-    var drained = false;
-    var audio_pos: f64 = 0;
-    if (comptime @import("build_options").video) {
-        if (vs.audio) |a| {
-            a.setPlaying(vs.playing);
-            const ac = a.clockSeconds();
-            if (ac > vs.audio_clk_prev + 0.0005) drained = true;
-            vs.audio_clk_prev = ac;
-            audio_pos = ac;
-        }
-    }
-    // Durante il settle post-seek `pos_s` resta fermo al target finché il frame di
-    // destinazione non è pronto (poi vi si aggancia): niente avanzamento wall-clock
-    // che si accumulerebbe come fast-forward alla ripresa.
-    if (vs.playing and !vs.settle_seek) {
-        vs.pos_s += dt;
-        if (drained) {
-            const threshold: f64 = if (dec.frame_rate > 30.0) 0.035 else 0.065;
-            const err = audio_pos - vs.pos_s;
-            if (@abs(err) > threshold) {
-                vs.pos_s = audio_pos;
-            } else vs.pos_s += err * 0.05;
-        }
-    }
-
-    // 3. Loop a fine video, coordinato con l'audio: durata nota → `pos_s >= dur_s`;
-    // ignota → coda del decoder esaurita a EOF. Riavvolge entrambi e riparte da 0;
-    // la coda è vuota, niente da presentare finché il decoder non la ripopola.
-    // Terzo caso: dopo un seek lo stream è finito senza un frame all'altezza del
-    // punto chiesto (seek negli ultimi istanti, traccia video più corta del
-    // container). Il settle non si chiuderebbe mai — `pos_s` fermo sotto `dur_s`,
-    // immagine e timeline congelate fino al seek successivo.
-    const at_end = (vs.dur_s > 0 and vs.pos_s >= vs.dur_s) or
-        (vs.dur_s <= 0 and vs.playing and dec.drained()) or
-        (vs.settle_seek and dec.drained());
-    if (at_end) {
-        // Il settle finisce qui comunque: se da zero non arrivasse nessun frame
-        // (sorgente illeggibile) resterebbe acceso, e ogni tick rifarebbe il seek.
-        // Spento, la posizione riparte col tempo e il giro dura quanto il file.
-        vs.settle_seek = false;
-        dec.seekAndFlush(0);
-        if (comptime @import("build_options").video) {
-            if (vs.audio) |a| a.seek(0);
-        }
-        vs.pos_s = 0;
-        vs.audio_clk_prev = -1;
-        return false;
-    }
-
-    // 4. In riproduzione (o durante un settle post-seek) presenta dalla coda il
-    // frame più recente con `pts <= pos_s`, scartando i più vecchi. In PAUSA senza
-    // settle NON si presenta: si tiene fermo il frame corrente all'istante — così
-    // premere spazio ferma davvero il video invece di lasciarlo "recuperare" i
-    // frame arretrati che il decoder continua a produrre.
-    if (vs.playing or vs.settle_seek) {
-        const picked = dec.pickInto(vs.pos_s, vs.settle_seek, sink.gpa, sink.rgba, sink.w, sink.h);
-        if (picked.presented) {
-            if (vs.settle_seek) {
-                // Aggancia `pos_s` al frame di destinazione e chiudi il settle: da
-                // qui la riproduzione (se attiva) riparte da questo pts.
-                vs.pos_s = @max(vs.pos_s, picked.pts_s);
-                vs.settle_seek = false;
-            }
-            return true;
-        }
-    }
-    return false;
+    vs.pos_s = dec.positionSeconds();
+    vs.settle_seek = dec.isSettling();
+    return presented;
 }
 
 /// Apre un file MIDI nel player solo-audio: synth TinySoundFont al posto
@@ -553,16 +379,17 @@ pub fn setupMidi(vs: *VideoState, path: []const u8, gpa: std.mem.Allocator) !Vid
     return .{ .rgba = rgba, .w = w, .h = h };
 }
 
-/// L'ultima tonalità portata da `applyPitch`: le sessioni mpv aperte dopo partono
+/// L'ultima tonalità portata da `applyPitch`: le sessioni aperte dopo partono
 /// già con quella (vedi `VideoDecoder.StartOptions.pitch`). Le scrive il render
 /// worker, le leggono i thread che aprono.
 var pitch_now = std.atomic.Value(i8).init(0);
 
 /// Porta la tonalità `semis` (semitoni, 0 = originale) al player che suona adesso:
-/// `AudioPlayer`, synth MIDI o motore mpv. Dal render worker a ogni giro, prima di
-/// `advanceVideo`/`advanceAudio`, così vale anche per un player appena sostituito
-/// (la tonalità resta da un file all'altro). Quando cambia, anche perché si è
-/// aperto un file con la tonalità già spostata, rimostra i controlli, che la dicono.
+/// `AudioPlayer` solo-audio, synth MIDI o motore video. Dal render worker a ogni
+/// giro, prima di `advanceVideo`/`advanceAudio`, così vale anche per un player
+/// appena sostituito (la tonalità resta da un file all'altro). Quando cambia,
+/// anche perché si è aperto un file con la tonalità già spostata, rimostra i
+/// controlli, che la dicono.
 pub fn applyPitch(vs: *VideoState, semis: i8) void {
     pitch_now.store(semis, .monotonic);
     if (vs.pitch != semis) {

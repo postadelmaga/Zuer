@@ -1,14 +1,14 @@
 //! La sessione video: parte comune ai due motori (`engine_mpv.zig` e
 //! `engine_ffmpeg.zig`) dietro una `union(enum)` con `switch` esaustivi.
 //!
-//! Due motori, scelti all'apertura:
+//! Due motori, scelti all'apertura, ciascuno padrone del proprio audio e clock:
 //! * **mpv** (`engine_mpv.zig`, Linux, preferito): demux, decodifica (hw quando
-//!   c'è), audio, sincronia A/V, seek, loop e rete sono suoi; il suo clock è
-//!   l'autorità temporale. Un `MpvEngine` (thread + EGL + istanza mpv) sopravvive
-//!   nel pool fra una sessione e la successiva.
+//!   c'è), audio, sincronia A/V, seek, loop e rete sono suoi; un `MpvEngine`
+//!   (thread + EGL + istanza mpv) sopravvive nel pool fra una sessione e l'altra.
 //! * **FFmpeg** (`engine_ffmpeg.zig`, ripiego: niente libmpv, init EGL/mpv
 //!   fallita, Windows, macOS): un thread per sessione decodifica in anticipo
-//!   nella coda SPSC; audio e clock sono di `AudioPlayer`.
+//!   nella coda SPSC; possiede l'`AudioPlayer` che accompagna il video e il suo
+//!   clock master.
 //!
 //! Coda SPSC lock-free tra il thread produttore e il present (consumatore): il
 //! produttore possiede `tail`, il consumatore `head`; ogni slot è riempito PRIMA
@@ -22,11 +22,15 @@ const Wake = @import("wake.zig").Wake;
 
 // Gate a livello di TIPO (non solo runtime) per entrambi i motori:
 // Windows, macOS, Android e `-Dmpv=false` non analizzano `engine_mpv.zig` /
-// `mpv_video.zig`; `-Dffmpeg=false` non analizza `engine_ffmpeg.zig` / `player.zig`.
+// `mpv_video.zig`; `-Dffmpeg=false` non analizza `engine_ffmpeg.zig` / `player.zig`
+// né `audio_player.zig`.
 const mpv_enabled = builtin.os.tag == .linux and @import("build_options").mpv;
 const ffmpeg_enabled = @import("build_options").video;
 const engine_mpv = if (mpv_enabled) @import("engine_mpv.zig") else struct {};
 const engine_ffmpeg = if (ffmpeg_enabled) @import("engine_ffmpeg.zig") else struct {};
+pub const AudioPlayer = if (ffmpeg_enabled) @import("audio_player.zig").AudioPlayer else struct {
+    pub fn stopAndDestroy(_: *@This()) void {}
+};
 
 /// Slot della coda: buffer RGBA di proprietà, riusato tra i giri (la dimensione
 /// dei frame è costante per un dato video: `realloc` scatta al più una volta).
@@ -50,6 +54,16 @@ pub const CAP: u64 = 8;
 
 /// Esito di `pickInto`: se ha copiato un nuovo frame nel sink e con quale pts.
 pub const Picked = struct { presented: bool = false, pts_s: f64 = 0 };
+
+/// Esito della cessione dell'audio per passare a solo-audio (tasto `v`).
+pub const DetachAudio = union(enum) {
+    /// Il motore (FFmpeg) ha ceduto il proprio `AudioPlayer` già in riproduzione
+    /// (null se la sorgente era muta): nessuno stop, il suono prosegue.
+    handed: ?*AudioPlayer,
+    /// L'audio vive dentro il motore (mpv): il chiamante riapre questa sorgente
+    /// in un `AudioPlayer` (fuori dal lock), poi chiude il decoder.
+    reopen_src: []const u8,
+};
 
 /// Un frame in un dmabuf, pronto per il compositor (vedi `Presenter`).
 pub const GpuFrame = struct { slot: u8, fd: i32, width: u32, height: u32, stride: u32, fourcc: u32, modifier: u64 };
@@ -125,10 +139,11 @@ pub const VideoDecoder = struct {
     pub const StartResult = struct { dec: *VideoDecoder, rgba: []align(4) u8, w: u32, h: u32, pts_s: f64 };
 
     pub const StartOptions = struct {
-        /// Traccia audio in un URL separato (stream DASH): solo il motore mpv la
-        /// usa; col ripiego FFmpeg la apre `AudioPlayer`.
+        /// Traccia audio in un URL separato (stream DASH): usata da entrambi i
+        /// motori (mpv con `audio-add`, FFmpeg nel suo `AudioPlayer`).
         audio_url: ?[]const u8 = null,
-        /// Posizione di partenza (s): la sessione apre lì, senza un seek dopo.
+        /// Posizione di partenza (s): la sessione apre lì, senza un seek dopo
+        /// (o con seek iniziale differito per FFmpeg).
         start_s: f64 = 0,
         /// La sessione resta in pausa dopo il primo frame finché `setPlaying(true)`:
         /// chi chiude prima un altro audio non lo sente sovrapporsi (tasto v).
@@ -137,6 +152,10 @@ pub const VideoDecoder = struct {
         /// l'audio nel buffer d'uscita, e un filtro messo dopo non tocca quel pezzo
         /// (misurato: ~0,2 s alla tonalità vecchia con PipeWire, 1,4 s con `ao=pcm`).
         pitch: i8 = 0,
+        /// false solo alla riaccensione col tasto `v` quando un `AudioPlayer` sta
+        /// già suonando: se si apre FFmpeg lo adotterà con `attachAudio` senza
+        /// aprirne un secondo; mpv apre comunque col proprio audio e lo chiuderà.
+        open_audio: bool = true,
     };
 
     /// Apre la sessione su `path_z` e ne restituisce il poster. mpv se c'è;
@@ -157,13 +176,13 @@ pub const VideoDecoder = struct {
                 }
             }
         }
-        if (comptime ffmpeg_enabled) return engine_ffmpeg.start(path_z, gpa, max_dim);
+        if (comptime ffmpeg_enabled) return engine_ffmpeg.start(path_z, gpa, max_dim, opts);
         return error.NoVideo;
     }
 
-    /// Ferma la sessione e ne libera la memoria. FFmpeg: ferma e joina il thread,
-    /// chiude il `Player`. mpv: il motore scarica la sorgente e lascia la sessione
-    /// (attesa sulla sveglia), poi torna al pool.
+    /// Ferma la sessione e ne libera la memoria. FFmpeg: ferma l'audio, poi
+    /// ferma e joina il thread e chiude il `Player`. mpv: il motore scarica la
+    /// sorgente e lascia la sessione (attesa sulla sveglia), poi torna al pool.
     pub fn stopAndDestroy(self: *VideoDecoder) void {
         self.stop.store(true, .monotonic);
         self.cmd_wake.notify();
@@ -206,37 +225,68 @@ pub const VideoDecoder = struct {
         }
     }
 
-    /// Tonalità dell'audio dentro il motore (mpv), in semitoni: vedi `MpvVideo.setPitch`.
-    /// Col motore FFmpeg l'audio è di un `AudioPlayer`, che ha la sua.
+    /// Tonalità dell'audio del motore, in semitoni.
     pub fn setPitch(self: *VideoDecoder, semis: i8) void {
         switch (self.engine) {
             .mpv => |*e| if (comptime mpv_enabled) e.setPitch(self, semis),
-            .ffmpeg => {},
+            .ffmpeg => |*e| if (comptime ffmpeg_enabled) e.setPitch(semis),
         }
     }
 
     pub fn setPlaying(self: *VideoDecoder, playing: bool) void {
         switch (self.engine) {
             .mpv => |*e| if (comptime mpv_enabled) e.setPlaying(self, playing),
-            .ffmpeg => {},
+            .ffmpeg => |*e| if (comptime ffmpeg_enabled) e.setPlaying(playing),
         }
     }
 
-    /// Il motore ha l'audio e il clock integrati (mpv); false con FFmpeg.
-    pub fn hasInternalAudio(self: *const VideoDecoder) bool {
+    /// Riposiziona la riproduzione (video e audio del motore) a `seconds`.
+    pub fn seek(self: *VideoDecoder, seconds: f64) void {
+        switch (self.engine) {
+            .mpv => |*e| if (comptime mpv_enabled) e.seek(self, seconds),
+            .ffmpeg => |*e| if (comptime ffmpeg_enabled) e.seek(self, seconds),
+        }
+    }
+
+    /// Avanza il clock del motore di `dt` secondi e presenta in `rgba` l'eventuale
+    /// nuovo frame. Ritorna true se `rgba` è stato aggiornato.
+    pub fn advance(
+        self: *VideoDecoder,
+        dt: f32,
+        gpa: std.mem.Allocator,
+        rgba: *[]align(4) u8,
+        w: *u32,
+        h: *u32,
+    ) bool {
         return switch (self.engine) {
-            .mpv => true,
-            .ffmpeg => false,
+            .mpv => |*e| if (comptime mpv_enabled) e.advance(self, dt, gpa, rgba, w, h) else unreachable,
+            .ffmpeg => |*e| if (comptime ffmpeg_enabled) e.advance(self, dt, gpa, rgba, w, h) else unreachable,
         };
     }
 
-    /// Sorgente audio della sessione se l'audio vive dentro il motore (per riaprirla
-    /// al toggle `v` o alla ripartenza del motore); null se l'audio è già esterno.
-    pub fn audioSource(self: *const VideoDecoder) ?[]const u8 {
+    /// Cede l'audio del motore per passare a solo-audio (tasto `v`): FFmpeg
+    /// consegna il suo `AudioPlayer` già in corsa; mpv dice quale sorgente riaprire.
+    pub fn detachAudio(self: *VideoDecoder) DetachAudio {
         return switch (self.engine) {
-            .mpv => |*e| if (comptime mpv_enabled) e.audioSource() else unreachable,
-            .ffmpeg => null,
+            .mpv => |*e| if (comptime mpv_enabled) e.detachAudio() else unreachable,
+            .ffmpeg => |*e| if (comptime ffmpeg_enabled) e.detachAudio() else unreachable,
         };
+    }
+
+    /// Riprende l'audio al rientro dal solo-audio (tasto `v`) o alla ripartenza
+    /// del motore (reset GPU), allineando il video a `now_s`.
+    pub fn attachAudio(
+        self: *VideoDecoder,
+        audio: *?*AudioPlayer,
+        now_s: f64,
+        opened_at: f64,
+        pitch: i8,
+        playing: bool,
+    ) void {
+        switch (self.engine) {
+            .mpv => |*e| if (comptime mpv_enabled) e.attachAudio(self, audio, now_s, opened_at, pitch, playing),
+            .ffmpeg => |*e| if (comptime ffmpeg_enabled) e.attachAudio(self, audio, now_s, opened_at, pitch, playing),
+        }
     }
 
     /// Il motore mpv ha perso il contesto GPU (reset del driver): la sessione non
@@ -257,21 +307,21 @@ pub const VideoDecoder = struct {
         };
     }
 
-    /// Inizio del container per il motore FFmpeg (0 con mpv, che i tempi li
-    /// riporta a zero da sé): chi apre l'audio da un ALTRO container deve togliere
-    /// lo stesso valore, non il proprio.
-    pub fn originSeconds(self: *const VideoDecoder) f64 {
-        return switch (self.engine) {
-            .mpv => 0,
-            .ffmpeg => |*e| if (comptime ffmpeg_enabled) e.originSeconds() else unreachable,
-        };
-    }
-
-    /// Posizione del motore (mpv): l'autorità temporale quando l'audio è nel motore.
+    /// Posizione viva del clock del motore (per riallineare un audio staccato o
+    /// ripartire dopo un reset GPU).
     pub fn clockSeconds(self: *const VideoDecoder) f64 {
         return switch (self.engine) {
             .mpv => |*e| if (comptime mpv_enabled) e.clockSeconds() else unreachable,
-            .ffmpeg => 0,
+            .ffmpeg => |*e| if (comptime ffmpeg_enabled) e.clockSeconds() else unreachable,
+        };
+    }
+
+    /// Posizione di riproduzione esposta alla timeline (ferma sul target durante
+    /// il settle di un seek).
+    pub fn positionSeconds(self: *const VideoDecoder) f64 {
+        return switch (self.engine) {
+            .mpv => |*e| if (comptime mpv_enabled) e.positionSeconds() else unreachable,
+            .ffmpeg => |*e| if (comptime ffmpeg_enabled) e.positionSeconds() else unreachable,
         };
     }
 
@@ -283,19 +333,19 @@ pub const VideoDecoder = struct {
         };
     }
 
+    /// Un seek è ancora in assestamento (attesa del primo frame della nuova posizione).
+    pub fn isSettling(self: *const VideoDecoder) bool {
+        return switch (self.engine) {
+            .mpv => |*e| if (comptime mpv_enabled) e.isSettling() else unreachable,
+            .ffmpeg => |*e| if (comptime ffmpeg_enabled) e.isSettling() else unreachable,
+        };
+    }
+
     /// I frame vanno a schermo come dmabuf: il present non riceve frame CPU e
     /// compone solo l'overlay (trasparente sul video).
     pub fn gpuPresenting(self: *const VideoDecoder) bool {
         return switch (self.engine) {
             .mpv => |*e| if (comptime mpv_enabled) e.gpuPresenting() else unreachable,
-            .ffmpeg => false,
-        };
-    }
-
-    /// L'ultimo seek è chiuso: a schermo (o in coda) c'è la posizione nuova.
-    pub fn settled(self: *const VideoDecoder) bool {
-        return switch (self.engine) {
-            .mpv => |*e| if (comptime mpv_enabled) e.settled(self) else unreachable,
             .ffmpeg => false,
         };
     }
@@ -310,7 +360,7 @@ pub const VideoDecoder = struct {
 
     /// Riposiziona a `seconds`: bumpa `gen` (i frame in coda della posizione
     /// vecchia diventano stale → scartati da `pickInto`) e delega il seek al
-    /// thread. Non tocca gli indici della coda.
+    /// thread. Non tocca gli indici della coda. Uso interno dei motori.
     ///
     /// INVARIANTE: `seekAndFlush` e `pickInto` sono chiamate dallo STESSO thread
     /// consumatore (il present), serializzate dal chiamante sotto
@@ -326,18 +376,10 @@ pub const VideoDecoder = struct {
         self.cmd_wake.notify();
     }
 
-    /// True quando lo stream è finito e la coda (dei frame ancora validi) è vuota:
-    /// il consumatore usa questo per il loop quando la durata è ignota.
-    pub fn drained(self: *const VideoDecoder) bool {
-        return switch (self.engine) {
-            .mpv => false,
-            .ffmpeg => |*e| if (comptime ffmpeg_enabled) e.drained(self) else unreachable,
-        };
-    }
-
     /// Sceglie il frame più recente con `pts <= up_to_pts`, scartando i più vecchi
     /// (e quelli stale post-seek), e lo cede al sink. `presented=false` se non c'è
-    /// (ancora) un frame all'altezza del clock: il present tiene l'ultimo.
+    /// (ancora) un frame all'altezza del clock: il present tiene l'ultimo. Uso interno
+    /// dei motori.
     ///
     /// `force_first`: usato SUBITO dopo un seek — presenta il primo frame fresco
     /// disponibile ANCHE se il suo pts è > up_to_pts (video in pausa).
