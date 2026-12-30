@@ -484,12 +484,12 @@ pub const GuiAppState = struct {
     // Renderer Vulkan offscreen (posseduto): inizializzato dal main solo se
     // `native`, altrimenti resta `undefined` e nessun call site lo tocca (tutti
     // esclusi a comptime). Le chiamate che lo toccano (setMesh/render/
-    // setVoxels/renderText/…) sono serializzate da `renderer_mutex`, NON da
-    // `shared.mutex`: così il worker può renderizzare la mesh (fence Vulkan di
-    // ms) senza tenere il lock condiviso e affamare i callback input.
+    // setVoxels/…) sono serializzate da `renderer_mutex`, NON da `shared.mutex`:
+    // così il worker può renderizzare la mesh (fence Vulkan di ms) senza tenere
+    // il lock condiviso e affamare i callback input.
     // Ordine di lock: chi li prende entrambi acquisisce shared.mutex PRIMA di
-    // renderer_mutex (applyDecoded, toggleVoxel, rasterizeTextGpu); nessuno
-    // prende shared.mutex tenendo renderer_mutex.
+    // renderer_mutex (applyDecoded, toggleVoxel); nessuno prende shared.mutex
+    // tenendo renderer_mutex.
     renderer: gpu.Renderer = undefined,
     /// Il renderer è inizializzato LAZY (`ensureRendererLocked`): l'init Vulkan
     /// (instance+device+pipeline mesh) costa e per testo/immagini CPU non serve.
@@ -515,9 +515,6 @@ pub const GuiAppState = struct {
     // Controller del thread per immagini animate (GIF/WebP/APNG, #72): avviato
     // pigramente solo sulle immagini candidate, fermo a 0% CPU in pausa o nascosto.
     anim: anim_ctrl.Controller = .{},
-    // Motore di resa testo: false = CPU (composizione diretta), true = atlante
-    // GPU (ZUER_TEXT_ENGINE=gpu). Stessa resa, percorso diverso. Immutabile post-init.
-    text_gpu: bool,
     // Modalità follow (-f, stile tail -f): thread dedicato (`follow.Watcher`) che
     // sorveglia crescita e rotazione fuori da `shared.mutex`. Immutabile post-init.
     follow: bool = false,

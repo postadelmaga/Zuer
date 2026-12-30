@@ -247,68 +247,6 @@ pub fn createShadowPipeline(device: vk.VkDevice, render_pass: vk.VkRenderPass, l
     return pipeline;
 }
 
-/// Pipeline del testo: vertici pos(vec2)+uv(vec2)+colore(vec3), alpha blending
-/// sopra lo sfondo, depth-test disattivato. Condivide il render pass mesh.
-pub fn createTextPipeline(device: vk.VkDevice, render_pass: vk.VkRenderPass, layout: vk.VkPipelineLayout, vert: vk.VkShaderModule, frag: vk.VkShaderModule) !vk.VkPipeline {
-    const stages = [_]vk.VkPipelineShaderStageCreateInfo{
-        .{ .stage = vk.SHADER_STAGE_VERTEX, .module = vert },
-        .{ .stage = vk.SHADER_STAGE_FRAGMENT, .module = frag },
-    };
-    const binding = vk.VkVertexInputBindingDescription{ .binding = 0, .stride = 28 };
-    const attrs = [_]vk.VkVertexInputAttributeDescription{
-        .{ .location = 0, .binding = 0, .format = vk.FORMAT_R32G32_SFLOAT, .offset = 0 },
-        .{ .location = 1, .binding = 0, .format = vk.FORMAT_R32G32_SFLOAT, .offset = 8 },
-        .{ .location = 2, .binding = 0, .format = vk.FORMAT_R32G32B32_SFLOAT, .offset = 16 },
-    };
-    const vertex_input = vk.VkPipelineVertexInputStateCreateInfo{
-        .vertexBindingDescriptionCount = 1,
-        .pVertexBindingDescriptions = @ptrCast(&binding),
-        .vertexAttributeDescriptionCount = attrs.len,
-        .pVertexAttributeDescriptions = &attrs,
-    };
-    const input_assembly = vk.VkPipelineInputAssemblyStateCreateInfo{};
-    const viewport_state = vk.VkPipelineViewportStateCreateInfo{};
-    const rasterization = vk.VkPipelineRasterizationStateCreateInfo{};
-    const multisample = vk.VkPipelineMultisampleStateCreateInfo{};
-    // Depth-test spento: il testo è 2D, ordinato dalla CPU.
-    const depth_stencil = vk.VkPipelineDepthStencilStateCreateInfo{ .depthTestEnable = 0, .depthWriteEnable = 0 };
-    // Alpha blending: colore del glifo sopra lo sfondo secondo la copertura.
-    // colorWriteMask solo RGB → l'alpha resta quello di clear (opaco).
-    const blend_attachment = vk.VkPipelineColorBlendAttachmentState{
-        .blendEnable = 1,
-        .srcColorBlendFactor = vk.BLEND_FACTOR_SRC_ALPHA,
-        .dstColorBlendFactor = vk.BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-        .colorBlendOp = 0, // ADD
-        .srcAlphaBlendFactor = 0, // ZERO
-        .dstAlphaBlendFactor = 1, // ONE
-        .alphaBlendOp = 0,
-        .colorWriteMask = vk.COLOR_WRITE_RGB,
-    };
-    const color_blend = vk.VkPipelineColorBlendStateCreateInfo{ .pAttachments = &blend_attachment };
-    const dynamic_states = [_]u32{ 0, 1 }; // VIEWPORT, SCISSOR
-    const dynamic = vk.VkPipelineDynamicStateCreateInfo{
-        .dynamicStateCount = dynamic_states.len,
-        .pDynamicStates = &dynamic_states,
-    };
-
-    const info = vk.VkGraphicsPipelineCreateInfo{
-        .pStages = &stages,
-        .pVertexInputState = &vertex_input,
-        .pInputAssemblyState = &input_assembly,
-        .pViewportState = &viewport_state,
-        .pRasterizationState = &rasterization,
-        .pMultisampleState = &multisample,
-        .pDepthStencilState = &depth_stencil,
-        .pColorBlendState = &color_blend,
-        .pDynamicState = &dynamic,
-        .layout = layout,
-        .renderPass = render_pass,
-    };
-    var pipeline: vk.VkPipeline = VK_NULL;
-    try check(vk.vkCreateGraphicsPipelines(device, VK_NULL, 1, @ptrCast(&info), null, @ptrCast(&pipeline)));
-    return pipeline;
-}
-
 /// Pipeline del ray-march voxel: triangolo a schermo intero senza vertex input,
 /// niente depth/blend. Riusa il render pass principale (color+depth).
 pub fn createVoxelPipeline(device: vk.VkDevice, render_pass: vk.VkRenderPass, layout: vk.VkPipelineLayout, vert: vk.VkShaderModule, frag: vk.VkShaderModule) !vk.VkPipeline {

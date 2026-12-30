@@ -89,12 +89,6 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32, preserve_selec
     const th = state.uiTheme();
     const opts = text_render.RenderOpts{ .width = @max(width, 64), .pointsize = @max(pointsize, 6), .theme = th };
 
-    // GPU solo se riesce: renderer assente, fallito o perso → percorso CPU qui sotto.
-    // Il markdown ha solo il percorso CPU (impaginazione proporzionale).
-    if (native and state.text_gpu and state.shared.decoded != .markdown) {
-        if (rasterizeTextGpu(state, gui_state_mod.labelName(state), opts)) return .empty;
-    }
-
     // La geometria (wrapping) cambia con larghezza/zoom: la vecchia selezione
     // non è più valida. Se cambia SOLO il tema a parità di larghezza, zoom e
     // file, la geometria è identica e la selezione resta dov'è.
@@ -193,54 +187,6 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32, preserve_selec
         state.shared.search.scroll_pending = true;
     }
     return retired;
-}
-
-/// Percorso GPU (Soluzione B): costruisce i quad glifo + atlante e li renderizza
-/// con la pipeline testo Vulkan, poi copia i pixel RGBA nel buffer statico.
-fn rasterizeTextGpu(state: *GuiAppState, name: []const u8, opts: text_render.RenderOpts) bool {
-    var mesh = text_render.buildTextMesh(state.gpa, &state.shared.decoded, name, opts) catch |err| {
-        std.debug.print("Impossibile costruire i quad del testo: {s}\n", .{@errorName(err)});
-        return false;
-    };
-    defer mesh.deinit(state.gpa);
-
-    // Renderer sotto il suo lock dedicato (ordine: shared.mutex → renderer_mutex;
-    // qui shared.mutex è già tenuto dal chiamante).
-    state.renderer_mutex.lockUncancelable(state.io);
-    if (!gui_state_mod.ensureRendererLocked(state)) {
-        state.renderer_mutex.unlock(state.io);
-        return false;
-    }
-    const rgba_src = state.renderer.renderText(
-        std.mem.sliceAsBytes(mesh.vertices),
-        @intCast(mesh.vertices.len),
-        mesh.atlas.pixels,
-        @intCast(mesh.atlas.w),
-        @intCast(mesh.atlas.h),
-        @intCast(mesh.width),
-        @intCast(mesh.height),
-        text_render.clear_bg,
-    ) catch |err| {
-        if (err == error.VulkanDeviceLost) _ = gui_state_mod.rendererLostLocked(state);
-        state.renderer_mutex.unlock(state.io);
-        std.debug.print("Render testo GPU fallito: {s}\n", .{@errorName(err)});
-        return false;
-    };
-    defer state.renderer_mutex.unlock(state.io);
-
-    // Il readback è riusato dalla chiamata successiva: copiane una proprietà.
-    // Allineato a 4: `composeTextFrame` aliasa `static_rgba` come []u32 (color-key
-    // a word), quindi il buffer deve essere word-aligned come gli altri percorsi.
-    const rgba = state.gpa.alignedAlloc(u8, .@"4", rgba_src.len) catch return false;
-    @memcpy(rgba, rgba_src);
-    state.gpa.free(state.shared.static_rgba);
-    state.shared.static_serial +%= 1;
-    state.shared.static_rgba = rgba;
-    state.shared.static_w = @intCast(mesh.width);
-    state.shared.static_h = @intCast(mesh.height);
-    state.shared.text_layout_w = @intCast(opts.width);
-    state.shared.text_center_min_w = 0;
-    return true;
 }
 
 const FollowOutcome = struct {
@@ -2578,11 +2524,6 @@ pub fn main(init: std.process.Init) !void {
         .follow = follow,
         .theme_mode = .init(@backingInt(initial_theme)),
         .glass_mode = .init(@backingInt(initial_theme)),
-        .text_gpu = text_gpu: {
-            if (!native) break :text_gpu false; // GPU text needs the Vulkan renderer
-            if (getenv("ZUER_TEXT_ENGINE")) |v| break :text_gpu std.mem.eql(u8, std.mem.span(v), "gpu");
-            break :text_gpu false;
-        },
         .shared = .{
             .loading = loading,
             .opened_as_dir = arg_is_dir,

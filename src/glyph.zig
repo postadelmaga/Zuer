@@ -211,38 +211,6 @@ pub const Raster = struct {
         return self.cache.getPtr(key).?;
     }
 
-    /// Enumera TUTTI i glifi in cache: prima il fast-path ASCII, poi la hashmap.
-    /// Il percorso GPU (`buildAtlas`) deve vedere entrambi, altrimenti l'atlante
-    /// perderebbe proprio i caratteri più usati.
-    pub fn glyphIter(self: *const Raster) CacheIter {
-        return .{ .raster = self, .map_it = self.cache.iterator() };
-    }
-
-    pub const CacheIter = struct {
-        raster: *const Raster,
-        si: usize = 0,
-        cp: u32 = 0,
-        map_it: std.AutoHashMapUnmanaged(CacheKey, Glyph).Iterator,
-
-        pub const Entry = struct { key: CacheKey, glyph: *const Glyph };
-
-        pub fn next(self: *CacheIter) ?Entry {
-            while (self.si < 4) {
-                while (self.cp < 128) {
-                    const cp = self.cp;
-                    self.cp += 1;
-                    if (self.raster.ascii[self.si][cp]) |*g| {
-                        return .{ .key = .{ .style = @fromBackingInt(@intCast(@as(u2, @intCast(self.si)))), .cp = cp }, .glyph = g };
-                    }
-                }
-                self.si += 1;
-                self.cp = 0;
-            }
-            if (self.map_it.next()) |e| return .{ .key = e.key_ptr.*, .glyph = e.value_ptr };
-            return null;
-        }
-    };
-
     /// Disegna un codepoint dentro il buffer RGBA32 (buf_w*buf_h*4) fondendo il
     /// colore sopra lo sfondo esistente secondo la copertura del glifo (lascia
     /// intatto il canale alpha). pen_x è il bordo sinistro della cella,
@@ -318,100 +286,6 @@ pub const RasterCache = struct {
         self.entries.deinit(gpa);
     }
 };
-
-/// Posizione e metriche di un glifo dentro l'atlante (coordinate in pixel).
-pub const AtlasGlyph = struct {
-    ax: u32,
-    ay: u32,
-    w: u32,
-    h: u32,
-    xoff: i32,
-    yoff: i32,
-};
-
-/// Atlante di glifi a canale singolo (copertura): tutti i glifi rasterizzati
-/// impacchettati in una bitmap, per il percorso GPU (una texture, un quad per
-/// glifo). Costruito dai glifi già in cache nel `Raster`.
-pub const Atlas = struct {
-    gpa: std.mem.Allocator,
-    pixels: []u8, // copertura 0..255, w*h
-    w: usize,
-    h: usize,
-    map: std.AutoHashMapUnmanaged(CacheKey, AtlasGlyph),
-
-    pub fn deinit(self: *Atlas) void {
-        self.gpa.free(self.pixels);
-        self.map.deinit(self.gpa);
-    }
-
-    pub fn get(self: *const Atlas, style: Style, cp: u32) ?AtlasGlyph {
-        return self.map.get(.{ .style = style, .cp = cp });
-    }
-};
-
-/// Impacchetta tutti i glifi attualmente in cache nel `Raster` in un atlante
-/// (packer a scaffali). Larghezza fissa, altezza cresce con gli scaffali.
-pub fn buildAtlas(raster: *Raster) !Atlas {
-    const gpa = raster.gpa;
-    const atlas_w: usize = 1024;
-    const pad: usize = 1;
-
-    var map: std.AutoHashMapUnmanaged(CacheKey, AtlasGlyph) = .empty;
-    errdefer map.deinit(gpa);
-
-    // Passo 1: posizioni a scaffali, calcola l'altezza necessaria.
-    var x: usize = pad;
-    var y: usize = pad;
-    var shelf_h: usize = 0;
-    var it = raster.glyphIter();
-    while (it.next()) |e| {
-        const g = e.glyph.*;
-        const gw: usize = @intCast(@max(g.w, 0));
-        const gh: usize = @intCast(@max(g.h, 0));
-        if (g.bitmap.len == 0 or gw == 0 or gh == 0) {
-            try map.put(gpa, e.key, .{ .ax = 0, .ay = 0, .w = 0, .h = 0, .xoff = g.xoff, .yoff = g.yoff });
-            continue;
-        }
-        if (x + gw + pad > atlas_w) {
-            x = pad;
-            y += shelf_h + pad;
-            shelf_h = 0;
-        }
-        try map.put(gpa, e.key, .{
-            .ax = @intCast(x),
-            .ay = @intCast(y),
-            .w = @intCast(gw),
-            .h = @intCast(gh),
-            .xoff = g.xoff,
-            .yoff = g.yoff,
-        });
-        x += gw + pad;
-        shelf_h = @max(shelf_h, gh);
-    }
-    const atlas_h: usize = y + shelf_h + pad;
-
-    const pixels = try gpa.alloc(u8, atlas_w * atlas_h);
-    errdefer gpa.free(pixels);
-    @memset(pixels, 0);
-
-    // Passo 2: copia le coperture dei glifi nelle posizioni assegnate.
-    var it2 = raster.glyphIter();
-    while (it2.next()) |e| {
-        const g = e.glyph.*;
-        if (g.bitmap.len == 0) continue;
-        const ag = map.get(e.key).?;
-        const gw: usize = ag.w;
-        const gh: usize = ag.h;
-        var row: usize = 0;
-        while (row < gh) : (row += 1) {
-            const src = g.bitmap[row * gw .. row * gw + gw];
-            const dst_off = (ag.ay + row) * atlas_w + ag.ax;
-            @memcpy(pixels[dst_off .. dst_off + gw], src);
-        }
-    }
-
-    return .{ .gpa = gpa, .pixels = pixels, .w = atlas_w, .h = atlas_h, .map = map };
-}
 
 // Blending gamma-corretto (in luce lineare) per una resa tipografica. Fondere la
 // copertura del glifo direttamente in sRGB (come faceva la vecchia `blend`) rende

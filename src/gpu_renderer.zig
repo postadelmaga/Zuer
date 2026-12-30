@@ -69,7 +69,6 @@ const createShaderModule = vk_pipelines.createShaderModule;
 const createPipeline = vk_pipelines.createPipeline;
 const createShadowRenderPass = vk_pipelines.createShadowRenderPass;
 const createShadowPipeline = vk_pipelines.createShadowPipeline;
-const createTextPipeline = vk_pipelines.createTextPipeline;
 const createVoxelPipeline = vk_pipelines.createVoxelPipeline;
 
 pub const InitOptions = struct {
@@ -329,12 +328,6 @@ const vkResetFences = vk.vkResetFences;
 const vkUpdateDescriptorSets = vk.vkUpdateDescriptorSets;
 const vkWaitForFences = vk.vkWaitForFences;
 
-const text_vert_spv = @embedFile("text_vert_spv");
-const text_frag_spv = @embedFile("text_frag_spv");
-
-/// Push constant della pipeline testo: dimensione del viewport in pixel.
-const TextPush = extern struct { viewport: [2]f32 };
-
 pub const Renderer = struct {
     gpa: std.mem.Allocator,
     instance: VkInstance,
@@ -449,26 +442,6 @@ pub const Renderer = struct {
     voxel_buf: VkBuffer = VK_NULL,
     voxel_mem: VkDeviceMemory = VK_NULL,
     voxel_dim: u32 = 0, // >0 se una griglia è caricata
-
-    // Texture immagine (per zuer-gui: blit diretto sulla swapchain)
-
-    // Pipeline testo (atlante glifi su GPU), inizializzata pigramente.
-    text_ready: bool = false,
-    text_sampler: VkSampler = VK_NULL,
-    text_dsl: VkDescriptorSetLayout = VK_NULL,
-    text_dpool: VkDescriptorPool = VK_NULL,
-    text_dset: VkDescriptorSet = VK_NULL,
-    text_pipeline_layout: VkPipelineLayout = VK_NULL,
-    text_pipeline: VkPipeline = VK_NULL,
-    text_vert_module: VkShaderModule = VK_NULL,
-    text_frag_module: VkShaderModule = VK_NULL,
-    text_atlas: ImageBundle = .{ .image = VK_NULL, .mem = VK_NULL, .view = VK_NULL },
-    text_atlas_w: u32 = 0,
-    text_atlas_h: u32 = 0,
-    text_vbuf: VkBuffer = VK_NULL,
-    text_vmem: VkDeviceMemory = VK_NULL,
-    text_vbuf_cap: u64 = 0,
-    text_vptr: ?[*]u8 = null,
 
     pub fn init(gpa: std.mem.Allocator, opts: InitOptions) !Renderer {
         const app_info = VkApplicationInfo{
@@ -791,7 +764,6 @@ pub const Renderer = struct {
         vkDestroyDescriptorPool(self.device, self.mesh_dpool, null);
         vkDestroyDescriptorSetLayout(self.device, self.mesh_dsl, null);
         vkDestroySampler(self.device, self.mesh_sampler, null);
-        self.destroyTextPipe();
         self.destroyTarget();
         vkDestroyPipeline(self.device, self.pipeline, null);
         vkDestroyPipelineLayout(self.device, self.pipeline_layout, null);
@@ -1949,217 +1921,5 @@ pub const Renderer = struct {
             }
         }
         return null;
-    }
-
-    // --- Pipeline testo (atlante glifi su GPU) ----------------------------
-
-    /// Crea (una sola volta) sampler, descriptor set, layout e pipeline del
-    /// testo. Riusa il render pass mesh (color+depth) con depth-test spento.
-    fn ensureTextPipe(self: *Renderer) !void {
-        if (self.text_ready) return;
-
-        try check(vkCreateSampler(self.device, &.{}, null, &self.text_sampler));
-
-        const binding = VkDescriptorSetLayoutBinding{
-            .binding = 0,
-            .descriptorType = DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .descriptorCount = 1,
-            .stageFlags = SHADER_STAGE_FRAGMENT,
-        };
-        try check(vkCreateDescriptorSetLayout(self.device, &.{
-            .bindingCount = 1,
-            .pBindings = @ptrCast(&binding),
-        }, null, &self.text_dsl));
-
-        const pool_size = VkDescriptorPoolSize{ .type = DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1 };
-        try check(vkCreateDescriptorPool(self.device, &.{
-            .maxSets = 1,
-            .poolSizeCount = 1,
-            .pPoolSizes = @ptrCast(&pool_size),
-        }, null, &self.text_dpool));
-        try check(vkAllocateDescriptorSets(self.device, &.{
-            .descriptorPool = self.text_dpool,
-            .pSetLayouts = @ptrCast(&self.text_dsl),
-        }, &self.text_dset));
-
-        const push = VkPushConstantRange{ .stageFlags = SHADER_STAGE_VERTEX, .offset = 0, .size = @sizeOf(TextPush) };
-        try check(vkCreatePipelineLayout(self.device, &.{
-            .setLayoutCount = 1,
-            .pSetLayouts = @ptrCast(&self.text_dsl),
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges = @ptrCast(&push),
-        }, null, &self.text_pipeline_layout));
-
-        self.text_vert_module = try createShaderModule(self.gpa, self.device, text_vert_spv);
-        self.text_frag_module = try createShaderModule(self.gpa, self.device, text_frag_spv);
-        self.text_pipeline = try createTextPipeline(self.device, self.render_pass, self.text_pipeline_layout, self.text_vert_module, self.text_frag_module);
-
-        self.text_ready = true;
-    }
-
-    /// (Ri)carica l'atlante di copertura come texture campionabile e aggiorna il
-    /// descriptor set. Ricrea la texture ad ogni chiamata (una per documento).
-    fn uploadAtlas(self: *Renderer, pixels: []const u8, w: u32, h: u32) !void {
-        if (w == 0 or h == 0 or pixels.len < @as(usize, w) * h) return error.BadAtlas;
-
-        if (self.text_atlas.image != VK_NULL) {
-            self.destroyImage(self.text_atlas);
-            self.text_atlas = .{ .image = VK_NULL, .mem = VK_NULL, .view = VK_NULL };
-        }
-
-        const atlas = try self.createImage(w, h, FORMAT_R8_UNORM, IMAGE_USAGE_SAMPLED | IMAGE_USAGE_TRANSFER_DST, ASPECT_COLOR, true);
-        errdefer self.destroyImage(atlas);
-
-        const size: u64 = @as(u64, w) * h;
-        var staging: VkBuffer = VK_NULL;
-        try check(vkCreateBuffer(self.device, &.{ .size = size, .usage = BUFFER_USAGE_TRANSFER_SRC }, null, &staging));
-        defer vkDestroyBuffer(self.device, staging, null);
-        var req: VkMemoryRequirements = undefined;
-        vkGetBufferMemoryRequirements(self.device, staging, &req);
-        const mt = self.findMemoryType(req.memoryTypeBits, MEM_HOST_VISIBLE | MEM_HOST_COHERENT) orelse return error.NoMemoryType;
-        var smem: VkDeviceMemory = VK_NULL;
-        try check(vkAllocateMemory(self.device, &.{ .allocationSize = req.size, .memoryTypeIndex = mt }, null, &smem));
-        defer vkFreeMemory(self.device, smem, null);
-        try check(vkBindBufferMemory(self.device, staging, smem, 0));
-        var mapped: *anyopaque = undefined;
-        try check(vkMapMemory(self.device, smem, 0, size, 0, &mapped));
-        const dst: [*]u8 = @ptrCast(mapped);
-        @memcpy(dst[0..@intCast(size)], pixels[0..@intCast(size)]);
-
-        try check(vkBeginCommandBuffer(self.cmd, &.{}));
-        const to_dst = [_]VkImageMemoryBarrier{.{
-            .srcAccessMask = 0,
-            .dstAccessMask = ACCESS_TRANSFER_WRITE,
-            .oldLayout = IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .image = atlas.image,
-            .subresourceRange = .{ .aspectMask = ASPECT_COLOR },
-        }};
-        vkCmdPipelineBarrier(self.cmd, STAGE_TOP, STAGE_TRANSFER, 0, 0, null, 0, null, 1, &to_dst);
-        vkCmdCopyBufferToImage(self.cmd, staging, atlas.image, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &[_]VkBufferImageCopy{.{
-            .imageSubresource = .{ .aspectMask = ASPECT_COLOR },
-            .imageExtent = .{ .width = w, .height = h, .depth = 1 },
-        }});
-        const to_read = [_]VkImageMemoryBarrier{.{
-            .srcAccessMask = ACCESS_TRANSFER_WRITE,
-            .dstAccessMask = ACCESS_SHADER_READ,
-            .oldLayout = IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .newLayout = IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .image = atlas.image,
-            .subresourceRange = .{ .aspectMask = ASPECT_COLOR },
-        }};
-        vkCmdPipelineBarrier(self.cmd, STAGE_TRANSFER, STAGE_FRAGMENT_SHADER, 0, 0, null, 0, null, 1, &to_read);
-        try check(vkEndCommandBuffer(self.cmd));
-        try check(vkQueueSubmit(self.queue, 1, &[_]VkSubmitInfo{.{ .pCommandBuffers = @ptrCast(&self.cmd) }}, self.fence));
-        try vk.waitFence(self.device, &self.fence);
-        try check(vkResetFences(self.device, 1, @ptrCast(&self.fence)));
-
-        const img_info = VkDescriptorImageInfo{
-            .sampler = self.text_sampler,
-            .imageView = atlas.view,
-            .imageLayout = IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
-        const write = [_]VkWriteDescriptorSet{.{
-            .dstSet = self.text_dset,
-            .dstBinding = 0,
-            .descriptorType = DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = &img_info,
-        }};
-        vkUpdateDescriptorSets(self.device, 1, &write, 0, null);
-
-        self.text_atlas = atlas;
-        self.text_atlas_w = w;
-        self.text_atlas_h = h;
-    }
-
-    /// Assicura un vertex buffer host-visible capace di contenere i vertici e vi
-    /// copia i dati (host-coherent, niente flush).
-    fn ensureTextVertexBuffer(self: *Renderer, bytes: []const u8) !void {
-        const need: u64 = @max(bytes.len, 4);
-        if (self.text_vbuf == VK_NULL or self.text_vbuf_cap < need) {
-            if (self.text_vbuf != VK_NULL) {
-                vkDestroyBuffer(self.device, self.text_vbuf, null);
-                vkFreeMemory(self.device, self.text_vmem, null);
-                self.text_vbuf = VK_NULL;
-            }
-            var buf: VkBuffer = VK_NULL;
-            try check(vkCreateBuffer(self.device, &.{ .size = need, .usage = BUFFER_USAGE_VERTEX }, null, &buf));
-            errdefer vkDestroyBuffer(self.device, buf, null);
-            var req: VkMemoryRequirements = undefined;
-            vkGetBufferMemoryRequirements(self.device, buf, &req);
-            const mt = self.findMemoryType(req.memoryTypeBits, MEM_HOST_VISIBLE | MEM_HOST_COHERENT) orelse return error.NoMemoryType;
-            var mem: VkDeviceMemory = VK_NULL;
-            try check(vkAllocateMemory(self.device, &.{ .allocationSize = req.size, .memoryTypeIndex = mt }, null, &mem));
-            errdefer vkFreeMemory(self.device, mem, null);
-            try check(vkBindBufferMemory(self.device, buf, mem, 0));
-            var mapped: *anyopaque = undefined;
-            try check(vkMapMemory(self.device, mem, 0, need, 0, &mapped));
-            self.text_vbuf = buf;
-            self.text_vmem = mem;
-            self.text_vbuf_cap = need;
-            self.text_vptr = @ptrCast(mapped);
-        }
-        if (bytes.len > 0) @memcpy(self.text_vptr.?[0..bytes.len], bytes);
-    }
-
-    /// Renderizza il testo (quad texturati dall'atlante) in un'immagine RGBA.
-    /// `vertex_bytes` = vertici (pos+uv+colore, stride 28); `clear` = sfondo.
-    /// Ritorna i pixel RGBA letti (validi fino alla chiamata successiva).
-    pub fn renderText(self: *Renderer, vertex_bytes: []const u8, vertex_count: u32, atlas_pixels: []const u8, atlas_w: u32, atlas_h: u32, out_w: u32, out_h: u32, clear: [4]f32) ![]const u8 {
-        if (out_w == 0 or out_h == 0) return error.EmptyTarget;
-        if (vk_loader.testDeviceLost()) return error.VulkanDeviceLost;
-        self.last_frame_slot = null; // scrive lo slot 0
-        try self.ensureTextPipe();
-        try self.uploadAtlas(atlas_pixels, atlas_w, atlas_h);
-        try self.ensureTextVertexBuffer(vertex_bytes);
-        try self.ensureTarget(out_w, out_h);
-
-        try check(vkBeginCommandBuffer(self.cmd, &.{}));
-        const clears = [_]VkClearValue{
-            .{ .color = clear },
-            .{ .depth_stencil = .{ .depth = 1.0, .stencil = 0 } },
-        };
-        vkCmdBeginRenderPass(self.cmd, &.{
-            .renderPass = self.render_pass,
-            .framebuffer = self.framebuffer,
-            .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = out_w, .height = out_h } },
-            .clearValueCount = clears.len,
-            .pClearValues = &clears,
-        }, 0);
-
-        vkCmdBindPipeline(self.cmd, 0, self.text_pipeline);
-        vkCmdSetViewport(self.cmd, 0, 1, &[_]VkViewport{.{ .x = 0, .y = 0, .width = @floatFromInt(out_w), .height = @floatFromInt(out_h) }});
-        vkCmdSetScissor(self.cmd, 0, 1, &[_]VkRect2D{.{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = out_w, .height = out_h } }});
-        const push = TextPush{ .viewport = .{ @floatFromInt(out_w), @floatFromInt(out_h) } };
-        vkCmdPushConstants(self.cmd, self.text_pipeline_layout, SHADER_STAGE_VERTEX, 0, @sizeOf(TextPush), &push);
-        vkCmdBindDescriptorSets(self.cmd, 0, self.text_pipeline_layout, 0, 1, &[_]VkDescriptorSet{self.text_dset}, 0, null);
-        vkCmdBindVertexBuffers(self.cmd, 0, 1, &[_]VkBuffer{self.text_vbuf}, &[_]u64{0});
-        if (vertex_count > 0) vkCmdDraw(self.cmd, vertex_count, 1, 0, 0);
-        vkCmdEndRenderPass(self.cmd);
-
-        recordReadback(self.cmd, self.color_image, self.readback_buf, out_w, out_h);
-
-        try check(vkEndCommandBuffer(self.cmd));
-        try check(vkQueueSubmit(self.queue, 1, &[_]VkSubmitInfo{.{ .pCommandBuffers = @ptrCast(&self.cmd) }}, self.fence));
-        try vk.waitFence(self.device, &self.fence);
-        try check(vkResetFences(self.device, 1, @ptrCast(&self.fence)));
-
-        return self.readback_ptr.?[0 .. @as(usize, out_w) * out_h * 4];
-    }
-
-    fn destroyTextPipe(self: *Renderer) void {
-        if (self.text_vbuf != VK_NULL) {
-            vkDestroyBuffer(self.device, self.text_vbuf, null);
-            vkFreeMemory(self.device, self.text_vmem, null);
-        }
-        if (self.text_atlas.image != VK_NULL) self.destroyImage(self.text_atlas);
-        if (!self.text_ready) return;
-        vkDestroyPipeline(self.device, self.text_pipeline, null);
-        vkDestroyPipelineLayout(self.device, self.text_pipeline_layout, null);
-        vkDestroyShaderModule(self.device, self.text_vert_module, null);
-        vkDestroyShaderModule(self.device, self.text_frag_module, null);
-        vkDestroyDescriptorPool(self.device, self.text_dpool, null);
-        vkDestroyDescriptorSetLayout(self.device, self.text_dsl, null);
-        vkDestroySampler(self.device, self.text_sampler, null);
     }
 };

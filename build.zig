@@ -126,8 +126,6 @@ pub fn build(b: *std.Build) void {
     const ShaderSpv = struct {
         mesh_vert: std.Build.LazyPath,
         mesh_frag: std.Build.LazyPath,
-        text_vert: std.Build.LazyPath,
-        text_frag: std.Build.LazyPath,
         shadow_vert: std.Build.LazyPath,
         shadow_frag: std.Build.LazyPath,
         voxel_vert: std.Build.LazyPath,
@@ -136,8 +134,6 @@ pub fn build(b: *std.Build) void {
         fn addTo(self: @This(), m: *std.Build.Module) void {
             m.addAnonymousImport("mesh_vert_spv", .{ .root_source_file = self.mesh_vert });
             m.addAnonymousImport("mesh_frag_spv", .{ .root_source_file = self.mesh_frag });
-            m.addAnonymousImport("text_vert_spv", .{ .root_source_file = self.text_vert });
-            m.addAnonymousImport("text_frag_spv", .{ .root_source_file = self.text_frag });
             m.addAnonymousImport("shadow_vert_spv", .{ .root_source_file = self.shadow_vert });
             m.addAnonymousImport("shadow_frag_spv", .{ .root_source_file = self.shadow_frag });
             m.addAnonymousImport("voxel_vert_spv", .{ .root_source_file = self.voxel_vert });
@@ -156,17 +152,6 @@ pub fn build(b: *std.Build) void {
     frag_cmd.addFileArg(b.path("src/shaders/mesh.frag"));
     frag_cmd.addArg("-o");
     const frag_spv = frag_cmd.addOutputFileArg("mesh.frag.spv");
-
-    // Shader della pipeline testo (atlante glifi su GPU).
-    const tvert_cmd = b.addSystemCommand(&.{"glslc"});
-    tvert_cmd.addFileArg(b.path("src/shaders/text.vert"));
-    tvert_cmd.addArg("-o");
-    const text_vert_spv = tvert_cmd.addOutputFileArg("text.vert.spv");
-
-    const tfrag_cmd = b.addSystemCommand(&.{"glslc"});
-    tfrag_cmd.addFileArg(b.path("src/shaders/text.frag"));
-    tfrag_cmd.addArg("-o");
-    const text_frag_spv = tfrag_cmd.addOutputFileArg("text.frag.spv");
 
     // Shader della shadow pass (depth-only dal punto di vista della luce).
     const svert_cmd = b.addSystemCommand(&.{"glslc"});
@@ -192,8 +177,6 @@ pub fn build(b: *std.Build) void {
     const shaders = ShaderSpv{
         .mesh_vert = vert_spv,
         .mesh_frag = frag_spv,
-        .text_vert = text_vert_spv,
-        .text_frag = text_frag_spv,
         .shadow_vert = shadow_vert_spv,
         .shadow_frag = shadow_frag_spv,
         .voxel_vert = voxel_vert_spv,
@@ -363,9 +346,8 @@ pub fn build(b: *std.Build) void {
     // Solo gli header: l'implementazione di stb_truetype la porta già zicro, e
     // compilarla due volte duplica i simboli (stesso motivo di zuer-gui/zrame).
     addStbTruetypeHeaders(b, raster_dbg.root_module);
-    // Anche il percorso GPU (gpu_renderer + shader) per confrontare CPU vs atlante.
-    shaders.addTo(raster_dbg.root_module);
     const raster_dbg_run = b.addRunArtifact(raster_dbg);
+    raster_dbg_run.step.dependOn(&b.addInstallArtifact(raster_dbg, .{}).step);
     raster_dbg_run.addPassthruArgs();
     b.step("raster-debug", "Rasterizza un file su PPM (stdout)").dependOn(&raster_dbg_run.step);
 
