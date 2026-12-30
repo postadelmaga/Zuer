@@ -11,6 +11,7 @@ const gpu = @import("gpu_renderer.zig");
 const decoder_mod = @import("decoder.zig");
 const scheduler = @import("scheduler.zig");
 const text_render = @import("text_render.zig");
+const table_render = @import("table_render.zig");
 const md_layout = @import("md_layout.zig");
 const md_link = @import("md_link.zig");
 // The native video player (libav container/decoding + overlay controls) lives in its own
@@ -142,7 +143,7 @@ fn rasterizeText(state: *GuiAppState, width: u32, text_zoom: f32, preserve_selec
     var tb_local: compose.TabBarState = .{};
     if (ok and dec == .workbook) {
         const wb = &dec.workbook;
-        if (text_render.renderTabBar(state.gpa, &state.raster_cache, wb.sheets, wb.active, @max(width, 64), &tb_local.bounds, th)) |img_val| {
+        if (table_render.renderTabBar(state.gpa, &state.raster_cache, wb.sheets, wb.active, @max(width, 64), &tb_local.bounds, th)) |img_val| {
             var img = img_val;
             defer img.deinit(state.gpa);
             tb_local.w = @intCast(img.width);
@@ -1779,9 +1780,9 @@ fn renderWorker(
                     // tabelle hanno il loro pittore (fondo/zebra/griglia/celle +
                     // header ancorato); documenti e markdown quello a griglia.
                     const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
-                    if (doc.table != null) {
-                        text_render.paintTableViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, th) catch |e| {
-                            std.debug.print("[gui] paintTableViewport fallito: {s}\n", .{@errorName(e)});
+                    if (doc.table) |*tl| {
+                        table_render.paintViewport(tl, doc.raster, doc.width, doc.height, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, th) catch |e| {
+                            std.debug.print("[gui] paintViewport tabella fallito: {s}\n", .{@errorName(e)});
                         };
                     } else if (doc.md != null) {
                         text_render.paintMdViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th) catch |e| {
@@ -1822,14 +1823,14 @@ fn renderWorker(
                                 text_render.drawMdMatches(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, ms, act_idx, th);
                             },
                             .table => |ms| if (doc.table) |*tl| {
-                                text_render.drawTableMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, tl, ms, act_idx, th);
+                                table_render.drawMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, tl, ms, act_idx, th);
                             },
                             .pdf => {},
                         }
                     }
                 }
                 const md_doc: ?*text_render.DocLayout = if (state.shared.text_doc) |*d| (if (d.md != null) d else null) else null;
-                const tbl_doc: ?*const text_render.TableLayout = if (state.shared.text_doc) |*d| (if (d.table) |*tl| tl else null) else null;
+                const tbl_doc: ?*const table_render.TableLayout = if (state.shared.text_doc) |*d| (if (d.table) |*tl| tl else null) else null;
                 if (state.shared.sel_active and md_doc != null) {
                     const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
                     text_render.drawMdSelection(md_doc.?, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.sel_a, state.shared.sel_b, th);
@@ -2650,13 +2651,12 @@ pub fn main(init: std.process.Init) !void {
     var tbl_w: u32 = 0;
     var tbl_h: u32 = 0;
     if (!initial_loading and (gui_state.shared.decoded == .csv or gui_state.shared.decoded == .workbook)) {
-        const opts0 = text_render.RenderOpts{ .width = 1280, .pointsize = 14 };
         const csv0 = switch (gui_state.shared.decoded) {
             .csv => |c| c,
             .workbook => |w| w.activeCsv(),
             else => unreachable,
         };
-        if (text_render.tableNaturalSize(gpa, csv0, opts0)) |ns| {
+        if (table_render.naturalSize(gpa, csv0, 14)) |ns| {
             tbl_w = @intCast(ns.w);
             tbl_h = @intCast(ns.h);
         } else |_| {}

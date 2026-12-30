@@ -25,6 +25,14 @@ const md = @import("md_parse.zig");
 /// Tetto predefinito ai match conservati in RAM (mostrato come `100000+`).
 pub const default_max_matches: usize = 100_000;
 
+/// Rettangolo di un match in coordinate logiche del documento (px).
+pub const MatchRect = struct {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+};
+
 /// Match nel testo o codice: offset byte `[start, end)` dentro `Decoded.text`.
 pub const TextMatch = struct {
     start: u32,

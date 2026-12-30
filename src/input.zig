@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 // CPU frame compositor: qui servono la geometria del blit testo (hit-test) e cpLen.
 const compose = @import("compose.zig");
 const text_render = @import("text_render.zig");
+const table_render = @import("table_render.zig");
 const md_layout = @import("md_layout.zig");
 const md_link = @import("md_link.zig");
 const crash_report = @import("crash_report.zig");
@@ -2078,7 +2079,7 @@ fn buildSelectedText(state: *GuiAppState, gpa: std.mem.Allocator) ?[]u8 {
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    const tbl: ?*const text_render.TableLayout = if (state.shared.text_doc) |*doc|
+    const tbl: ?*const table_render.TableLayout = if (state.shared.text_doc) |*doc|
         (if (doc.table) |*tl| tl else null)
     else
         null;

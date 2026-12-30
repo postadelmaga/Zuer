@@ -12,7 +12,7 @@ const decoder_mod = @import("decoder.zig");
 const scheduler = @import("scheduler.zig");
 const compose = @import("compose.zig");
 const loader_mod = @import("loader.zig");
-const text_render = @import("text_render.zig");
+const table_render = @import("table_render.zig");
 // Player video nativo (libav): la navigazione verso/da un video lo avvia/ferma.
 const videomod = @import("video.zig");
 const yt_search = @import("yt_search.zig");
@@ -1751,14 +1751,13 @@ fn fitFor(state: *GuiAppState, d: *const decoder_mod.Decoded, img_w: u32, img_h:
             nat_h = img_h;
         },
         .table => {
-            const opts0 = text_render.RenderOpts{ .width = 1280, .pointsize = 15 };
             const csv0: ?decoder_mod.CsvData = switch (d.*) {
                 .csv => |c| c,
                 .workbook => |w| w.activeCsv(),
                 else => null,
             };
             if (csv0) |c| {
-                if (text_render.tableNaturalSize(state.gpa, c, opts0)) |ns| {
+                if (table_render.naturalSize(state.gpa, c, 15)) |ns| {
                     nat_w = @intCast(ns.w);
                     nat_h = @intCast(ns.h);
                 } else |_| {}

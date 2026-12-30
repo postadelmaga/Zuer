@@ -6,6 +6,7 @@
 const std = @import("std");
 const decoder_mod = @import("decoder.zig");
 const text_render = @import("text_render.zig");
+const table_render = @import("table_render.zig");
 const ui_theme = @import("ui_theme.zig");
 const compose = @import("compose.zig");
 
@@ -65,8 +66,8 @@ pub fn main(init: std.process.Init) !void {
     const geom = compose.textBlitGeom(out_w, out_h, @intCast(dl.width), @intCast(dl.height), 0, 0, out_w, dl.center_min_w);
     if (dl.md != null) {
         try text_render.paintMdViewport(&dl, rgba, out_w, out_h, geom.off_y, geom.x_src, geom.x_dst, th);
-    } else if (dl.table != null) {
-        try text_render.paintTableViewport(&dl, rgba, out_w, out_h, geom.off_y, geom.x_src, geom.x_dst, 0, th);
+    } else if (dl.table) |*tl| {
+        try table_render.paintViewport(tl, dl.raster, dl.width, dl.height, rgba, out_w, out_h, geom.off_y, geom.x_src, geom.x_dst, 0, th);
     } else {
         try text_render.paintDocViewport(&dl, decoded.textSlice() orelse "", rgba, out_w, out_h, geom.off_y, geom.x_src, geom.x_dst, th);
     }

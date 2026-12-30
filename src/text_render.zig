@@ -12,6 +12,7 @@ const glyph = @import("glyph.zig");
 const md_layout = @import("md_layout.zig");
 const highlight = @import("highlight.zig");
 const doc_search = @import("doc_search.zig");
+const table_render = @import("table_render.zig");
 const ui_theme = @import("ui_theme.zig");
 const zpaint = @import("zicro").paint;
 const Rgb = glyph.Rgb;
@@ -19,13 +20,6 @@ const Rgb = glyph.Rgb;
 /// Cache dei rasterizzatori glifo condivisa dal viewer (vedi `glyph.RasterCache`):
 /// ri-esportata qui perché `gui_state.zig` conosce già questo modulo.
 pub const RasterCache = glyph.RasterCache;
-
-/// Righe campionate per stimare le larghezze di colonna e la numericità di una
-/// tabella. Misurare TUTTE le celle di un csv da 12k righe costa quanto
-/// rasterizzarlo; l'header più le prime righe danno colonne indistinguibili
-/// nella pratica (le celle più lunghe che arrivano dopo vengono troncate come
-/// già accade oltre `max_col_px`).
-const table_sample_rows: usize = 2000;
 
 // Margini tipografici del documento (bordo attorno al testo).
 const pad_x: i32 = 6;
@@ -67,10 +61,6 @@ fn roleColor(th: *const ui_theme.Theme, role: TextRole) Rgb {
     };
 }
 
-// Barra delle linguette (workbook multi-foglio).
-const tab_bar_h: i32 = 30; // altezza barra linguette (px)
-const tab_pad_x: i32 = 16; // padding orizzontale dentro la linguetta
-
 /// Parametri di resa: larghezza in pixel dell'immagine prodotta (idealmente la
 /// larghezza della finestra), corpo del carattere e tema attivo.
 pub const RenderOpts = struct {
@@ -82,23 +72,6 @@ pub const RenderOpts = struct {
 /// Oltre questa dimensione il file è mostrato in modalità plain (niente numeri
 /// di riga né colori): l'evidenziazione di un sorgente enorme non ripaga.
 const max_rich_bytes: usize = 2 * 1024 * 1024;
-
-/// Altezza in pixel del carattere a partire dal corpo in punti, alla densità 96
-/// dpi storicamente usata dal renderer (96/72 px per punto).
-fn pxHeight(pointsize: usize) f32 {
-    return @as(f32, @floatFromInt(pointsize)) * 96.0 / 72.0;
-}
-
-/// Corpo base del testo tabellare (celle/header csv/xlsx) in pixel a zoom 1.
-/// 13.5 = esattamente il `TextStyle::Body` di egui in ../viewer; abbinato allo
-/// scaling per-em in glyph.zig (`.sans`) la resa è identica a viewer. Tunabile qui.
-const table_body_px_1x: f32 = 13.5;
-
-/// Corpo del testo tabellare in pixel (scala per em, come egui). `pointsize`
-/// codifica lo zoom utente (15 = zoom 1), quindi il corpo scala con lo zoom.
-fn tableTextPx(pointsize: usize) f32 {
-    return table_body_px_1x * (@as(f32, @floatFromInt(pointsize)) / 15.0);
-}
 
 /// Corpo base del testo dei documenti (testo/markdown/codice, font mono) in pixel a
 /// zoom 1: un filo più grande dei 20px storici, per una lettura più comoda. Tunabile.
@@ -225,8 +198,8 @@ pub const DocLayout = struct {
     /// Stato incrementale per `-f` (presente per documenti `.text`/`.text_partial`).
     inc: ?IncrementalState = null,
     /// Presente SOLO per csv/workbook: in quel caso `rows` è vuoto e la pittura
-    /// passa da `paintTableViewport` invece che da `paintDocViewport`.
-    table: ?TableLayout = null,
+    /// passa da `table_render.paintViewport`.
+    table: ?table_render.TableLayout = null,
     /// Presente SOLO per il markdown: impaginazione vera (`md_layout`), dipinta
     /// da `paintMdViewport`; `rows` è vuoto. Memoria nell'`arena`.
     md: ?MdScreen = null,
@@ -308,78 +281,6 @@ pub const DocLayout = struct {
     }
 };
 
-/// Layout ritenuto di una tabella (csv, o foglio attivo di un workbook):
-/// larghezze di colonna, colonne numeriche e metriche di riga, calcolati UNA
-/// volta per (dati, larghezza, zoom). La pittura avviene per viewport
-/// (`paintTableViewport`), quindi non esiste più la bitmap RGB alta quanto tutta
-/// la tabella (718 MB di RSS su un csv da 12k righe) né il suo `rgbToRgba`.
-///
-/// `csv` NON è posseduto: punta dentro `decoded` (stesso contratto di vita del
-/// `DocLayout` che lo contiene).
-pub const TableLayout = struct {
-    csv: decoder_mod.CsvData,
-    /// Larghezza in pixel di ogni colonna, padding incluso (memoria dell'arena).
-    col_w: []const i32,
-    /// Ascissa logica iniziale (pixel) di ogni colonna (`pad_x + gutter_w + Σ col_w`).
-    col_x: []const i32 = &.{},
-    /// Colonna allineata a destra (contenuto numerico).
-    numeric: []const bool,
-    /// Altezza di una riga (header e righe dati hanno la stessa altezza).
-    row_h: i32,
-    /// Larghezza della colonna dei numeri di riga.
-    gutter_w: i32,
-
-    /// Numero di righe visive selezionabili (header + righe dati; 0 se vuota).
-    pub fn rowCount(self: *const TableLayout) usize {
-        return if (self.csv.headers.len == 0) 0 else 1 + self.csv.rows.len;
-    }
-
-    /// Celle della riga visiva `row` (0 = header, n = riga dati n-1).
-    pub fn rowCells(self: *const TableLayout, row: usize) []const []const u8 {
-        return if (row == 0) self.csv.headers else self.csv.rows[row - 1];
-    }
-
-    /// Numero di codepoint della riga `row` vista come testo separato da TAB.
-    pub fn rowCpLen(self: *const TableLayout, row: usize) i32 {
-        const cells = self.rowCells(row);
-        var n: i32 = 0;
-        for (cells, 0..) |cell, i| {
-            if (i > 0) n += 1; // '\t'
-            var j: usize = 0;
-            while (j < cell.len) {
-                const seq = std.unicode.utf8ByteSequenceLength(cell[j]) catch 1;
-                j += @min(@as(usize, seq), cell.len - j);
-                n += 1;
-            }
-        }
-        return n;
-    }
-
-    /// Accoda in `out` i codepoint `[c0, c1)` della riga `row` (celle unite da TAB),
-    /// senza allocare in anticipo le stringhe di tutte le righe della tabella.
-    pub fn appendRowSlice(self: *const TableLayout, gpa: std.mem.Allocator, out: *std.ArrayList(u8), row: usize, c0: i32, c1: i32) !void {
-        if (c1 <= c0) return;
-        const cells = self.rowCells(row);
-        var col: i32 = 0;
-        for (cells, 0..) |cell, ci| {
-            if (ci > 0) {
-                if (col >= c0 and col < c1) try out.append(gpa, '\t');
-                col += 1;
-                if (col >= c1) return;
-            }
-            var j: usize = 0;
-            while (j < cell.len) {
-                const seq = std.unicode.utf8ByteSequenceLength(cell[j]) catch 1;
-                const step = @min(@as(usize, seq), cell.len - j);
-                if (col >= c0 and col < c1) try out.appendSlice(gpa, cell[j .. j + step]);
-                j += step;
-                col += 1;
-                if (col >= c1) return;
-            }
-        }
-    }
-};
-
 /// Layout ritenuto per `paintDocViewport`, senza dipingere nulla: righe di testo
 /// per selezione/copia (allocate con `gpa` in `out_lines`, del chiamante) e
 /// metriche della griglia. Le tabelle (csv/workbook) hanno un layout ritenuto
@@ -457,43 +358,19 @@ fn layoutTableDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, c: decoder_
     _ = out_lines;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     errdefer arena_state.deinit();
-    const arena = arena_state.allocator();
 
-    const raster = try cache.get(gpa, tableTextPx(opts.pointsize), .sans);
-    const row_h: i32 = raster.lineHeight() + row_extra;
-
+    const built = try table_render.buildLayout(arena_state.allocator(), gpa, cache, c, opts.width, opts.pointsize);
     // La selezione mappa la riga ma non il carattere esatto (font proporzionale):
     // `advance` resta il valore convenzionale storico.
-    out_metrics.* = .{ .advance = 8, .line_h = row_h, .pad_x = pad_x, .pad_y = pad_y, .gutter_cols = 0 };
-
-    if (c.headers.len == 0) {
-        return .{
-            .gpa = gpa,
-            .arena = arena_state,
-            .rows = &.{},
-            .raster = raster,
-            .width = @max(opts.width, 2 * @as(usize, @intCast(pad_x)) + 1),
-            .height = @intCast(2 * pad_y + row_h),
-            .table = .{ .csv = c, .col_w = &.{}, .numeric = &.{}, .row_h = row_h, .gutter_w = 0 },
-        };
-    }
-
-    const cm = try measureColumns(arena, raster, c);
-    const col_x = try arena.alloc(i32, cm.col_w.len);
-    var acc_x: i32 = pad_x + cm.gutter_w;
-    for (cm.col_w, 0..) |wd, ci| {
-        col_x[ci] = acc_x;
-        acc_x += wd;
-    }
-    const n_visual: i32 = 1 + @as(i32, @intCast(c.rows.len));
+    out_metrics.* = .{ .advance = 8, .line_h = built.table.row_h, .pad_x = table_render.pad_x, .pad_y = table_render.pad_y, .gutter_cols = 0 };
     return .{
         .gpa = gpa,
         .arena = arena_state,
         .rows = &.{},
-        .raster = raster,
-        .width = @max(opts.width, @as(usize, @intCast(cm.content_w))),
-        .height = @intCast(2 * pad_y + n_visual * row_h),
-        .table = .{ .csv = c, .col_w = cm.col_w, .col_x = col_x, .numeric = cm.numeric, .row_h = row_h, .gutter_w = cm.gutter_w },
+        .raster = built.raster,
+        .width = built.width,
+        .height = built.height,
+        .table = built.table,
     };
 }
 
@@ -576,213 +453,6 @@ pub fn paintDocViewport(dl: *DocLayout, src_text: []const u8, buf: []u8, W: u32,
     }
 }
 
-/// Dipinge nel buffer RGBA della finestra (W×H) la porzione visibile di una
-/// tabella: sfondo, zebra, gridline, header ancorato in cima (`header_band`) e
-/// testo delle SOLE righe che intersecano il viewport. Scrive direttamente a
-/// word u32 nel frame — niente bitmap intermedia alta quanto la tabella, niente
-/// `rgbToRgba`. `off_y`/`x_src`/`x_dst` vengono da `compose.textBlitGeom`, la
-/// stessa geometria di selezione, evidenziazione riga e hit-test: la riga r sta
-/// a y = pad_y + (1 + r) * row_h nello spazio LOGICO, come nella vecchia bitmap.
-pub fn paintTableViewport(dl: *DocLayout, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, header_band: u32, th: *const ui_theme.Theme) !void {
-    if (dl.table == null) return;
-    const tl = &dl.table.?;
-    const raster = dl.raster;
-
-    const Wi: i32 = @intCast(W);
-    const Hi: i32 = @intCast(H);
-    const src_w: i32 = @intCast(dl.width);
-    const src_h: i32 = @intCast(dl.height);
-    const xd: i32 = @intCast(x_dst);
-    const xs: i32 = @intCast(x_src);
-    const off_i: i32 = @intCast(off_y);
-    // Banda header ancorata: quelle righe di destinazione campionano il
-    // documento SENZA scroll, esattamente come faceva `composeTextFrame`.
-    const hb: i32 = @min(@as(i32, @intCast(header_band)), Hi);
-    const copy_w: i32 = @min(src_w, Wi);
-    const dx: i32 = xd - xs; // da x logica dell'immagine tabella a x nella finestra
-    const cx0: i32 = @max(xd, 0);
-    const cx1: i32 = @min(xd + copy_w, Wi);
-
-    const row_h = tl.row_h;
-    // Linee visive: 1 (header) + righe dati; senza colonne la tabella è un
-    // riquadro con la sola scritta "(tabella vuota)".
-    const n_visual: i32 = if (tl.col_w.len == 0) 1 else 1 + @as(i32, @intCast(tl.csv.rows.len));
-    const body_bot: i32 = pad_y + n_visual * row_h;
-
-    const words: []u32 = @as([*]u32, @ptrCast(@alignCast(buf.ptr)))[0 .. @as(usize, W) * H];
-    const stride: usize = @intCast(W);
-
-    // 1) Fondo per riga di destinazione: azzeramento (margini e area oltre la
-    //    tabella restano vetro, alpha 0) e poi un solo memset a word con il
-    //    colore della riga logica corrispondente (header / zebra / normale).
-    var py: i32 = 0;
-    while (py < Hi) : (py += 1) {
-        const row = words[@as(usize, @intCast(py)) * stride ..][0..stride];
-        @memset(row, 0);
-        if (cx1 <= cx0) continue;
-        const sy: i32 = if (py < hb) py else py + off_i;
-        if (sy < 0 or sy >= src_h) continue;
-        @memset(row[@intCast(cx0)..@intCast(cx1)], tableRowBgWord(sy, row_h, n_visual, tl.col_w.len == 0, th));
-    }
-
-    // Tabella senza colonne: solo la scritta segnaposto.
-    if (tl.col_w.len == 0) {
-        const lut = glyph.RunLut.init(th.table_bg, th.doc_fg, true);
-        try drawTextRgbaClip(raster, buf, Wi, cx0, cx1, 0, Hi, pad_x + dx, pad_y + raster.ascent, .regular, "(tabella vuota)", th.doc_fg, Wi, &lut);
-        return;
-    }
-
-    // 2) Gridline verticali ai confini di colonna (1 px, colore della griglia).
-    {
-        const grid_w = opaqueWord(th.table_grid);
-        var gx: i32 = pad_x + tl.gutter_w;
-        var bi: usize = 0;
-        while (true) {
-            const wx = gx - 1 + dx;
-            if (wx >= cx1) break; // i confini successivi sono ancora più a destra
-            if (wx >= cx0) {
-                var py2: i32 = 0;
-                while (py2 < Hi) : (py2 += 1) {
-                    const sy: i32 = if (py2 < hb) py2 else py2 + off_i;
-                    if (sy < pad_y or sy >= body_bot) continue;
-                    words[@as(usize, @intCast(py2)) * stride + @as(usize, @intCast(wx))] = grid_w;
-                }
-            }
-            if (bi >= tl.col_w.len) break;
-            gx += tl.col_w[bi];
-            bi += 1;
-        }
-    }
-
-    // 3) Testo delle sole linee che intersecano il viewport. `text_dy` è lo
-    //    stesso scarto baseline della bitmap, così i glifi non si spostano.
-    const text_dy = @divTrunc(row_extra, 2) + raster.ascent;
-    var line: i32 = if (off_i + hb > pad_y) @divFloor(off_i + hb - pad_y, row_h) else 0;
-    if (line < 0) line = 0;
-    while (line < n_visual) : (line += 1) {
-        const y_doc = pad_y + line * row_h;
-        if (y_doc - off_i >= Hi) break;
-        try paintTableLine(tl, raster, buf, Wi, dx, cx0, cx1, hb, Hi, line, y_doc + text_dy - off_i, th);
-    }
-    // 4) Header ancorato: ridisegnato non scrollato dentro la sola banda in alto.
-    if (hb > 0) {
-        try paintTableLine(tl, raster, buf, Wi, dx, cx0, cx1, 0, hb, 0, pad_y + text_dy, th);
-    }
-}
-
-/// Colore di fondo (word RGBA opaca) della riga di pixel LOGICA `sy`: barra
-/// d'intestazione, sua sottolineatura, zebra delle righe dispari o fondo pieno.
-fn tableRowBgWord(sy: i32, row_h: i32, n_visual: i32, empty: bool, th: *const ui_theme.Theme) u32 {
-    if (empty) return opaqueWord(th.table_bg);
-    const body_bot = pad_y + n_visual * row_h;
-    if (sy < pad_y or sy >= body_bot) return opaqueWord(th.table_bg);
-    if (sy == pad_y + row_h - 1) return opaqueWord(th.table_grid); // sottolineatura header
-    const line = @divTrunc(sy - pad_y, row_h);
-    if (line == 0) return opaqueWord(th.table_header_bg);
-    const ri = line - 1;
-    return opaqueWord(if (@mod(ri, 2) == 1) th.table_zebra else th.table_bg);
-}
-
-/// Word RGBA opaca (byte order R,G,B,A → little-endian r | g<<8 | b<<16 | ff<<24).
-inline fn opaqueWord(color: Rgb) u32 {
-    return @as(u32, color.r) | (@as(u32, color.g) << 8) | (@as(u32, color.b) << 16) | (@as(u32, 0xff) << 24);
-}
-
-/// Testo di una linea visiva della tabella (0 = header, n = riga dati n-1):
-/// numero di riga nel gutter + celle, clippato al rettangolo del viewport.
-fn paintTableLine(tl: *const TableLayout, raster: *glyph.Raster, buf: []u8, Wi: i32, dx: i32, cx0: i32, cx1: i32, cy0: i32, cy1: i32, line: i32, base: i32, th: *const ui_theme.Theme) !void {
-    const is_header = line == 0;
-    const row_bg = if (is_header) th.table_header_bg else if (@mod(line - 1, 2) == 1) th.table_zebra else th.table_bg;
-    const gutter_lut = glyph.RunLut.init(row_bg, th.table_gutter, true);
-    var nb: [24]u8 = undefined;
-    const gtext: []const u8 = if (is_header) "#" else (std.fmt.bufPrint(&nb, "{d}", .{line}) catch "");
-    try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, pad_x, tl.gutter_w, base, if (is_header) .bold else .regular, gtext, th.table_gutter, true, &gutter_lut);
-
-    var x: i32 = pad_x + tl.gutter_w;
-    if (is_header) {
-        const th_lut = glyph.RunLut.init(row_bg, th.table_th, true);
-        for (tl.col_w, 0..) |wd, i| {
-            if (x + dx >= cx1) break; // resto della riga fuori a destra
-            const cell = if (i < tl.csv.headers.len) tl.csv.headers[i] else "";
-            try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, x, wd, base, .bold, cell, th.table_th, false, &th_lut);
-            x += wd;
-        }
-        return;
-    }
-    const fg_lut = glyph.RunLut.init(row_bg, th.doc_fg, true);
-    const row = tl.csv.rows[@intCast(line - 1)];
-    for (tl.col_w, 0..) |wd, i| {
-        if (x + dx >= cx1) break;
-        const cell = if (i < row.len) row[i] else "";
-        try drawCellTextRgba(raster, buf, Wi, dx, cx0, cx1, cy0, cy1, x, wd, base, .regular, cell, th.doc_fg, tl.numeric[i], &fg_lut);
-        x += wd;
-    }
-}
-
-/// Come `drawCellText` ma su buffer RGBA e con clipping esplicito: `cell_x` e
-/// `cell_w` sono in coordinate LOGICHE della tabella, `dx` le porta nel frame.
-fn drawCellTextRgba(raster: *glyph.Raster, buf: []u8, Wi: i32, dx: i32, cx0: i32, cx1: i32, cy0: i32, cy1: i32, cell_x: i32, cell_w: i32, base: i32, style: glyph.Style, s: []const u8, color: Rgb, right: bool, lut: *const glyph.RunLut) !void {
-    if (s.len == 0) return;
-    const avail = cell_w - 2 * cell_pad_x;
-    const tw = try measureText(raster, style, s);
-    const max_x = cell_x + cell_w - cell_pad_x;
-    const start_x = if (right and tw <= avail)
-        cell_x + cell_w - cell_pad_x - tw
-    else
-        cell_x + cell_pad_x;
-    try drawTextRgbaClip(raster, buf, Wi, cx0, cx1, cy0, cy1, start_x + dx, base, style, s, color, max_x + dx, lut);
-}
-
-/// Disegna `s` in RGBA dalla penna `x` (baseline `base`), troncando a `max_x` e
-/// clippando al rettangolo [cx0,cx1)×[cy0,cy1) del frame.
-fn drawTextRgbaClip(raster: *glyph.Raster, buf: []u8, Wi: i32, cx0: i32, cx1: i32, cy0: i32, cy1: i32, x: i32, base: i32, style: glyph.Style, s: []const u8, color: Rgb, max_x: i32, lut: *const glyph.RunLut) !void {
-    var pen: i32 = x;
-    var i: usize = 0;
-    while (i < s.len) {
-        const seq = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        const end = @min(i + seq, s.len);
-        const cp: u32 = utf8_lossy.decode(s[i..end]) orelse s[i];
-        const g = try raster.getGlyph(style, cp);
-        if (pen + g.advance > max_x) break;
-        if (pen >= cx1) break;
-        if (pen + g.advance > cx0) {
-            try drawCodepointRgbaClip(raster, buf, Wi, cx0, cx1, cy0, cy1, pen, base, style, cp, color, lut);
-        }
-        pen += g.advance;
-        i = end;
-    }
-}
-
-/// Come `drawCodepointRgba` ma su fondo OPACO (tabelle): niente color-key —
-/// il pixel toccato resta opaco, perché lo sfondo tabellare non è vetro.
-fn drawCodepointRgbaClip(raster: *glyph.Raster, buf: []u8, buf_w: i32, x0: i32, x1: i32, y0: i32, y1: i32, pen_x: i32, baseline_y: i32, style: glyph.Style, cp: u32, color: Rgb, lut: *const glyph.RunLut) !void {
-    const g = try raster.getGlyph(style, cp);
-    if (g.bitmap.len == 0) return;
-    const words: [*]u32 = @ptrCast(@alignCast(buf.ptr));
-    const gx0 = pen_x + g.xoff;
-    const gy0 = baseline_y + g.yoff;
-    var gy: i32 = 0;
-    while (gy < g.h) : (gy += 1) {
-        const py = gy0 + gy;
-        if (py < y0 or py >= y1) continue;
-        var gx: i32 = 0;
-        while (gx < g.w) : (gx += 1) {
-            const px = gx0 + gx;
-            if (px < x0 or px >= x1) continue;
-            const cov = g.bitmap[@intCast(gy * g.w + gx)];
-            if (cov == 0) continue;
-            const widx: usize = @intCast(py * buf_w + px);
-            if (words[widx] == lut.bg_word) {
-                words[widx] = lut.px[cov];
-            } else {
-                const idx = widx * 4;
-                glyph.blend(buf[idx .. idx + 3], color, cov);
-                buf[idx + 3] = 255;
-            }
-        }
-    }
-}
-
 /// Come `Raster.drawCodepoint` ma su buffer RGBA (stride 4): usa `RunLut` sul
 /// caso comune (sfondo uniforme) e ripiega su `glyph.blend` in caso di sovrapposizione.
 fn drawCodepointRgba(raster: *glyph.Raster, buf: []u8, buf_w: i32, buf_h: i32, pen_x: i32, baseline_y: i32, style: glyph.Style, cp: u32, color: Rgb, lut: *const glyph.RunLut) !void {
@@ -820,211 +490,6 @@ fn layoutTextRows(rows_alloc: std.mem.Allocator, arena: std.mem.Allocator, rows:
     const rich = text.len <= max_rich_bytes and rich_eligible;
     const lang: ?highlight.Lang = if (rich) highlight.langForExt(extOf(name)) else null;
     return try layoutCode(rows_alloc, arena, rows, row_spans, raster, text, opts, rich, lang, rich_eligible, inc_out);
-}
-
-fn fillBackground(pixels: []u8, color: Rgb) void {
-    var i: usize = 0;
-    while (i + 4 <= pixels.len) : (i += 4) {
-        pixels[i + 0] = color.r;
-        pixels[i + 1] = color.g;
-        pixels[i + 2] = color.b;
-        pixels[i + 3] = 255;
-    }
-}
-
-// --- Rendering tabellare proporzionale (look "foglio di calcolo") -----------
-// A differenza di `paint` (griglia monospazio), qui il testo è proporzionale
-// (Liberation Sans via `glyph.Family.sans`): colonne misurate in PIXEL, gridline
-// disegnate a 1px, celle con padding e allineamento numerico a destra. È il path
-// CPU di default per le tabelle; il path GPU resta la griglia monospazio.
-
-const cell_pad_x: i32 = 12; // padding orizzontale dentro le celle
-const row_extra: i32 = 8; // altezza extra per riga (respiro verticale)
-const max_col_px: i32 = 380; // larghezza massima di una colonna
-
-/// Riempie il rettangolo [x0,x1)×[y0,y1) con `color` (clampato al buffer).
-fn fillRect(pixels: []u8, w: usize, h: usize, x0: i32, y0: i32, x1: i32, y1: i32, color: Rgb) void {
-    var y: i32 = @max(y0, 0);
-    const ymax: i32 = @min(y1, @as(i32, @intCast(h)));
-    const xa: i32 = @max(x0, 0);
-    const xb: i32 = @min(x1, @as(i32, @intCast(w)));
-    while (y < ymax) : (y += 1) {
-        var x: i32 = xa;
-        const base = @as(usize, @intCast(y)) * w * 4;
-        while (x < xb) : (x += 1) {
-            const idx = base + @as(usize, @intCast(x)) * 4;
-            pixels[idx + 0] = color.r;
-            pixels[idx + 1] = color.g;
-            pixels[idx + 2] = color.b;
-            pixels[idx + 3] = 255;
-        }
-    }
-}
-
-/// Larghezza in pixel di `s` nella faccia `style` (somma degli avanzamenti).
-fn measureText(raster: *glyph.Raster, style: glyph.Style, s: []const u8) !i32 {
-    var wsum: i32 = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        const seq = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        const end = @min(i + seq, s.len);
-        const cp: u32 = utf8_lossy.decode(s[i..end]) orelse s[i];
-        const g = try raster.getGlyph(style, cp);
-        wsum += g.advance;
-        i = end;
-    }
-    return wsum;
-}
-
-/// Disegna `s` a partire da `x` (baseline `baseline`), avanzando la penna per
-/// glifo; si ferma prima di superare `max_x` (troncamento a destra della cella).
-fn drawText(raster: *glyph.Raster, pixels: []u8, w: i32, h: i32, x: i32, baseline: i32, style: glyph.Style, s: []const u8, color: Rgb, max_x: i32) !void {
-    var pen: i32 = x;
-    var i: usize = 0;
-    while (i < s.len) {
-        const seq = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        const end = @min(i + seq, s.len);
-        const cp: u32 = utf8_lossy.decode(s[i..end]) orelse s[i];
-        const g = try raster.getGlyph(style, cp);
-        if (pen + g.advance > max_x) break;
-        try raster.drawCodepoint(pixels, w, h, pen, baseline, style, cp, color);
-        pen += g.advance;
-        i = end;
-    }
-}
-
-/// Vero se `t` (testo già trimmato) rappresenta un numero (per allineamento a
-/// destra nelle colonne tabellari). Un pre-filtro sui caratteri precede
-/// `parseFloat`: nelle tabelle reali la maggior parte delle celle è testo, e il
-/// parse completo era il costo dominante della misura delle colonne. Restano
-/// escluse le forme che iniziano per lettera ("inf", "nan").
-fn numericTrimmed(t: []const u8) bool {
-    if (t.len == 0) return false;
-    switch (t[0]) {
-        '0'...'9', '+', '-', '.' => {},
-        else => return false,
-    }
-    for (t) |ch| switch (ch) {
-        '0'...'9', '+', '-', '.', '_', 'a'...'d', 'A'...'D', 'e', 'E', 'f', 'F', 'p', 'P', 'x', 'X' => {},
-        else => return false,
-    };
-    _ = std.fmt.parseFloat(f64, t) catch return false;
-    return true;
-}
-
-/// Misure di colonna di una tabella: larghezze (padding incluso), colonne
-/// numeriche, gutter e larghezza naturale totale. Le larghezze e la numericità
-/// sono stimate su un CAMPIONE (header + prime `table_sample_rows` righe): su un
-/// csv da 12k righe misurare ogni cella costa quanto rasterizzare la tabella.
-/// `col_w` e `numeric` sono allocati con `alloc` (arena o gpa del chiamante).
-const ColMetrics = struct {
-    col_w: []i32,
-    numeric: []bool,
-    gutter_w: i32,
-    content_w: i32,
-};
-
-fn measureColumns(alloc: std.mem.Allocator, raster: *glyph.Raster, c: decoder_mod.CsvData) !ColMetrics {
-    const ncols = c.headers.len;
-    const col_w = try alloc.alloc(i32, ncols);
-    errdefer alloc.free(col_w);
-    const numeric = try alloc.alloc(bool, ncols);
-    errdefer alloc.free(numeric);
-    const has_data = try alloc.alloc(bool, ncols);
-    defer alloc.free(has_data);
-
-    for (c.headers, 0..) |hh, i| {
-        col_w[i] = try measureText(raster, .bold, hh);
-        numeric[i] = true;
-        has_data[i] = false;
-    }
-    const sample = c.rows[0..@min(c.rows.len, table_sample_rows)];
-    for (sample) |row| {
-        for (row, 0..) |cell, i| {
-            if (i >= ncols) break;
-            col_w[i] = @max(col_w[i], try measureText(raster, .regular, cell));
-            // Colonna già dichiarata non numerica: nessun altro parse su di essa.
-            if (!numeric[i]) continue;
-            const t = std.mem.trim(u8, cell, " \t");
-            if (t.len == 0) continue;
-            has_data[i] = true;
-            if (!numericTrimmed(t)) numeric[i] = false;
-        }
-    }
-    for (col_w, 0..) |*wd, i| {
-        wd.* = @min(wd.*, max_col_px) + 2 * cell_pad_x;
-        if (!has_data[i]) numeric[i] = false;
-    }
-
-    // Gutter: largo abbastanza per "#" e il numero di riga più alto.
-    var num_buf: [24]u8 = undefined;
-    const last_num = std.fmt.bufPrint(&num_buf, "{d}", .{c.rows.len}) catch "0";
-    const gutter_w: i32 = @max(try measureText(raster, .bold, "#"), try measureText(raster, .regular, last_num)) + 2 * cell_pad_x;
-
-    var content_w: i32 = pad_x + gutter_w;
-    for (col_w) |wd| content_w += wd;
-    content_w += pad_x;
-    return .{ .col_w = col_w, .numeric = numeric, .gutter_w = gutter_w, .content_w = content_w };
-}
-
-/// Dimensione NATURALE della tabella in pixel (larghezza = gutter + tutte le
-/// colonne ai loro ampiezza reale + margini; altezza = header + righe). Usata per
-/// dimensionare la finestra sulle colonne. Mantiene la stessa logica di `paintTable`.
-pub fn tableNaturalSize(gpa: std.mem.Allocator, c: decoder_mod.CsvData, opts: RenderOpts) !struct { w: usize, h: usize } {
-    // Raster locale (non la cache del worker): questa è chiamata anche dal thread
-    // finestra/main per dimensionare la finestra, e la cache non è thread-safe.
-    var raster = try glyph.Raster.initFamily(gpa, tableTextPx(opts.pointsize), .sans);
-    defer raster.deinit();
-    const row_h: i32 = raster.lineHeight() + row_extra;
-    const ncols = c.headers.len;
-    const height: i32 = 2 * pad_y + (1 + @as(i32, @intCast(c.rows.len))) * row_h;
-    if (ncols == 0) return .{ .w = 480, .h = @intCast(@max(height, 2 * pad_y + row_h)) };
-
-    // Stesso campionamento del layout ritenuto: la larghezza naturale deve
-    // combaciare con quella che poi userà `paintTableViewport`.
-    const cm = try measureColumns(gpa, &raster, c);
-    defer gpa.free(cm.col_w);
-    defer gpa.free(cm.numeric);
-    return .{ .w = @intCast(cm.content_w), .h = @intCast(height) };
-}
-
-/// Rende la barra delle linguette di un workbook: una linguetta per foglio, con
-/// il nome; quella `active` è evidenziata (sfondo del foglio + accent + testo in
-/// grassetto). Riempie `bounds_out[i]` col bordo destro X della linguetta i (per
-/// l'hit-test dei click), fino a `bounds_out.len` linguette. Immagine RGB alta
-/// `tab_bar_h` × `width`.
-pub fn renderTabBar(gpa: std.mem.Allocator, cache: *glyph.RasterCache, sheets: []const decoder_mod.Sheet, active: usize, width: u32, bounds_out: []u32, th: *const ui_theme.Theme) !decoder_mod.ImageData {
-    const raster = try cache.get(gpa, pxHeight(14), .sans);
-
-    const h_i: i32 = tab_bar_h;
-    const w: usize = @max(width, 1);
-    const h: usize = @intCast(tab_bar_h);
-    const w_i: i32 = @intCast(w);
-
-    const pixels = try gpa.alignedAlloc(u8, .@"4", w * h * 4);
-    errdefer gpa.free(pixels);
-    fillBackground(pixels, th.tab_bar_bg);
-
-    const base = @divTrunc(tab_bar_h - raster.lineHeight(), 2) + raster.ascent;
-    var x: i32 = 0;
-    for (sheets, 0..) |s, i| {
-        if (x >= w_i) break;
-        const tw = try measureText(raster, if (i == active) .bold else .regular, s.name);
-        const x_end = @min(x + tw + 2 * tab_pad_x, w_i);
-        if (i == active) {
-            fillRect(pixels, w, h, x, 0, x_end, h_i, th.tab_active_bg);
-            // Barretta accent in cima alla linguetta attiva.
-            fillRect(pixels, w, h, x, 0, x_end, 2, th.tab_accent);
-        }
-        // Separatore verticale a destra della linguetta.
-        fillRect(pixels, w, h, x_end - 1, 0, x_end, h_i, th.table_grid);
-        const col = if (i == active) th.tab_text_active else th.tab_text;
-        try drawText(raster, pixels, w_i, h_i, x + tab_pad_x, base, if (i == active) .bold else .regular, s.name, col, x_end - tab_pad_x / 2);
-        if (i < bounds_out.len) bounds_out[i] = @intCast(@max(x_end, 0));
-        x = x_end;
-    }
-
-    return .{ .width = w, .height = h, .pixels = pixels, .name = try gpa.dupe(u8, "tabbar") };
 }
 
 /// Colonne di testo disponibili alla larghezza richiesta (al netto dei margini).
@@ -1784,89 +1249,6 @@ pub fn drawMdSelection(dl: *const DocLayout, buf: []u8, W: u32, H: u32, off_y: u
 
 // --- Evidenziazione e geometria dei match di ricerca (#70) -------------------
 
-/// Rettangolo di un match in coordinate logiche del documento (px).
-pub const MatchRect = struct {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-};
-
-pub fn blendMatchRect(buf: []u8, W: u32, H: u32, x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32, clip_x0: i32, clip_x1: i32, clip_y0: i32, clip_y1: i32, active: bool, th: *const ui_theme.Theme) void {
-    const xa = @max(x0_in, clip_x0);
-    const xb = @min(x1_in, clip_x1);
-    const ya = @max(y0_in, clip_y0);
-    const yb = @min(y1_in, clip_y1);
-    if (xa >= xb or ya >= yb) return;
-    const w_usize: usize = W;
-    if (!active) {
-        // Percorso veloce per i match non attivi (quasi tutti nel viewport):
-        // aritmetica a shift `>> 8` (nessuna divisione per pixel, come `drawMdSelection`).
-        const a: u32 = th.match_other_alpha;
-        const inv: u32 = 256 - a;
-        const r_pre: u32 = @as(u32, th.match_other_rgb[0]) * a;
-        const g_pre: u32 = @as(u32, th.match_other_rgb[1]) * a;
-        const b_pre: u32 = @as(u32, th.match_other_rgb[2]) * a;
-        var py = ya;
-        while (py < yb) : (py += 1) {
-            const row_base = @as(usize, @intCast(py)) * w_usize;
-            var px = xa;
-            while (px < xb) : (px += 1) {
-                const idx = (row_base + @as(usize, @intCast(px))) * 4;
-                const d = buf[idx .. idx + 4];
-                if (d[3] == 0) {
-                    d[0] = th.match_other_rgb[0];
-                    d[1] = th.match_other_rgb[1];
-                    d[2] = th.match_other_rgb[2];
-                    d[3] = th.match_other_alpha;
-                } else {
-                    d[0] = @intCast((r_pre + @as(u32, d[0]) * inv) >> 8);
-                    d[1] = @intCast((g_pre + @as(u32, d[1]) * inv) >> 8);
-                    d[2] = @intCast((b_pre + @as(u32, d[2]) * inv) >> 8);
-                    d[3] = @max(d[3], th.match_other_alpha);
-                }
-            }
-        }
-        return;
-    }
-    const a: u32 = th.match_active_alpha;
-    const inv: u32 = 256 - a;
-    const ba: u32 = th.match_active_border_alpha;
-    const binv: u32 = 256 - ba;
-    var py = ya;
-    while (py < yb) : (py += 1) {
-        const is_y_edge = (py == y0_in or py == y1_in - 1);
-        const row_base = @as(usize, @intCast(py)) * w_usize;
-        var px = xa;
-        while (px < xb) : (px += 1) {
-            const idx = (row_base + @as(usize, @intCast(px))) * 4;
-            const d = buf[idx .. idx + 4];
-            if (is_y_edge or px == x0_in or px == x1_in - 1) {
-                if (d[3] == 0) {
-                    d[0] = th.match_active_border[0];
-                    d[1] = th.match_active_border[1];
-                    d[2] = th.match_active_border[2];
-                    d[3] = th.match_active_border_alpha;
-                } else {
-                    inline for (0..3) |k| d[k] = @intCast((@as(u32, th.match_active_border[k]) * ba + @as(u32, d[k]) * binv) >> 8);
-                    d[3] = @max(d[3], th.match_active_border_alpha);
-                }
-            } else {
-                if (d[3] == 0) {
-                    d[0] = th.match_active_rgb[0];
-                    d[1] = th.match_active_rgb[1];
-                    d[2] = th.match_active_rgb[2];
-                    d[3] = th.match_active_alpha;
-                } else {
-                    inline for (0..3) |k| d[k] = @intCast((@as(u32, th.match_active_rgb[k]) * a + @as(u32, d[k]) * inv) >> 8);
-                    d[3] = @max(d[3], th.match_active_alpha);
-                }
-            }
-        }
-    }
-    _ = H;
-}
-
 /// Indice della prima riga visiva di `row_spans` con `src_end > byte_off`
 /// (ricerca binaria). Restituisce `row_spans.len` se oltre la fine.
 pub fn textRowIndexForOffset(row_spans: []const RowSpan, byte_off: u32) usize {
@@ -1930,7 +1312,7 @@ pub fn textMatchColsOnRow(text: []const u8, sp: RowSpan, m: doc_search.TextMatch
 }
 
 /// Rettangolo logico (prima riga visiva toccata) di un match in testo/codice.
-pub fn textMatchRect(dl: *const DocLayout, text: []const u8, m: doc_search.TextMatch) ?MatchRect {
+pub fn textMatchRect(dl: *const DocLayout, text: []const u8, m: doc_search.TextMatch) ?doc_search.MatchRect {
     if (dl.row_spans.len == 0) return null;
     const line_h = dl.raster.lineHeight();
     const advance = dl.raster.advance;
@@ -2000,7 +1382,7 @@ pub fn drawTextMatches(
                 const x0 = content_pad_x + cols[0] * m.advance + dx;
                 const x1 = content_pad_x + cols[1] * m.advance + dx;
                 const y0 = m.pad_y + @as(i32, @intCast(r)) * m.line_h - off_i;
-                blendMatchRect(buf, W, H, x0, y0, x1, y0 + m.line_h, 0, Wi, 0, Hi, is_active, th);
+                table_render.blendMatchRect(buf, W, H, x0, y0, x1, y0 + m.line_h, 0, Wi, 0, Hi, is_active, th);
             }
         }
     }
@@ -2042,7 +1424,7 @@ pub fn mdSpanColsForRange(line_text: []const u8, ps: md_layout.PlainSpan, m_star
 }
 
 /// Rettangolo logico (prima riga visiva toccata) di un match nel Markdown.
-pub fn mdMatchRect(dl: *const DocLayout, m: doc_search.MdMatch) ?MatchRect {
+pub fn mdMatchRect(dl: *const DocLayout, m: doc_search.MdMatch) ?doc_search.MatchRect {
     const mdv = dl.md orelse return null;
     const doc = &mdv.doc;
     if (m.unit >= doc.unit_lines.len) return null;
@@ -2116,108 +1498,11 @@ pub fn drawMdMatches(
                         const xa: i32 = @intFromFloat(@round(ln.xs[cols[0]] + dx));
                         const xb: i32 = @intFromFloat(@round(ln.xs[cols[1]] + dx));
                         const is_active = if (active_idx) |ai| ai == mi else false;
-                        blendMatchRect(buf, W, H, xa, ya, xb, yb, 0, Wi, 0, Hi, is_active, th);
+                        table_render.blendMatchRect(buf, W, H, xa, ya, xb, yb, 0, Wi, 0, Hi, is_active, th);
                     }
                 }
             }
         }
-    }
-}
-
-/// Rettangolo logico (intera cella) di un match in una tabella CSV / workbook.
-pub fn tableMatchRect(dl: *const DocLayout, m: doc_search.TableMatch) ?MatchRect {
-    const tl = &(dl.table orelse return null);
-    if (m.col >= tl.col_w.len or m.col >= tl.col_x.len) return null;
-    if (m.row >= tl.rowCount()) return null;
-    const x0 = tl.col_x[m.col];
-    const x1 = x0 + tl.col_w[m.col];
-    const y0 = pad_y + @as(i32, @intCast(m.row)) * tl.row_h;
-    return .{
-        .x0 = @floatFromInt(x0),
-        .y0 = @floatFromInt(y0),
-        .x1 = @floatFromInt(x1),
-        .y1 = @floatFromInt(y0 + tl.row_h),
-    };
-}
-
-/// Evidenzia nel viewport le sole celle di tabella con match (ricerca binaria).
-/// Gestisce anche la riga d'intestazione pinnata dentro `header_band` e le
-/// celle troncate dalla larghezza colonna; se una cella contiene più match, la
-/// dipinge una volta sola dando priorità al match attivo.
-pub fn drawTableMatches(
-    buf: []u8,
-    W: u32,
-    H: u32,
-    off_y: u32,
-    x_src: u32,
-    x_dst: u32,
-    header_band: u32,
-    tl: *const TableLayout,
-    matches: []const doc_search.TableMatch,
-    active_idx: ?usize,
-    th: *const ui_theme.Theme,
-) void {
-    if (matches.len == 0 or tl.col_w.len == 0 or tl.col_x.len == 0 or tl.row_h <= 0) return;
-    const Wi: i32 = @intCast(W);
-    const Hi: i32 = @intCast(H);
-    const off_i: i32 = @intCast(off_y);
-    const hb: i32 = @min(@as(i32, @intCast(header_band)), Hi);
-    const dx: i32 = @as(i32, @intCast(x_dst)) - @as(i32, @intCast(x_src));
-    const n_visual: i32 = @intCast(tl.rowCount());
-    const cx0: i32 = @max(@as(i32, @intCast(x_dst)), 0);
-    const cx1: i32 = Wi;
-
-    const drawRange = struct {
-        fn run(
-            b: []u8,
-            w: u32,
-            h: u32,
-            dx_i: i32,
-            clip_x0: i32,
-            clip_x1: i32,
-            clip_y0: i32,
-            clip_y1: i32,
-            scroll_y: i32,
-            t: *const TableLayout,
-            ms: []const doc_search.TableMatch,
-            act: ?usize,
-            first_row: u32,
-            last_row: u32,
-            theme: *const ui_theme.Theme,
-        ) void {
-            var mi = doc_search.firstTableMatchFromRow(ms, first_row);
-            while (mi < ms.len and ms[mi].row <= last_row) {
-                const r = ms[mi].row;
-                const c = ms[mi].col;
-                var cell_active = false;
-                while (mi < ms.len and ms[mi].row == r and ms[mi].col == c) : (mi += 1) {
-                    if (act) |ai| {
-                        if (ai == mi) cell_active = true;
-                    }
-                }
-                if (c >= t.col_w.len or c >= t.col_x.len) continue;
-                const x0 = t.col_x[c] + dx_i;
-                const x1 = x0 + t.col_w[c] - 1;
-                const y0 = pad_y + @as(i32, @intCast(r)) * t.row_h - scroll_y;
-                blendMatchRect(b, w, h, x0, y0, x1, y0 + t.row_h - 1, clip_x0, clip_x1, clip_y0, clip_y1, cell_active, theme);
-            }
-        }
-    }.run;
-
-    // 1) Corpo visibile (sotto la banda header pinnata).
-    const first_body_i: i32 = if (off_i + hb > pad_y) @divFloor(off_i + hb - pad_y, tl.row_h) else 0;
-    const last_body_i: i32 = @min(n_visual - 1, @divFloor(off_i + Hi - pad_y, tl.row_h));
-    if (last_body_i >= 0 and first_body_i <= last_body_i) {
-        const first_row: u32 = @intCast(@max(first_body_i, if (hb > 0) @as(i32, 1) else 0));
-        const last_row: u32 = @intCast(last_body_i);
-        if (first_row <= last_row) {
-            drawRange(buf, W, H, dx, cx0, cx1, hb, Hi, off_i, tl, matches, active_idx, first_row, last_row, th);
-        }
-    }
-
-    // 2) Intestazione pinnata in cima (row == 0, non scrollata verticalmente).
-    if (hb > 0) {
-        drawRange(buf, W, H, dx, cx0, cx1, 0, hb, 0, tl, matches, active_idx, 0, 0, th);
     }
 }
 
@@ -2261,13 +1546,7 @@ pub fn firstVisibleMatchIndex(dl: *const DocLayout, results: doc_search.Results,
         },
         .table => |ms| {
             const tl = &(dl.table orelse return 0);
-            if (tl.row_h <= 0) return 0;
-            const off_i: i32 = @intCast(off_y);
-            const hb: i32 = @intCast(header_band);
-            const first_row_i: i32 = if (off_i + hb > pad_y) @divFloor(off_i + hb - pad_y, tl.row_h) else 0;
-            const row_u: u32 = @intCast(@max(first_row_i, 0));
-            const idx = doc_search.firstTableMatchFromRow(ms, row_u);
-            return if (idx < ms.len) idx else 0;
+            return table_render.firstVisibleMatchIndex(tl, ms, off_y, header_band);
         },
         .pdf => return 0,
     }
@@ -2305,7 +1584,7 @@ pub fn drawPdfMatches(
             const y0: i32 = @intFromFloat(@floor(sr.y0));
             const x1: i32 = @intFromFloat(@ceil(sr.x1));
             const y1: i32 = @intFromFloat(@ceil(sr.y1));
-            blendMatchRect(buf, W, H, x0, y0, x1, y1, 0, Wi, 0, Hi, is_active, th);
+            table_render.blendMatchRect(buf, W, H, x0, y0, x1, y1, 0, Wi, 0, Hi, is_active, th);
         }
     }
 }
@@ -2415,51 +1694,6 @@ test "traduzione match Markdown: grassetto a cavallo di wrap, link e tabella" {
     const rect_cell = mdMatchRect(&dl, r_tbl.results.markdown[1]);
     try testing.expect(rect_cell != null);
     try testing.expect(rect_cell.?.y0 > rect.?.y0);
-}
-
-test "traduzione match tabella CSV: header, colonna fuori vista a destra e cella troncata" {
-    const gpa = testing.allocator;
-    var cache = glyph.RasterCache{};
-    defer cache.deinit(gpa);
-
-    var hdr = [_][]const u8{ "Col0", "Col1", "Col2", "Destra" };
-    var long_cell_buf: [200]u8 = @splat('x');
-    @memcpy(long_cell_buf[180..187], "NASCOST");
-    var r0 = [_][]const u8{ "val0", "val1", "val2", "fuori_vista" };
-    var r1 = [_][]const u8{ &long_cell_buf, "b", "c", "d" };
-    var rows = [_][][]const u8{ &r0, &r1 };
-    const csv: decoder_mod.CsvData = .{ .headers = &hdr, .rows = &rows };
-    const dec: decoder_mod.Decoded = .{ .csv = csv };
-
-    var lines: std.ArrayList([]const u8) = .empty;
-    defer lines.deinit(gpa);
-    var metrics: Metrics = undefined;
-    var dl = try layoutDoc(gpa, &cache, &dec, "dati.csv", .{ .width = 300, .pointsize = 15 }, null, &lines, &metrics);
-    defer dl.deinit();
-
-    // Match nell'ultima colonna (x0 > 300: fuori vista a destra in finestra stretta).
-    var r_right = try doc_search.searchTable(gpa, csv, "fuori_vista", 100, null);
-    defer r_right.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), r_right.results.table.len);
-    const rect_r = tableMatchRect(&dl, r_right.results.table[0]).?;
-    try testing.expect(rect_r.x0 > 0);
-    try testing.expect(rect_r.x1 > rect_r.x0);
-    try testing.expectEqual(@as(f32, @floatFromInt(pad_y + dl.table.?.row_h)), rect_r.y0);
-
-    // Match dentro una cella troncata oltre max_col_px: comunque trovato ed evidenziabile.
-    var r_trunc = try doc_search.searchTable(gpa, csv, "nascost", 100, null);
-    defer r_trunc.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), r_trunc.results.table.len);
-    const rect_t = tableMatchRect(&dl, r_trunc.results.table[0]).?;
-    try testing.expectEqual(@as(f32, @floatFromInt(pad_y + 2 * dl.table.?.row_h)), rect_t.y0);
-
-    // Match nell'intestazione (row 0) e verifica firstVisibleMatchIndex.
-    var r_hdr = try doc_search.searchTable(gpa, csv, "destra", 100, null);
-    defer r_hdr.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), r_hdr.results.table.len);
-    const rect_h = tableMatchRect(&dl, r_hdr.results.table[0]).?;
-    try testing.expectEqual(@as(f32, @floatFromInt(pad_y)), rect_h.y0);
-    try testing.expectEqual(@as(usize, 0), firstVisibleMatchIndex(&dl, r_hdr.results, 0, 0));
 }
 
 fn expectLayoutEqual(inc_dl: *const DocLayout, inc_lines: []const []const u8, full_dl: *const DocLayout, full_lines: []const []const u8, src: []const u8) !void {

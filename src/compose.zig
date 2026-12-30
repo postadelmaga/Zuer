@@ -9,6 +9,7 @@
 const std = @import("std");
 const aspect_fit = @import("aspect_fit.zig");
 const text_render = @import("text_render.zig");
+const table_render = @import("table_render.zig");
 const ui_theme = @import("ui_theme.zig");
 
 /// Numero massimo di linguette di cui teniamo i confini per l'hit-test. Fogli
@@ -246,7 +247,7 @@ pub fn drawTextSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scro
 /// Come `drawTextSelection`, ma per le tabelle ritenute (`TableLayout`): calcola
 /// la lunghezza in codepoint solo sulle righe effettivamente visibili, senza
 /// tenere in RAM la copia TAB-separata dell'intera tabella.
-pub fn drawTableSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, layout_w: u32, m: text_render.Metrics, tl: *const text_render.TableLayout, a_in: [2]i32, b_in: [2]i32, th: *const ui_theme.Theme) void {
+pub fn drawTableSelection(buf: []u8, W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scroll_x: f32, layout_w: u32, m: text_render.Metrics, tl: *const table_render.TableLayout, a_in: [2]i32, b_in: [2]i32, th: *const ui_theme.Theme) void {
     const n_u = tl.rowCount();
     if (n_u == 0 or m.advance <= 0 or m.line_h <= 0) return;
     const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x, layout_w, 0);

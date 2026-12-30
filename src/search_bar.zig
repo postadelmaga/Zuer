@@ -23,6 +23,7 @@ const ui_theme = @import("ui_theme.zig");
 const glyph = @import("glyph.zig");
 const doc_search = @import("doc_search.zig");
 const text_render = @import("text_render.zig");
+const table_render = @import("table_render.zig");
 const md_layout = @import("md_layout.zig");
 const compose = @import("compose.zig");
 const aspect_fit = @import("aspect_fit.zig");
@@ -1185,7 +1186,7 @@ pub fn handleMouse(state: *GuiAppState, event: zrame.MouseEvent) bool {
 
 /// Rettangolo logico del match attivo sul layout corrente, se risolvibile.
 /// Con `shared.mutex` acquisito.
-pub fn activeMatchRectLocked(state: *const GuiAppState) ?text_render.MatchRect {
+pub fn activeMatchRectLocked(state: *const GuiAppState) ?doc_search.MatchRect {
     const s = &state.shared.search;
     if (!s.open or !s.active_valid) return null;
     const dl = &(state.shared.text_doc orelse return null);
@@ -1202,7 +1203,8 @@ pub fn activeMatchRectLocked(state: *const GuiAppState) ?text_render.MatchRect {
         },
         .table => |ms| {
             if (s.active >= ms.len) return null;
-            return text_render.tableMatchRect(dl, ms[s.active]);
+            const tl = &(dl.table orelse return null);
+            return table_render.matchRect(tl, ms[s.active]);
         },
         .pdf => return null,
     }
