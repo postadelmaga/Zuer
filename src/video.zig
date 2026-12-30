@@ -176,7 +176,7 @@ pub fn setupVideo(vs: *VideoState, path: []const u8, gpa: std.mem.Allocator) !Vi
     // Col motore mpv l'audio è già suo (stessa apertura, stesso clock). Col
     // ripiego FFmpeg serve un `AudioPlayer` (handle libav separato + thread),
     // null se il file è muto.
-    if (!r.dec.audio_inside) {
+    if (!r.dec.hasInternalAudio()) {
         vs.audio = AudioPlayer.startPaused(path_z.ptr, gpa);
         // Audio come clock master del video: il loop lo coordina il present, non
         // l'auto-loop del thread audio (vedi campo `loop` in AudioPlayer).
@@ -222,8 +222,8 @@ pub fn detachVideo(vs: *VideoState, gpa: std.mem.Allocator) bool {
     if (comptime !@import("build_options").video) return false;
     const dec = vs.decoder orelse return false;
     var opened: ?DetachedAudio = null;
-    if (dec.audio_inside) {
-        opened = openDetachedAudio(dec.audio_url_owned orelse dec.path_owned, gpa) orelse return false;
+    if (dec.audioSource()) |asrc| {
+        opened = openDetachedAudio(asrc, gpa) orelse return false;
     }
     return installDetached(vs, opened);
 }
@@ -303,7 +303,7 @@ pub fn openVideoOnly(path: []const u8, audio_src: []const u8, start_s: f64, need
         errdefer r.dec.stopAndDestroy();
         errdefer gpa.free(r.rgba);
         var audio: ?*AudioPlayer = null;
-        if (!r.dec.audio_inside and need_audio) {
+        if (!r.dec.hasInternalAudio() and need_audio) {
             const asrc_z = try gpa.dupeSentinel(u8, audio_src, 0);
             defer gpa.free(asrc_z);
             audio = AudioPlayer.startPausedAt(asrc_z.ptr, gpa, r.dec.originSeconds());
@@ -344,7 +344,7 @@ pub fn setupStream(vs: *VideoState, video_url: []const u8, audio_url: []const u8
     vs.pos_s = r.pts_s;
     vs.playing = true;
     vs.decoder = r.dec;
-    if (!r.dec.audio_inside) {
+    if (!r.dec.hasInternalAudio()) {
         // Ripiego FFmpeg: audio dal SUO URL con `AudioPlayer`. null se non si
         // apre: video muto. Loop coordinato dal present (vedi `loop`).
         // Stessa origine dei tempi del video: sono due container, e ognuno
@@ -440,7 +440,7 @@ fn advanceEngineClock(sink: FrameSink, vs: *VideoState, dec: *VideoDecoder) bool
 pub fn advanceVideo(sink: FrameSink, vs: *VideoState, dt: f32) bool {
     const dec = vs.decoder orelse return false;
     if (comptime @import("build_options").video) {
-        if (dec.audio_inside) return advanceEngineClock(sink, vs, dec);
+        if (dec.hasInternalAudio()) return advanceEngineClock(sink, vs, dec);
     }
 
     // 1. Seek richiesto dall'input: svuota la coda del decoder e riposiziona
