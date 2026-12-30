@@ -261,7 +261,7 @@ if (( RAPIDA == 0 )); then
         skip_step "${HEAD_SHORT} hostile-check" "nessun decoder/archivio toccato"
     fi
 
-    if (( RILASCIO == 1 )) || diff_touches '^(src/(video|video_ui|video_decoder|audio_player|pitch_shift|yt_.*|ytdlp)\.zig|src/decoders/(media|player|mpv_video)\.zig|scripts/video-)'; then
+    if (( RILASCIO == 1 )) || diff_touches '^(src/(video|video_ui|video_decoder|engine_mpv|engine_ffmpeg|audio_player|pitch_shift|yt_.*|ytdlp)\.zig|src/decoders/(media|player|mpv_video)\.zig|scripts/video-)'; then
         run_step "${HEAD_SHORT} video-check" run_clean_fds scripts/video-check.sh || true
     else
         skip_step "${HEAD_SHORT} video-check" "nessun codice media/video toccato"

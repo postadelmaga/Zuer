@@ -127,9 +127,21 @@ echo "$out" | grep -E 'bench: (play|seek)' | sed 's|^|  [off.ts ffmpeg] |'
 check "ffmpeg, TS che parte da 5000 s: i frame arrivano (>= 50 in 2 s)" "awk '/bench: play/{split(\$0,a,\"frames=\"); exit !(a[2]+0 >= 50)}' <<<\"\$out\""
 check "ffmpeg, TS che parte da 5000 s: le posizioni partono da zero" "awk '/bench: seek to=/{split(\$0,a,\" pos=\"); if (a[2]+0 > 10) bad=1} END{exit bad}' <<<\"\$out\""
 check "ffmpeg, TS: dopo un seek a fine file riparte" "grep -q 'bench: seek-end .* ok=true' <<<\"\$out\""
+# cyc CAMPO SERIE FINE_PRIMI INIZIO_ULTIMI: massimo nei primi cicli, massimo negli ultimi.
+cyc() { awk -v k="$1" -v c="$2" -v lo="$3" -v hi="$4" '$0 ~ "bench: cycle [0-9]+ " && seen==c {n=$3; split($4,f,"="); split($5,t,"="); v=(k=="fds")?f[2]:t[2]; if(n<=lo && v>a) a=v; if(n>hi && v>b) b=v} /bench: cycles/{seen++} END{print a+0, b+0}' <<<"$out"; }
+
 out=$(ZUER_NO_MPV=1 run "$WORK/g30.mp4" play 1 seek-end)
 echo "$out" | grep -E 'bench: seek-end' | sed 's|^|  [g30.mp4 ffmpeg] |'
 check "ffmpeg, MP4: dopo un seek a fine file riparte" "grep -q 'bench: seek-end .* ok=true' <<<\"\$out\""
+out=$(ZUER_NO_MPV=1 run "$WORK/g30.mp4" play 1 detach wait 1)
+echo "$out" | grep -E 'bench: (detach|start|end)' | sed 's|^|  [g30.mp4 ffmpeg detach] |'
+check "ffmpeg, detach: riesce e chiude pulito" "grep -q 'bench: detach ok=true' <<<\"\$out\""
+check "ffmpeg, detach: fd e thread come all'inizio" "awk '/bench: start/{s=\$0} /bench: end/{e=\$0} END{sub(/.*start /,\"\",s); sub(/.*end /,\"\",e); exit !(s==e)}' <<<\"\$out\""
+out=$(ZUER_NO_MPV=1 run "$WORK/g30.mp4" cycles 100)
+echo "$out" | grep -E 'cycles|start|end' | sed 's|^|  [cicli ffmpeg] |'
+check "ffmpeg, cicli: fd non crescono" "read a b < <(cyc fds 0 20 80); [ \"\$b\" -le \$((a + 4)) ]"
+check "ffmpeg, cicli: thread non crescono" "read a b < <(cyc threads 0 20 80); [ \"\$b\" -le \$((a + 2)) ]"
+check "ffmpeg, cicli: fd e thread come all'inizio" "awk '/bench: start/{s=\$0} /bench: end/{e=\$0} END{sub(/.*start /,\"\",s); sub(/.*end /,\"\",e); exit !(s==e)}' <<<\"\$out\""
 
 out=$(run "$WORK/h264.mp4" cycles 100 cycles-cold 30)
 echo "$out" | grep -E 'cycles|end' | sed 's|^|  [cicli] |'
@@ -137,8 +149,6 @@ echo "$out" | grep -E 'cycles|end' | sed 's|^|  [cicli] |'
 # chiude in modo asincrono) e i thread di uno: conta la crescita lungo i 100 cicli —
 # un leak vero (≥ 1 fd o thread per ciclo) la porta a ≥ 100. Il ritorno esatto ai
 # valori di partenza lo verifica la riga di fine, dopo l'assestamento.
-# cyc CAMPO SERIE FINE_PRIMI INIZIO_ULTIMI: massimo nei primi cicli, massimo negli ultimi.
-cyc() { awk -v k="$1" -v c="$2" -v lo="$3" -v hi="$4" '$0 ~ "bench: cycle [0-9]+ " && seen==c {n=$3; split($4,f,"="); split($5,t,"="); v=(k=="fds")?f[2]:t[2]; if(n<=lo && v>a) a=v; if(n>hi && v>b) b=v} /bench: cycles/{seen++} END{print a+0, b+0}' <<<"$out"; }
 check "cicli a caldo: fd non crescono" "read a b < <(cyc fds 0 20 80); [ \"\$b\" -le \$((a + 6)) ]"
 check "cicli a caldo: thread non crescono" "read a b < <(cyc threads 0 20 80); [ \"\$b\" -le \$((a + 2)) ]"
 check "cicli a freddo: fd tornano a ogni giro" "awk '/bench: cycles-cold/{split(\$5,a,\"->\"); exit !(a[1]==a[2])}' <<<\"\$out\""
