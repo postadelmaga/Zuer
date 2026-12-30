@@ -226,36 +226,30 @@ pub fn hasStatus(yt: *const YtState) bool {
 /// `youtu.be/…`, `/shorts/…`, `/live/…`, `/embed/…` (con o senza `https://`,
 /// `www.`/`m.`/`music.`, parametri extra). null se non è un link video YouTube.
 pub fn videoIdFromUrl(url: []const u8) ?[]const u8 {
-    var s = std.mem.trim(u8, url, " \t\r\n<>");
+    var s = std.mem.trim(u8, url, " \t\r\n");
     if (std.mem.startsWith(u8, s, "https://")) {
         s = s["https://".len..];
     } else if (std.mem.startsWith(u8, s, "http://")) {
         s = s["http://".len..];
     }
-    for ([_][]const u8{ "www.", "m.", "music." }) |p| {
-        if (std.mem.startsWith(u8, s, p)) {
-            s = s[p.len..];
-            break;
-        }
+    if (std.mem.startsWith(u8, s, "www.")) {
+        s = s["www.".len..];
+    } else if (std.mem.startsWith(u8, s, "m.")) {
+        s = s["m.".len..];
+    } else if (std.mem.startsWith(u8, s, "music.")) {
+        s = s["music.".len..];
     }
-    if (std.mem.startsWith(u8, s, "youtu.be/")) {
-        return validVideoId(s["youtu.be/".len..]);
+
+    if (std.mem.startsWith(u8, s, "youtu.be/")) return validVideoId(s["youtu.be/".len..]);
+    if (!std.mem.startsWith(u8, s, "youtube.com/")) return null;
+    s = s["youtube.com/".len..];
+    for ([_][]const u8{ "shorts/", "live/", "embed/", "v/" }) |prefix| {
+        if (std.mem.startsWith(u8, s, prefix)) return validVideoId(s[prefix.len..]);
     }
-    const yt_prefix = if (std.mem.startsWith(u8, s, "youtube.com/"))
-        "youtube.com/"
-    else if (std.mem.startsWith(u8, s, "youtube-nocookie.com/"))
-        "youtube-nocookie.com/"
-    else
-        return null;
-    const path = s[yt_prefix.len..];
-    for ([_][]const u8{ "shorts/", "live/", "embed/", "v/" }) |p| {
-        if (std.mem.startsWith(u8, path, p)) return validVideoId(path[p.len..]);
-    }
-    if (std.mem.startsWith(u8, path, "watch")) {
-        const q = std.mem.indexOfScalar(u8, path, '?') orelse return null;
-        var it = std.mem.splitScalar(u8, path[q + 1 ..], '&');
-        while (it.next()) |param| {
-            if (std.mem.startsWith(u8, param, "v=")) return validVideoId(param[2..]);
+    if (std.mem.startsWith(u8, s, "watch?")) {
+        var params = std.mem.tokenizeScalar(u8, s["watch?".len..], '&');
+        while (params.next()) |kv| {
+            if (std.mem.startsWith(u8, kv, "v=")) return validVideoId(kv["v=".len..]);
         }
     }
     return null;
