@@ -1,8 +1,7 @@
-//! Compositing CPU dei frame di zuer-gui: dalla sorgente rasterizzata (testo,
-//! immagine, tabella, frame mesh/video) al buffer RGBA della finestra. Immagini in
-//! aspect-fit con zoom/pan (`composeFrame`), testo blittato 1:1 con scroll e header
-//! ancorato (`composeTextFrame`), più la selezione testo, la barra linguette e la
-//! geometria del blit condivisa (`textBlitGeom`) che tiene allineati compose,
+//! Compositing CPU dei frame di zuer-gui: dalla sorgente rasterizzata (immagine,
+//! frame mesh/video) al buffer RGBA della finestra in aspect-fit con zoom/pan
+//! (`composeFrame`), più la selezione testo, la barra linguette e la geometria
+//! del blit condivisa (`textBlitGeom`) che tiene allineati pittura per viewport,
 //! selezione e hit-test. Tutte funzioni pure su buffer + parametri: nessuno stato
 //! del viewer, così la matematica del compositing sta in un modulo solo.
 
@@ -117,70 +116,6 @@ pub fn textBlitGeom(W: u32, H: u32, src_w: u32, src_h: u32, scroll_y: f32, scrol
         .x_src = if (max_scroll_x > 0) @min(@as(u32, @intFromFloat(@max(scroll_x, 0))), max_scroll_x) else 0,
         .copy_w = @min(src_w, W),
     };
-}
-
-/// Modalità documento per i contenuti testuali: l'immagine è già rasterizzata alla
-/// larghezza della finestra, quindi si blitta 1:1 (nessun ricampionamento che
-/// sfocherebbe il testo), ancorata in alto, con scorrimento verticale. `header_h` è
-/// l'altezza (px) della banda d'intestazione da tenere ANCORATA in cima mentre il
-/// corpo scorre (header tabella); 0 = nessun ancoraggio. L'header scorre comunque in
-/// ORIZZONTALE col corpo, così le colonne restano allineate.
-pub fn composeTextFrame(
-    composited_rgba: []align(4) u8,
-    W: u32,
-    H: u32,
-    src_rgba: []const u8,
-    src_w: u32,
-    src_h: u32,
-    scroll_y: f32,
-    scroll_x: f32,
-    header_h: u32,
-    layout_w: u32,
-    center_min_w: u32,
-) void {
-    const geom = textBlitGeom(W, H, src_w, src_h, scroll_y, scroll_x, layout_w, center_min_w);
-    const off_y = geom.off_y;
-    const x_dst = geom.x_dst;
-    const x_src = geom.x_src;
-    const copy_w = geom.copy_w;
-
-    var py: u32 = 0;
-    while (py < H) : (py += 1) {
-        const idx_row = py * W * 4;
-        // Banda header ancorata: campiona la riga sorgente 1:1 (senza off_y); il
-        // corpo sotto scorre normalmente. `off_y` è già clampato a src_h - H, e
-        // l'altezza scrollabile utile resta invariata, quindi il clamp è corretto
-        // anche con l'ancoraggio (l'ultima riga dati resta raggiungibile).
-        const sy = if (py < header_h) py else py + off_y;
-
-        if (sy >= src_h or copy_w == 0) {
-            @memset(composited_rgba[idx_row .. idx_row + W * 4], 0);
-            continue;
-        }
-
-        // Clear left margin
-        if (x_dst > 0) {
-            @memset(composited_rgba[idx_row .. idx_row + x_dst * 4], 0);
-        }
-
-        // Copia + color-key a word: ogni pixel è una word u32 (byte order R,G,B,A,
-        // entrambi i buffer allineati a 4). Se RGB == la key (8,8,16) l'alpha va a
-        // 0 (resta vetro), altrimenti la word passa invariata — un confronto e una
-        // scrittura per pixel invece di 4 letture + 4 scritture byte.
-        const key_rgb: u32 = 8 | (8 << 8) | (16 << 16); // R,G,B della key; alpha ignorato
-        const dst_words: [*]u32 = @ptrCast(@alignCast(composited_rgba.ptr + idx_row + x_dst * 4));
-        const src_words: [*]const u32 = @ptrCast(@alignCast(src_rgba.ptr + (sy * src_w + x_src) * 4));
-        var px: u32 = 0;
-        while (px < copy_w) : (px += 1) {
-            const w = src_words[px];
-            dst_words[px] = if ((w & 0x00FF_FFFF) == key_rgb) (w & 0x00FF_FFFF) else w;
-        }
-
-        // Clear right margin
-        if (x_dst + copy_w < W) {
-            @memset(composited_rgba[idx_row + (x_dst + copy_w) * 4 .. idx_row + W * 4], 0);
-        }
-    }
 }
 
 /// Numero di codepoint (= colonne monospazio) in una riga UTF-8.
@@ -357,7 +292,7 @@ pub fn rotateRgba(gpa: std.mem.Allocator, src: []const u8, w: u32, h: u32, quart
 /// col tasto `v` e mantenuto fra un'immagine e l'altra nella sessione.
 /// - `checker`: scacchiera neutra (predefinita), fissa rispetto alla finestra
 ///   con quadretti costanti durante zoom, pan e rotazione;
-/// - `glass`: vetro della finestra (alpha non premoltiplicata come `composeTextFrame`);
+/// - `glass`: vetro della finestra (alpha non premoltiplicata come il testo su vetro);
 /// - `light`: bianco pieno;
 /// - `dark`: scuro neutro.
 pub const AlphaBg = enum {
@@ -531,7 +466,7 @@ const bg_dark_rgb = [3]u32{ 24, 24, 28 };
 
 /// Compone un pixel straight RGBA `(r, g, b, a)` sullo sfondo `alpha_bg` alle
 /// coordinate finestra `(dx, dy)`. In modalità `.glass` conserva lo straight
-/// alpha (convenzione di `composeTextFrame` / `chrome.stageFrame`).
+/// alpha (convenzione di `paintDocViewport` / `chrome.stageFrame`).
 inline fn compositeAlphaPixel(comptime alpha_bg: AlphaBg, dst: *[4]u8, r: u8, g: u8, b: u8, a: u8, dx: u32, dy: u32) void {
     if (alpha_bg == .glass) {
         if (a == 0) {

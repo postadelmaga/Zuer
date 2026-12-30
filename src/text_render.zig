@@ -25,7 +25,7 @@ pub const RasterCache = glyph.RasterCache;
 const pad_x: i32 = 6;
 const pad_y: i32 = 6;
 
-/// Chiave di trasparenza del compositore (`composeTextFrame` / viewport sul
+/// Chiave di trasparenza del compositore (`paintDocViewport` / viewport sul
 /// vetro): NON è un colore del tema (resta `#080810` in entrambi i temi e non va
 /// mai usata come colore di sfondo opaco).
 pub const transparency_key = Rgb.fromHex("#080810");

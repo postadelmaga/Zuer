@@ -201,7 +201,7 @@ pub const GuiAppState = struct {
         is_mesh: bool = false,
         is_text: bool = true,
         // Vero per le tabelle (csv/xls/ods...): abilita l'ancoraggio dell'header di
-        // colonna durante lo scroll verticale (vedi `composeTextFrame`).
+        // colonna durante lo scroll verticale (vedi `table_render.paintViewport`).
         is_table: bool = false,
         // Barra delle linguette dei fogli (solo workbook multi-foglio).
         tab_bar: TabBarState = .{},

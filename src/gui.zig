@@ -1832,14 +1832,9 @@ fn renderWorker(
                             };
                         }
                     }
-                } else if (state.shared.static_rgba.len >= @as(usize, state.shared.static_w) * state.shared.static_h * 4) {
-                    const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
-                    compose.composeTextFrame(composited_rgba.*, cur_w, cur_h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, header_band, state.shared.text_layout_w, state.shared.text_center_min_w);
-                    if (trace_on) tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
                 } else {
-                    // Nessuna sorgente coerente (impaginazione fallita o scartata
-                    // per cambio contenuto): frame vuoto invece di leggere oltre
-                    // la fine di `static_rgba`.
+                    // Nessun layout pronto (impaginazione fallita o scartata per
+                    // cambio contenuto): frame trasparente.
                     @memset(composited_rgba.*[0 .. @as(usize, cur_w) * cur_h * 4], 0);
                 }
                 // Listato archivio: evidenzia la riga selezionata (overlay, nessuna
