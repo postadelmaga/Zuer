@@ -12,7 +12,7 @@ verificare sulla macchina Linux di sviluppo.
 | Tema | Issue | Prova |
 |---|---|---|
 | **Prestazioni** | #81 composizione parallela | sì |
-| **Riordino** | #65 `renderWorker` · #66 motore media | vogliono GPU e audio veri |
+| **Riordino** | #65 `renderWorker` | vuole GPU e audio veri |
 | **Distribuzione** | #90 aggiornamento automatico | in parte: serve provare su Windows e macOS |
 | **Altri sistemi** | #79 scale-on-decode · #23 colori WIC · #24 colori ImageIO · #5 TUI su Windows · #67 Android | no: servono le macchine |
 | **Lungo termine** | #16 GUI sul bus di zicro | da decidere prima di riordinare ancora `renderWorker` |
@@ -22,9 +22,6 @@ Di alcune issue di riordino una parte è già nel codice:
 - **#65**: framebuffer e sequenza degli overlay sono una funzione sola
   (`ensureFramebuffer`, `drawOverlaysLocked`); resta da dividere `renderWorker` in un
   ramo per funzione;
-- **#66**: fatta (`cvp9` rimosso, disegno in `video_ui.zig`, interfaccia comune ai due
-  motori in `video_decoder.zig` / `engine_mpv.zig` / `engine_ffmpeg.zig`); da provare a
-  mano su GPU, audio e YouTube reali prima di chiuderla;
 - **#67**: il decode passa da `decoder.decode`; manca la prova su un telefono.
 
 Lavori senza issue: Android M2–M4 (Storage Access Framework, griglia di anteprime, media e
