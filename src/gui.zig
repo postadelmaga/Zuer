@@ -1059,6 +1059,1254 @@ fn emitTestStateLocked(state: *const GuiAppState, prev: *[1536]u8, prev_len: *us
     std.debug.print("{s}", .{line});
 }
 
+/// Stato che vive fra un giro e l'altro del render worker, raggruppato per uso.
+/// Ciò che vale un solo fotogramma resta locale al giro (o in una struct di giro).
+const RenderWorker = struct {
+    const anim_hidden_after: u32 = 4;
+    const wake_burst_ns: i96 = 8 * std.time.ns_per_ms;
+
+    const VideoOvlTrace = struct {
+        full: u32 = 0,
+        band: u32 = 0,
+        ns: u64 = 0,
+        acc: f32 = 0,
+    };
+
+    win: *zrame.Window,
+    state: *GuiAppState,
+    composited_rgba: *[]align(4) u8,
+
+    // --- Finestra e ciclo di vita del contenuto ---
+    last_w: u32 = 0,
+    last_h: u32 = 0,
+    last_seq: u32 = 0,
+    last_theme_mode: ui_theme.Mode,
+    last_label_alpha: f32 = 1,
+    // Taglia del framebuffer già azzerato dal loader (senza overlay): finché
+    // resta la stessa si pulisce solo il riquadro dello spinner.
+    loader_clean_w: u32 = 0,
+    loader_clean_h: u32 = 0,
+    // Taglia dell'ultimo frame intero presentato (non video/loader/dmabuf):
+    // consente di consegnare il solo rettangolo dell'etichetta durante il fade.
+    full_frame_w: u32 = 0,
+    full_frame_h: u32 = 0,
+    // Presentazioni di fila senza conferma del compositor (vedi le animazioni).
+    anim_misses: u32 = 0,
+    // Fotogramma dello spinner di caricamento (animazione a 60 Hz).
+    spin_frame: u32 = 0,
+    // PDF a schermo intero al frame precedente (per partire dalla cima all'ingresso).
+    prev_pdf_fs: bool = false,
+    // Proporzioni imposte alla finestra (`w << 32 | h`, 0 = libere).
+    win_aspect: u64 = 0,
+    // Dopo un cambio contenuto (navigazione) ripresenta per qualche frame: il
+    // frame staged viene committato dal thread finestra solo su un suo "wake", e
+    // se il primo redraw è differito (entrambi gli slot buffer occupati) resterebbe
+    // in sospeso finché un input non risveglia il loop → la mesh/immagine "appare
+    // solo dopo un click". Più present ravvicinati garantiscono il commit.
+    present_pulse: u32 = 0,
+    // Soglia anti-flash dello spinner: mostralo solo se il caricamento supera
+    // ~120 ms (i file veloci/piccoli si aprono senza far lampeggiare il loader).
+    // Sotto soglia il worker continua a mostrare il contenuto PRECEDENTE.
+    load_elapsed: f64 = 0,
+    was_loading: bool = false,
+
+    // --- Testo ---
+    last_text_w: u32 = 0,
+    pending_text_w: u32 = 0,
+    resize_quiet_s: f32 = 0,
+    last_text_zoom: f32 = 0,
+
+    // --- Video ---
+    // Tracking del ramo video per il gate "presenta solo se cambia qualcosa":
+    // dimensioni e alpha dei controlli all'ultimo present.
+    vid_pw: u32 = 0,
+    vid_ph: u32 = 0,
+    vid_prev_ctrl: f32 = -1,
+    // Video sul piano dmabuf: qui si compone solo l'overlay, trasparente sul video.
+    // `vid_prev_gpu` coglie l'ingresso/uscita (va ripresentato subito: il poster CPU
+    // coprirebbe il piano); `vid_ovl_acc` cadenza i controlli visibili a ~8 Hz.
+    vid_prev_gpu: bool = false,
+    vid_ovl_acc: f32 = 0,
+    vid_ovl_key: u64 = 0,
+    // Taglia del buffer all'ultimo present INTERO: un present della sola fascia dei
+    // controlli vale solo se il resto del buffer è ancora quello.
+    vid_full_w: u32 = 0,
+    vid_full_h: u32 = 0,
+
+    // --- Mesh ---
+    // Ultima camera renderizzata: le mesh si ri-renderizzano SOLO quando cambia
+    // (NaN iniziale ⇒ primo frame sempre reso). Senza questo il worker presenta
+    // a 60 Hz all'infinito anche a mesh ferma, contendendo il socket Wayland col
+    // thread di dispatch input → tasti (ESC) poco reattivi.
+    last_yaw: f32 = std.math.nan(f32),
+    last_pitch: f32 = std.math.nan(f32),
+    last_zoom: f32 = std.math.nan(f32),
+    // Mesh: render GPU solo quando cambia qualcosa (camera, taglia, contenuto); a
+    // camera ferma (dissolvenza dell'etichetta, spinner, present di rinforzo) si
+    // ricompone l'ultimo readback. `render` è pipelined e restituisce il frame
+    // precedente: dopo l'ultimo cambio serve UN render in più (`mesh_settle`)
+    // perché a schermo arrivi la camera finale. Col piano dmabuf si renderizza
+    // sempre, come prima (il readback lì è stantio di proposito).
+    mesh_settle: bool = false,
+    last_mesh_dmabuf: bool = false,
+
+    // --- Tempi ---
+    pacer_60: zicro.time.Pacer,
+    pacer_20: zicro.time.Pacer,
+    // Pacer dedicato al video in riproduzione: campiona il clock più fitto (120 Hz)
+    // per rilevare i confini dei frame con meno jitter → meno scatti.
+    pacer_vid: zicro.time.Pacer,
+    // Secondi trascorsi dall'ultimo giro: misurati in Zuer sull'orologio `awake`
+    // così il passaggio tra 60 Hz e risveglio anticipato su `Wake` (#92) usa
+    // sempre il tempo reale e non fa scattare le dissolvenze. Primo giro: 1/60.
+    frame_dt: f32 = 1.0 / 60.0,
+    last_tick_ns: i96,
+    // L'ultima attesa su `render_wake` è finita per una notifica (vedi fondo ciclo).
+    wake_burst: bool = false,
+
+    // --- Font (passati sempre per puntatore, mai copiati) ---
+    // Rasterizzatore monospazio (Hack) per la label del nome file in alto a destra.
+    // Creato una volta e riusato; null se l'init fallisce (label semplicemente omessa).
+    name_raster: ?glyph.Raster = null,
+    // Testo proporzionale dei pannelli a griglia (YouTube, esploratore): corpo e dettagli.
+    ui_body: ?glyph.Raster = null,
+    ui_small: ?glyph.Raster = null,
+    // Raster dedicato ai sottotitoli (corpo più grande della label nome file).
+    sub_raster: ?glyph.Raster = null,
+
+    // --- Traccia e stato di test ---
+    // ZUER_TRACE=1: stampa ogni secondo quante ricomposizioni e per quale motivo.
+    trace_on: bool,
+    // ZUER_TEST_STATE=1: emette una riga `[state]` su stderr a ogni cambio stato.
+    test_state_on: bool,
+    last_state_buf: [1536]u8 = undefined,
+    last_state_len: usize = 0,
+    tr_acc: f32 = 0,
+    tr: [8]u32 = @splat(0), // ticks, renders, size, file_changed, mesh, pulse, sc_tick, mesh_gpu
+    tr_lock_ns: u64 = 0,
+    tr_paint_ns: u64 = 0,
+    tr_present_ns: u64 = 0,
+    tr_bg_ns: u64 = 0,
+    tr_glyph_ns: u64 = 0,
+    tr_doc_frames: u32 = 0,
+    // ZUER_TRACE: ricomposizioni dell'overlay video al secondo (piene / a fascia) e
+    // tempo speso a comporle e consegnarle.
+    ovl_tr: VideoOvlTrace = .{},
+
+    // --- Follow (-f, #82) ---
+    // Limite di RAM e ultima sessione agganciata al watcher.
+    follow_max_bytes: usize,
+    follow_synced_session: u32 = 0,
+
+    fn init(win: *zrame.Window, state: *GuiAppState, composited_rgba: *[]align(4) u8) RenderWorker {
+        return .{
+            .win = win,
+            .state = state,
+            .composited_rgba = composited_rgba,
+            .last_theme_mode = state.themeMode(),
+            .pacer_60 = zicro.time.Pacer.hz(state.io, 60.0),
+            .pacer_20 = zicro.time.Pacer.hz(state.io, 20.0),
+            .pacer_vid = zicro.time.Pacer.hz(state.io, 120.0),
+            .last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds,
+            .name_raster = glyph.Raster.init(state.gpa, 13.0) catch null,
+            .ui_body = glyph.Raster.initFamily(state.gpa, 14.5, .prose) catch null,
+            .ui_small = glyph.Raster.initFamily(state.gpa, 12.5, .prose) catch null,
+            .sub_raster = if (has_video) glyph.Raster.init(state.gpa, 17.0) catch null else null,
+            .trace_on = getenv("ZUER_TRACE") != null,
+            .test_state_on = getenv("ZUER_TEST_STATE") != null,
+            .follow_max_bytes = if (state.follow) decoder_mod.maxFollowSize(state.io, state.gpa) else 0,
+        };
+    }
+
+    fn deinit(self: *RenderWorker) void {
+        if (self.sub_raster) |*r| r.deinit();
+        if (self.ui_small) |*r| r.deinit();
+        if (self.ui_body) |*r| r.deinit();
+        if (self.name_raster) |*r| r.deinit();
+    }
+
+    fn run(self: *RenderWorker) void {
+        const win = self.win;
+        const state = self.state;
+        const composited_rgba = self.composited_rgba;
+        const trace_on = self.trace_on;
+        const test_state_on = self.test_state_on;
+
+        while (!win.closed) {
+            var follow_ev: follow_mod.Event = .none;
+            defer follow_ev.deinit(state.gpa);
+            // Dimensione FISICA del content rect (non `panel_w/h`, che sono logici):
+            // su output scalati (HiDPI/frazionario) un frame logico verrebbe centrato
+            // da zrame con un bordo vuoto tutt'attorno — presentando a contentPx il
+            // contenuto riempie il vetro da bordo a bordo, 1:1 col puntatore.
+            const cpx = win.contentPx();
+            const cur_w = cpx.w;
+            const cur_h = cpx.h;
+            if (cur_w == 0 or cur_h == 0) {
+                // Clamp: alternando pacer_60/pacer_20 quello inattivo ha `last` vecchio e
+                // restituisce un dt enorme al primo tick → il fade delle barre scatterebbe.
+                self.frame_dt = @min(0.1, @as(f32, @floatCast(self.pacer_20.tick())));
+                self.last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
+                continue;
+            }
+
+            // Protocollo Wake (#92): snapshot PRIMA di acquisire il lock e leggere lo
+            // stato; i produttori notificano DOPO aver rilasciato il lock. Così una
+            // notifica arrivata in mezzo non si perde mai.
+            const wake_snap = state.render_wake.prepare();
+            state.shared.mutex.lockUncancelable(state.io);
+            const lock_t0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
+            var iter_lock_ns: u64 = 0;
+
+            // Scheda informazioni aperta: segue il contenuto (navigazione, pagina PDF).
+            if (state.shared.info and state.shared.info_card.seq != state.shared.load_seq) {
+                info_popup.build(state);
+                state.shared.file_changed = true;
+            }
+
+            updateWindowAspectLocked(state, win, &self.win_aspect);
+
+            // Traccia da quanto dura il caricamento per la soglia anti-flash.
+            const now_loading = state.shared.loading;
+            if (now_loading and !self.was_loading) self.load_elapsed = 0;
+            self.load_elapsed = if (now_loading) self.load_elapsed + self.frame_dt else 0;
+            self.was_loading = now_loading;
+            // Inattività per l'auto-hide dell'etichetta nome file (reset da input/nav).
+            state.shared.ui_idle_s += self.frame_dt;
+            print_mod.tick(&state.shared, self.frame_dt);
+            const label_alpha = labelAlpha(state.shared.ui_idle_s);
+            const label_ch = !state.shared.home.isActive() and @abs(label_alpha - self.last_label_alpha) > 0.002;
+
+            // Caricamento in corso da oltre la soglia: anima lo spinner a 60 Hz finché
+            // `applyDecoded` non azzera il flag. Sotto soglia si prosegue mostrando il
+            // contenuto precedente (niente lampeggio del loader sui file veloci).
+            if (now_loading and self.load_elapsed >= 0.12) {
+                print_mod.button.store(0, .monotonic);
+                gui_state_mod.label_rect.store(0, .monotonic);
+                gui_state_mod.trunc_badge_rect.clear();
+                gui_state_mod.pdf_hud_rect.clear();
+                // Fuori dal lock: lo spinner tocca solo il framebuffer del worker (che
+                // ne è l'unico proprietario) e `presentRgba` COPIA subito il frame nel
+                // mailbox di zrame (`chrome.stageFrame`, thread-safe) — nessuno stato
+                // condiviso in gioco, i callback input non restano bloccati.
+                //
+                // Con un overlay aperto (esploratore, ricerca YouTube) il lock invece
+                // si tiene: l'overlay va disegnato sopra lo spinner, e legge lo stato
+                // condiviso. Prima qui non si disegnava: per tutto il caricamento
+                // frecce e Invio agivano su una griglia che non si vedeva.
+                const overlay_open = state.shared.fx.isActive() or state.shared.yt.isActive();
+                if (!overlay_open) state.shared.mutex.unlock(state.io);
+                if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "loader")) {
+                    self.loader_clean_w = 0;
+                    if (overlay_open) state.shared.mutex.unlock(state.io);
+                    self.frame_dt = @min(0.1, @as(f32, @floatCast(self.pacer_20.tick())));
+                    self.last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
+                    continue;
+                }
+                const bbox_only = !overlay_open and self.loader_clean_w == cur_w and self.loader_clean_h == cur_h;
+                drawLoader(composited_rgba.*, cur_w, cur_h, self.spin_frame, bbox_only, state.uiTheme());
+                if (overlay_open) {
+                    self.loader_clean_w = 0;
+                    self.full_frame_w = 0;
+                    var ov_spin = self.spin_frame;
+                    drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &self.name_raster, &self.ui_body, &self.ui_small, &ov_spin, false, win.fullscreen, win.scaleFactor(), false);
+                    state.shared.mutex.unlock(state.io);
+                } else {
+                    self.loader_clean_w = cur_w;
+                    self.loader_clean_h = cur_h;
+                    self.full_frame_w = 0;
+                }
+                win.presentRgba(cur_w, cur_h, composited_rgba.*);
+                self.spin_frame +%= 1;
+                _ = self.pacer_60.tick();
+                self.last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
+                continue;
+            }
+
+            // Video: percorso a sé (come lo spinner). Guida la riproduzione in tempo
+            // reale (accumulo di `frame_dt`), compone il frame corrente e vi disegna
+            // sopra i controlli overlay stile YouTube, poi presenta e ricomincia.
+            // `has_video` only: the player is libav-backed, gated out when video is off.
+            const media_active = has_video and state.video.isActive();
+            if (media_active != state.media_active.load(.monotonic)) {
+                state.media_active.store(media_active, .release);
+                state.style_dirty.store(true, .release);
+                state.shared.file_changed = true; // il present sveglia `on_draw`
+            }
+            if (media_active) {
+                print_mod.button.store(0, .monotonic);
+                gui_state_mod.label_rect.store(0, .monotonic);
+                gui_state_mod.trunc_badge_rect.clear();
+                gui_state_mod.pdf_hud_rect.clear();
+                self.loader_clean_w = 0;
+                self.full_frame_w = 0;
+                const vs = &state.video;
+                if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "video")) {
+                    state.shared.mutex.unlock(state.io);
+                    self.frame_dt = @min(0.1, @as(f32, @floatCast(self.pacer_20.tick())));
+                    self.last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
+                    continue;
+                }
+                // Audio-only (mp3, wav…): nessun frame video da decodificare, il
+                // "frame" è l'oscilloscopio disegnato più sotto direttamente nel buffer
+                // finestra. `static_w/h` seguono la finestra così il fit-rect è pieno e
+                // l'hit-test dei controlli (che usa le stesse dimensioni) resta corretto.
+                if (!vs.audio_only) if (vs.decoder) |dec| {
+                    if (dec.engineLost()) nav.restartLostEngineLocked(state) else if (dec.takeStreamFailed()) |at| {
+                        if (!yt_backend.streamFailed(state, at)) nav.streamFailedLocked(state);
+                    }
+                };
+                const audio_only = vs.audio_only;
+                // Taglia di presentazione al produttore: i prossimi frame arrivano
+                // già alla dimensione del fit-rect (scalati con filtro di qualità nel
+                // decoder / da mpv), niente ricampionamento nearest nel compose.
+                if (!audio_only) {
+                    if (vs.decoder) |dec| {
+                        const tf = videomod.videoFitRect(cur_w, cur_h, state.shared.static_w, state.shared.static_h);
+                        dec.setTargetSize(tf.w, tf.h);
+                        // Video che riempie la finestra: i suoi angoli sono quelli della
+                        // finestra, da arrotondare come per ogni altro contenuto.
+                        const fills = tf.w + 1 >= cur_w and tf.h + 1 >= cur_h;
+                        dec.setCornerRadius(if (fills) win.contentCornerPx() else 0);
+                    }
+                }
+                videomod.applyPitch(vs, state.shared.audio_pitch);
+                const new_frame = if (audio_only) blk: {
+                    const nf = videomod.advanceAudio(vs, self.frame_dt);
+                    state.shared.static_w = cur_w;
+                    state.shared.static_h = cur_h;
+                    break :blk nf;
+                } else videomod.advanceVideo(.{
+                    .gpa = state.gpa,
+                    .rgba = &state.shared.static_rgba,
+                    .w = &state.shared.static_w,
+                    .h = &state.shared.static_h,
+                }, vs, self.frame_dt);
+                // Stream YouTube: qualità Auto che sale con la vista, coda a fine video.
+                yt_backend.tickStream(state, cur_h, self.frame_dt);
+                // Auto-hide: controlli visibili in pausa, durante lo scrubbing o entro
+                // 2.5 s dall'ultimo movimento del mouse; poi sfumano (fade ~8/s).
+                vs.idle_s += self.frame_dt;
+                const want: f32 = if (!vs.playing or vs.scrubbing or vs.idle_s < 2.5) 1.0 else 0.0;
+                vs.controls += (want - vs.controls) * @min(1.0, self.frame_dt * 8.0);
+                // La coda dell'esponenziale (invisibile) costerebbe un present per tick.
+                if (@abs(want - vs.controls) < 0.03) vs.controls = want;
+                // Presenta solo se è cambiato qualcosa: nuovo frame, resize, oppure
+                // l'alpha dei controlli si sta muovendo. In pausa a controlli fermi
+                // non ricomponiamo (niente 60 Hz sprecati sullo stesso fotogramma).
+                // L'overlay YouTube conta come cambiamento: digitazione/selezione
+                // arrivano via `file_changed` (consumato qui: il ramo normale non
+                // gira finché il video è attivo), lo spinner anima da sé.
+                const size_ch = (cur_w != self.vid_pw or cur_h != self.vid_ph);
+                const ctrl_ch = @abs(vs.controls - self.vid_prev_ctrl) > 0.002;
+                const yt_active = state.shared.yt.isActive();
+                const yt_anim = yt_active and (state.shared.yt.searching or state.shared.yt.opening);
+                const yt_ch = state.shared.file_changed;
+                state.shared.file_changed = false;
+                const gpu_video = !audio_only and if (vs.decoder) |d| d.gpuPresenting() else false;
+                const gpu_ch = gpu_video != self.vid_prev_gpu;
+                self.vid_ovl_acc += self.frame_dt;
+                // Si ricompone quando cambia ciò che i controlli mostrano (secondo o
+                // pixel del cursore: avanzamento, o un seek anche in pausa), al più a
+                // 8 Hz — su un video lungo il cursore si muove di rado.
+                const ovl_key: u64 = if (vs.dur_s > 0) @as(u64, @intFromFloat(@max(0, vs.pos_s))) << 32 | @as(u64, @intFromFloat(@max(0, vs.pos_s / vs.dur_s) * @as(f64, @floatFromInt(cur_w)))) else 0;
+                const ovl_tick = gpu_video and vs.controls > 0.01 and self.vid_ovl_acc >= 1.0 / 8.0 and ovl_key != self.vid_ovl_key;
+                // Temporizzatore del micro-HUD sul video (tonalità, «Copiato», ecc.):
+                // nessun ridisegno finché è fermo opaco; ridisegna solo nel fade e allo scadere.
+                var vid_hud_ch = false;
+                if (state.shared.hud_kind != .none) {
+                    state.shared.link_msg_s -= self.frame_dt;
+                    if (state.shared.link_msg_s <= 0) {
+                        gui_state_mod.clearLinkMsgLocked(state);
+                        vid_hud_ch = true;
+                    } else if (hud_mod.isFading(state.shared.link_msg_s)) {
+                        vid_hud_ch = true;
+                    }
+                }
+                const do_present = new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch or ovl_tick or vid_hud_ch;
+                const vid_clickable = state.shared.source == .file and state.shared.current_file_path.len > 0;
+                const vid_label_hover = state.shared.label_hover;
+                const only_tick = ovl_tick and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch or vid_hud_ch);
+                const band_only = only_tick and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info;
+                const only_label = label_ch and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or gpu_ch or ovl_tick or vid_hud_ch);
+                const label_only_vid = gpu_video and only_label and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info and state.shared.print.phase == .none and state.shared.hud_kind == .none;
+                var pres_dirty: ?zrame.Rect = null;
+                if (do_present) self.last_label_alpha = label_alpha;
+                var pres_w: u32 = 0;
+                var pres_h: u32 = 0;
+                const ovl_t0 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
+                if (do_present) {
+                    // Buffer STRETTO in aspect-fit: zrame lo centra nel vetro e ne arrotonda
+                    // gli angoli col solito content_radius — stesso frame di ogni altro tipo
+                    // di file (nessun percorso speciale per il video).
+                    const fr = videomod.videoFitRect(cur_w, cur_h, state.shared.static_w, state.shared.static_h);
+                    var label_only_done = false;
+                    if (label_only_vid and fr.w == self.vid_full_w and fr.h == self.vid_full_h) {
+                        if (self.name_raster) |*r| {
+                            const lname = gui_state_mod.labelName(state);
+                            if (filenameLabelRect(fr.w, fr.h, r, lname, false, false)) |lr| {
+                                // Se il frame video è basso e il riquadro dell'etichetta
+                                // invade la fascia dei controlli visibili, ridisegna il
+                                // frame intero per non cancellare un pezzo dei controlli.
+                                const ctrl_top = if (vs.controls > 0.01) fr.h -| videomod.controlsBandRows(fr.h) else fr.h;
+                                if (lr.y + lr.h <= ctrl_top) {
+                                    clearRectRgba(composited_rgba.*, fr.w, lr);
+                                    drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, lname, label_alpha, null, vid_clickable, vid_label_hover, false, false, state.uiTheme(), true);
+                                    pres_dirty = lr;
+                                    label_only_done = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!label_only_done) {
+                        if (audio_only) {
+                            // Oscilloscopio disegnato a piena finestra (fr = cur_w×cur_h):
+                            // niente static_rgba/composeFrame, si dipinge diretto nel buffer.
+                            videomod.drawOscilloscope(composited_rgba.*, fr.w, fr.h, vs);
+                        } else if (gpu_video and band_only and fr.w == self.vid_full_w and fr.h == self.vid_full_h) {
+                            const rows = videomod.controlsBandRows(fr.h);
+                            @memset(composited_rgba.*[@as(usize, fr.w) * (fr.h - rows) * 4 .. @as(usize, fr.w) * fr.h * 4], 0);
+                            pres_dirty = .{ .x = 0, .y = fr.h - rows, .w = fr.w, .h = rows };
+                        } else if (gpu_video) {
+                            // Il frame è già a schermo (subsurface dmabuf, sotto la finestra):
+                            // qui solo trasparenza, su cui vanno controlli e overlay.
+                            @memset(composited_rgba.*[0 .. @as(usize, fr.w) * fr.h * 4], 0);
+                        } else {
+                            // composeFrame copre l'intero buffer fr.w×fr.h (interno + margini
+                            // azzerati riga per riga): nessun memset preventivo.
+                            compose.composeFrame(composited_rgba.*, fr.w, fr.h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, 0, 1.0, 0.0, 0.0, null, false, .checker);
+                        }
+                        const raster: ?*glyph.Raster = if (self.name_raster) |*r| r else null;
+                        // Sottotitoli YouTube (toggle `c`): cue corrente sopra i controlli,
+                        // sotto ogni overlay. Stato letto sotto lock (siamo dentro `mutex`).
+                        if (!audio_only and state.shared.yt.subs_on) {
+                            if (yt_backend.currentSubText(state, vs.pos_s)) |sub_txt| {
+                                if (self.sub_raster) |*r| videomod.drawSubtitle(composited_rgba.*, fr.w, fr.h, r, sub_txt);
+                            }
+                        }
+                        // Fascia trasparente sotto i controlli: piano dmabuf e nessun sottotitolo
+                        // (disegnato prima, può cadere nelle righe dello scrim).
+                        videomod.drawVideoControls(composited_rgba.*, fr.w, fr.h, vs, raster, gpu_video and !state.shared.yt.subs_on);
+                        // Fuori dalla fascia dei controlli il buffer è già quello buono.
+                        if (pres_dirty == null) {
+                            if (self.name_raster) |*r| drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, gui_state_mod.labelName(state), label_alpha, null, vid_clickable, vid_label_hover, false, false, state.uiTheme(), true);
+                            self.vid_full_w = fr.w;
+                            self.vid_full_h = fr.h;
+                        }
+                        drawOverlaysLocked(state, composited_rgba.*, fr.w, fr.h, &self.name_raster, &self.ui_body, &self.ui_small, &self.spin_frame, true, win.fullscreen, win.scaleFactor(), true);
+                    }
+                    self.vid_pw = cur_w;
+                    self.vid_ph = cur_h;
+                    self.vid_prev_ctrl = vs.controls;
+                    self.vid_prev_gpu = gpu_video;
+                    self.vid_ovl_acc = 0;
+                    self.vid_ovl_key = ovl_key;
+                    pres_w = fr.w;
+                    pres_h = fr.h;
+                }
+                // Stato del pacer campionato ANCORA sotto lock (il worker lo rilegge
+                // dopo l'unlock); il catch-up post-seek conta come "busy" così il
+                // recupero prosegue a 120 Hz anche in pausa.
+                const busy = vs.playing or vs.scrubbing or vs.settle_seek or ctrl_ch or yt_anim;
+                state.shared.mutex.unlock(state.io);
+                // Present FUORI dal lock: `presentRgba` copia subito il buffer (di cui
+                // il worker è unico proprietario) nel mailbox di zrame → i callback
+                // input non aspettano la copia del frame.
+                if (do_present) win.presentRgbaRegion(pres_w, pres_h, composited_rgba.*, pres_dirty);
+                if (trace_on) {
+                    if (do_present) {
+                        if (pres_dirty != null) self.ovl_tr.band += 1 else self.ovl_tr.full += 1;
+                        self.ovl_tr.ns += @intCast(std.Io.Clock.awake.now(state.io).nanoseconds - ovl_t0);
+                    }
+                    self.ovl_tr.acc += self.frame_dt;
+                    if (self.ovl_tr.acc >= 1.0) {
+                        const n = self.ovl_tr.full + self.ovl_tr.band;
+                        std.debug.print("[trace] overlay video: piene={d} fascia={d} ms_totali={d:.1} ms_medi={d:.2}\n", .{ self.ovl_tr.full, self.ovl_tr.band, @as(f64, @floatFromInt(self.ovl_tr.ns)) / 1e6, if (n > 0) @as(f64, @floatFromInt(self.ovl_tr.ns)) / 1e6 / @as(f64, @floatFromInt(n)) else 0 });
+                        self.ovl_tr = .{};
+                    }
+                }
+                // Vsync: dopo un present in riproduzione, attendi il frame callback
+                // del compositor (zrame.waitFrame) così la fase del loop si aggancia
+                // al repaint reale — il frame appena committato viene mostrato al
+                // refresh e il successivo parte da lì. Il pacer subito dopo NON
+                // dorme oltre (fa resync senza burst) e fornisce solo il dt. Su
+                // Win32/finestra occlusa waitFrame ritorna subito o a timeout e
+                // resta il solo pacing software di prima.
+                // Anche l'audio si aggancia al vsync via waitFrame: è LUI a dare la
+                // cadenza fluida (~refresh dello schermo), il pacer sotto fornisce solo
+                // il dt. Saltarlo (com'era) lasciava l'oscilloscopio al solo pacer
+                // software → present non sincronizzati col compositor e scatti percepiti.
+                if (do_present and busy) _ = win.waitFrame(20);
+                // In riproduzione: clock a 120 Hz così, dopo il waitFrame (vsync), il
+                // pacer NON dorme oltre e fornisce solo il dt. A riposo (pausa, controlli
+                // fermi) 20 Hz. Video e audio condividono lo stesso percorso.
+                self.frame_dt = @min(0.1, @as(f32, @floatCast(if (busy) self.pacer_vid.tick() else self.pacer_20.tick())));
+                self.last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
+                continue;
+            }
+
+            var did_compose = false;
+            // Job mesh campionato sotto lock e renderizzato DOPO l'unlock (vedi ramo
+            // mesh sotto): push constants pronti + nome file copiato (il path può
+            // essere liberato da una navigazione concorrente dopo l'unlock).
+            var mesh_push: ?gpu.PushConstants = null;
+            var mesh_voxel_push: ?gpu.VoxelPush = null;
+            var mesh_vt_zoom: f32 = 1.0;
+            var mesh_name_buf: [512]u8 = undefined;
+            var mesh_name_len: usize = 0;
+            var mesh_clickable = false;
+            var mesh_label_hover = false;
+            var mesh_truncated = false;
+            var mesh_trunc_hover = false;
+            var mesh_reuse = false;
+            const cur_theme = state.themeMode();
+            const theme_changed = cur_theme != self.last_theme_mode;
+            if (theme_changed) self.last_theme_mode = cur_theme;
+            const size_changed = (cur_w != self.last_w or cur_h != self.last_h);
+            // La mesh va ridisegnata solo se la camera è cambiata (drag/zoom).
+            const mesh_moved = state.shared.is_mesh and
+                (state.shared.yaw != self.last_yaw or state.shared.pitch != self.last_pitch or state.shared.zoom != self.last_zoom);
+            const mesh_dirty = state.shared.is_mesh and (mesh_moved or size_changed or state.shared.file_changed);
+            // Lasciata la mesh (o in modalità voxel, sotto): niente render di assestamento.
+            if (!state.shared.is_mesh) self.mesh_settle = false;
+            var need_render = size_changed or state.shared.file_changed or mesh_moved or self.mesh_settle or theme_changed;
+            // Un cambio contenuto arma qualche present di rinforzo (vedi present_pulse).
+            if (state.shared.file_changed) self.present_pulse = 4;
+            if (self.present_pulse > 0) need_render = true;
+            // Spinner dell'overlay YouTube, dell'esploratore file o della barra di ricerca.
+            if (state.shared.yt.isActive() and (state.shared.yt.searching or state.shared.yt.opening)) need_render = true;
+            var text_animating = false;
+            if (state.shared.fx.isActive() and (state.shared.fx.scanning or state.shared.fx.sorting)) {
+                need_render = true;
+                text_animating = true;
+            }
+            if (state.shared.home.isActive() and state.shared.home.checking and state.shared.home.items.len == 0) {
+                need_render = true;
+                text_animating = true;
+            }
+            if (state.shared.search.open and (state.shared.search.searching or state.shared.search.pending_restart)) {
+                need_render = true;
+                text_animating = true;
+            }
+            // Temporizzatore del micro-HUD (zoom, tonalità, «Copiato», pagina PDF,
+            // avvisi): fermo opaco non ridisegna; anima solo nel fade finale (0.5 s)
+            // e poi azzera in un solo frame → zero ridisegni a riposo (#89).
+            if (state.shared.hud_kind != .none and !state.shared.page_jump_open) {
+                state.shared.link_msg_s -= self.frame_dt;
+                if (state.shared.link_msg_s <= 0) {
+                    gui_state_mod.clearLinkMsgLocked(state);
+                    need_render = true;
+                } else if (hud_mod.isFading(state.shared.link_msg_s)) {
+                    need_render = true;
+                    text_animating = true;
+                }
+            }
+            // Eventuali `Decoded` ritirati da liberare DOPO l'unlock di `shared.mutex`.
+            var retired_to_free: std.ArrayList(decoder_mod.Decoded) = .empty;
+            // Se il solo motivo del ridisegno è la dissolvenza dell'etichetta nome-file,
+            // possiamo passare il suo riquadro come dirty-rect a `presentRgbaRegion`:
+            // `stageFrameRegion` copia comunque il frame nel mailbox, ma il backend
+            // finestra ricompone e danneggia solo quel rettangolo a 60 Hz.
+            var non_label_render = need_render;
+            // Dissolvenza dell'etichetta: ridisegna (a 60 Hz) finché l'alpha cambia.
+            if (label_ch) {
+                need_render = true;
+                text_animating = true;
+            }
+            if (trace_on) {
+                self.tr[0] += 1;
+                if (size_changed) self.tr[2] += 1;
+                if (state.shared.file_changed) self.tr[3] += 1;
+                if (mesh_moved) self.tr[4] += 1;
+                if (self.present_pulse > 0) self.tr[5] += 1;
+            }
+
+            // Modalità follow (-f, #82): applica gli eventi già letti fuori dal lock
+            // dal thread dedicato (`follow_watcher`), aggiornando il layout in modo
+            // incrementale e lasciando ferma la vista se l'utente ha scorso in su.
+            //
+            // L'evento si ritira solo quando si può applicare: durante il caricamento di
+            // un altro file resta in attesa (se quello fallisce, qui si continua).
+            var follow_pin = false;
+            var follow_sync_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var follow_sync_len: usize = 0;
+            var follow_sync_sess: u32 = 0;
+            var follow_sync_shown: u64 = 0;
+            var follow_reload = false;
+            var follow_want_clear = false;
+            if (state.follow and !state.shared.loading) {
+                const path = state.shared.current_file_path;
+                // Una voce d'archivio (`log.zip#a.txt`) non cresce: seguirne il contenitore
+                // accoderebbe al testo i byte compressi.
+                const followable = state.shared.is_text and state.shared.decoded == .text and
+                    state.shared.source == .file and path.len > 0 and path.len <= follow_sync_buf.len and
+                    decoder_mod.stripFragment(path).len == path.len;
+                if (followable) {
+                    if (self.follow_synced_session == state.shared.follow_session and state.follow_watcher.hasPending()) {
+                        follow_ev = state.follow_watcher.takeEvent(state.io);
+                        const fo = applyFollowEvent(state, &follow_ev, cur_h, self.follow_max_bytes, &retired_to_free);
+                        if (fo.changed) {
+                            need_render = true;
+                            non_label_render = true;
+                            follow_pin = fo.pin_bottom;
+                        }
+                        if (fo.lost) {
+                            follow_reload = true;
+                            self.follow_synced_session = 0;
+                        }
+                    }
+                    if (self.follow_synced_session != state.shared.follow_session and state.shared.decoded == .text) {
+                        @memcpy(follow_sync_buf[0..path.len], path);
+                        follow_sync_len = path.len;
+                        follow_sync_sess = state.shared.follow_session;
+                        follow_sync_shown = state.shared.decoded.text.len;
+                        self.follow_synced_session = state.shared.follow_session;
+                    }
+                } else if (self.follow_synced_session != 0) {
+                    follow_want_clear = true;
+                    self.follow_synced_session = 0;
+                }
+            }
+
+            // I blocchi del markdown (`MdParsed`) servono finché il markdown è sullo
+            // schermo: lasciato per un'immagine o un video, si liberano subito.
+            if (state.shared.decoded != .markdown) state.md_parsed.deinit();
+            if (state.shared.is_text) {
+                // (Ri)compone il testo quando cambiano larghezza finestra, zoom o
+                // file: un solo tentativo per cambio di parametri (evita di ripetere
+                // il layout a 20 Hz se qualcosa fallisce in modo persistente).
+                // Il layout/raster pesante avviene FUORI dal lock (rasterizeText
+                // rilascia e riacquisisce `shared.mutex` col pin di `decoded`):
+                // `last_seq` va catturato PRIMA — se il contenuto cambia durante la
+                // finestra senza lock, il mismatch con load_seq rifà il raster.
+                // Il raster ora avviene in pixel FISICI (cur_w = contentPx): il corpo va
+                // moltiplicato per la scala della superficie o il testo rimpicciolirebbe
+                // sugli output HiDPI (stessa dimensione visiva di prima, ma nitida).
+                const tz = std.math.clamp(state.shared.zoom, text_zoom_min, text_zoom_max) * win.scaleFactor();
+                const must_relayout = self.last_text_w == 0 or self.last_text_zoom != tz or self.last_seq != state.shared.load_seq or theme_changed;
+                var do_relayout = must_relayout;
+                if (!must_relayout and self.last_text_w != cur_w) {
+                    if (cur_w != self.pending_text_w) {
+                        self.pending_text_w = cur_w;
+                        self.resize_quiet_s = 0;
+                    } else {
+                        self.resize_quiet_s += self.frame_dt;
+                    }
+                    const dw: u32 = if (cur_w > self.last_text_w) cur_w - self.last_text_w else self.last_text_w - cur_w;
+                    // Evita di re-impaginare il documento a ogni pixel di drag: aggiorna
+                    // subito su salti grandi (≥ 48 px) o dopo ~120 ms di quiete; nel
+                    // frattempo il frame ridisegna il layout corrente senza scatti.
+                    if (dw >= 48 or self.resize_quiet_s >= 0.12) do_relayout = true;
+                } else {
+                    self.pending_text_w = cur_w;
+                    self.resize_quiet_s = 0;
+                }
+                if (do_relayout) {
+                    const preserve_sel = theme_changed and self.last_text_w == cur_w and self.last_text_zoom == tz and self.last_seq == state.shared.load_seq;
+                    self.last_seq = state.shared.load_seq;
+                    var rast_retired = rasterizeText(state, cur_w, tz, preserve_sel);
+                    appendRetiredList(state.gpa, &retired_to_free, &rast_retired);
+                    self.last_text_w = cur_w;
+                    self.last_text_zoom = tz;
+                    self.pending_text_w = cur_w;
+                    self.resize_quiet_s = 0;
+                    need_render = true;
+                    non_label_render = true;
+                }
+                // La scrollbar flottante egui possiede l'offset di scroll: la geometria
+                // viene da viewport (finestra) e contenuto (testo rasterizzato); `tick`
+                // applica rotella/tasti smussati + fade + kinetica di `dt` e clampa. Poi
+                // rispecchiamo l'offset in scroll_y/scroll_x per compose/selezione/header.
+                // Wheel/click/motion sono instradati alla primitiva dai callback (sotto lock).
+                state.shared.sc.setViewport(.{ .x = 0, .y = 0, .w = @floatFromInt(cur_w), .h = @floatFromInt(cur_h) });
+                const sc_content_w = compose.textScrollContentW(cur_w, state.shared.static_w, state.shared.text_layout_w);
+                state.shared.sc.setContent(@floatFromInt(sc_content_w), @floatFromInt(state.shared.static_h));
+                if (follow_pin) {
+                    // tail -f: contenuto cresciuto mentre si era in fondo → resta in fondo.
+                    const max_off = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
+                    state.shared.sc.offset[1] = max_off;
+                    state.shared.sc.vel[1] = 0;
+                    need_render = true;
+                    non_label_render = true;
+                }
+                if (state.shared.search.scroll_pending and search_bar.scrollToActiveLocked(state, cur_w, cur_h)) {
+                    need_render = true;
+                    non_label_render = true;
+                }
+                // Applica l'azione post-caricamento (ancora `#sezione` o ripristino
+                // altezza di `Backspace`) SOLO quando il layout di QUESTO `load_seq`
+                // è installato (`text_doc != null` e `text_doc_seq == load_seq`): se
+                // `rasterizeText` è stato scartato per un cambio contenuto concorrente,
+                // aspetta il giro successivo in cui il layout nuovo viene installato.
+                if (state.shared.pending_post_load.stage == .committed) {
+                    const ppl = &state.shared.pending_post_load;
+                    if (ppl.load_seq != state.shared.load_seq) {
+                        ppl.clear(state.gpa);
+                    } else if (!state.shared.loading and state.shared.text_doc != null and state.shared.text_doc_seq == ppl.load_seq) {
+                        switch (ppl.action) {
+                            .none => {},
+                            .restore_scroll => |rs| {
+                                const max_y = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
+                                const max_x = @max(0.0, @as(f32, @floatFromInt(sc_content_w)) - @as(f32, @floatFromInt(cur_w)));
+                                state.shared.sc.offset[1] = std.math.clamp(rs.y, 0.0, max_y);
+                                state.shared.sc.offset[0] = std.math.clamp(rs.x, 0.0, max_x);
+                                state.shared.sc.vel = .{ 0, 0 };
+                                state.shared.sc.unprocessed = .{ 0, 0 };
+                            },
+                            .anchor => |raw_anc| {
+                                if (state.shared.text_doc) |*doc| {
+                                    if (doc.md) |*mdv| {
+                                        if (md_link.normalizeAnchorAlloc(state.gpa, raw_anc)) |norm| {
+                                            defer state.gpa.free(norm);
+                                            if (md_layout.findAnchorY(&mdv.doc, norm)) |ay| {
+                                                const max_y = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
+                                                state.shared.sc.offset[1] = std.math.clamp(@max(0.0, ay - 16.0), 0.0, max_y);
+                                                state.shared.sc.vel[1] = 0;
+                                                state.shared.sc.unprocessed[1] = 0;
+                                            } else {
+                                                gui_state_mod.setLinkMsgLocked(state, "Sezione non trovata");
+                                            }
+                                        } else |_| {}
+                                    }
+                                }
+                            },
+                        }
+                        ppl.clear(state.gpa);
+                        need_render = true;
+                        non_label_render = true;
+                    }
+                }
+                if (state.shared.sc.tick(self.frame_dt)) {
+                    need_render = true;
+                    non_label_render = true;
+                    text_animating = true;
+                    if (trace_on) self.tr[6] += 1;
+                }
+                state.shared.scroll_y = state.shared.sc.scrollY();
+                state.shared.scroll_x = state.shared.sc.scrollX();
+                if (recomputeMdHoverLocked(state, cur_w, cur_h)) {
+                    need_render = true;
+                    non_label_render = true;
+                }
+            } else {
+                if (state.shared.md_hover_link != null) state.shared.md_hover_link = null;
+                if (state.shared.pending_post_load.stage == .committed and !state.shared.loading) {
+                    state.shared.pending_post_load.clear(state.gpa);
+                }
+            }
+
+            var frame_dirty: ?zrame.Rect = null;
+            if (need_render) {
+                self.loader_clean_w = 0;
+                state.shared.file_changed = false;
+                self.last_w = cur_w;
+                self.last_h = cur_h;
+
+                if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "frame")) {
+                    self.full_frame_w = 0;
+                    state.shared.file_changed = true;
+                    state.shared.mutex.unlock(state.io);
+                    if (retired_to_free.items.len > 0) gui_state_mod.freeRetiredDecoded(state.gpa, &retired_to_free);
+                    self.frame_dt = @min(0.1, @as(f32, @floatCast(self.pacer_20.tick())));
+                    self.last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
+                    continue;
+                }
+
+                if (!non_label_render and label_ch and self.full_frame_w == cur_w and self.full_frame_h == cur_h and
+                    !self.last_mesh_dmabuf and !state.shared.fx.isActive() and !state.shared.yt.isActive() and !state.shared.home.isActive() and
+                    !state.shared.search.open and !state.shared.help and !state.shared.info and state.shared.print.phase == .none)
+                {
+                    if (self.name_raster) |*r| {
+                        frame_dirty = filenameLabelRect(cur_w, cur_h, r, gui_state_mod.labelName(state), !state.shared.is_mesh and print_mod.printable(state), state.shared.truncation_reason.len > 0);
+                    }
+                }
+
+                if (native and state.shared.is_mesh) {
+                    // Il render Vulkan (vkWaitForFences, ms per frame) NON gira più
+                    // sotto `shared.mutex`: durante un drag affamava i callback input
+                    // (ESC/tasti lenti). Qui, sotto lock, si campionano solo i push
+                    // constants (pura CPU) e il nome file; il render avviene dopo
+                    // l'unlock, serializzato con setMesh/setVoxels da `renderer_mutex`.
+                    // `hasVoxels` è coerente: `setVoxels` avviene sotto `shared.mutex`
+                    // (toggleVoxel), che qui stiamo tenendo.
+                    if (state.shared.voxel_mode and state.renderer_ready and state.renderer.hasVoxels()) {
+                        // Modalità voxel (tasto V): ray-march della griglia invece
+                        // della mesh triangolata.
+                        self.mesh_settle = false; // il voxel è sincrono: niente frame in ritardo
+                        mesh_voxel_push = gpu.buildVoxelPush(state.shared.mesh_center, state.shared.mesh_max_size / state.shared.zoom, state.shared.yaw, state.shared.pitch, cur_w, cur_h, state.shared.voxel_bbox_min, state.shared.voxel_bbox_size, state.shared.voxel_dim);
+                    } else if (!mesh_dirty and !self.mesh_settle and !self.last_mesh_dmabuf) {
+                        mesh_reuse = true;
+                    } else {
+                        mesh_push = gpu.buildPushConstants(state.shared.mesh_center, state.shared.mesh_max_size / state.shared.zoom, state.shared.yaw, state.shared.pitch, cur_w, cur_h, state.shared.mesh_material);
+                        mesh_vt_zoom = state.shared.zoom; // pilota il mip dinamico delle texture virtuali
+                        self.mesh_settle = mesh_dirty; // un render in più dopo l'ultimo cambio
+                    }
+                    const bn = gui_state_mod.labelName(state);
+                    mesh_name_len = @min(bn.len, mesh_name_buf.len);
+                    @memcpy(mesh_name_buf[0..mesh_name_len], bn[0..mesh_name_len]);
+                    mesh_clickable = state.shared.source == .file and state.shared.current_file_path.len > 0;
+                    mesh_label_hover = state.shared.label_hover;
+                    mesh_truncated = state.shared.truncation_reason.len > 0;
+                    mesh_trunc_hover = state.shared.trunc_hover;
+                    self.last_yaw = state.shared.yaw;
+                    self.last_pitch = state.shared.pitch;
+                    self.last_zoom = state.shared.zoom;
+                } else if (state.shared.is_text) {
+                    // Tabelle: àncora la banda header (top padding + riga intestazione)
+                    // in cima durante lo scroll verticale. Clampata all'altezza finestra.
+                    const header_band: u32 = if (state.shared.is_table) blk: {
+                        const m = state.shared.text_metrics;
+                        const hb = m.pad_y + m.line_h;
+                        break :blk if (hb > 0) @min(@as(u32, @intCast(hb)), cur_h) else 0;
+                    } else 0;
+                    const th = state.uiTheme();
+                    if (state.shared.text_doc) |*doc| {
+                        // Layout ritenuto: dipingi SOLO le righe visibili direttamente
+                        // nel frame (stessa geometria di selezione/hit-test). Le
+                        // tabelle hanno il loro pittore (fondo/zebra/griglia/celle +
+                        // header ancorato); documenti e markdown quello a griglia.
+                        const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
+                        if (doc.table) |*tl| {
+                            const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
+                            table_render.paintViewport(tl, doc.raster, doc.width, doc.height, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, th) catch |e| {
+                                std.debug.print("[gui] paintViewport tabella fallito: {s}\n", .{@errorName(e)});
+                            };
+                            if (trace_on) self.tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
+                        } else if (doc.md != null) {
+                            const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
+                            text_render.paintMdViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th) catch |e| {
+                                std.debug.print("[gui] paintMdViewport fallito: {s}\n", .{@errorName(e)});
+                            };
+                            if (trace_on) self.tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
+                            if (state.shared.md_hover_link) |hlink| {
+                                text_render.drawMdLinkHover(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, hlink, th);
+                            }
+                        } else {
+                            if (trace_on) {
+                                var doc_tr: text_render.PaintDocTrace = .{};
+                                text_render.paintDocViewportTraced(doc, state.shared.decoded.textSlice() orelse "", composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th, state.io, &doc_tr) catch |e| {
+                                    std.debug.print("[gui] paintDocViewport fallito: {s}\n", .{@errorName(e)});
+                                };
+                                self.tr_bg_ns += doc_tr.bg_ns;
+                                self.tr_glyph_ns += doc_tr.glyph_ns;
+                                self.tr_paint_ns += doc_tr.bg_ns + doc_tr.glyph_ns;
+                                self.tr_doc_frames += 1;
+                            } else {
+                                text_render.paintDocViewport(doc, state.shared.decoded.textSlice() orelse "", composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th) catch |e| {
+                                    std.debug.print("[gui] paintDocViewport fallito: {s}\n", .{@errorName(e)});
+                                };
+                            }
+                        }
+                    } else {
+                        // Nessun layout pronto (impaginazione fallita o scartata per
+                        // cambio contenuto): frame trasparente.
+                        @memset(composited_rgba.*[0 .. @as(usize, cur_w) * cur_h * 4], 0);
+                    }
+                    // Listato archivio: evidenzia la riga selezionata (overlay, nessuna
+                    // ri-rasterizzazione della tabella bitmap).
+                    if (state.shared.is_table and state.shared.table_sel_row >= 0) {
+                        compose.drawTableRowHighlight(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_metrics, state.shared.table_sel_row, header_band, th);
+                    }
+                    // Evidenziazione match di ricerca nel viewport (solo i visibili, O(log M + vis)).
+                    if (state.shared.search.open and state.shared.search.results.len() > 0) {
+                        if (state.shared.text_doc) |*doc| {
+                            const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
+                            const act_idx: ?usize = if (state.shared.search.active_valid) state.shared.search.active else null;
+                            switch (state.shared.search.results) {
+                                .none => {},
+                                .text => |ms| if (state.shared.decoded.textSlice()) |txt| {
+                                    text_render.drawTextMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.text_metrics, txt, doc.row_spans, ms, act_idx, th);
+                                },
+                                .markdown => |ms| if (doc.md != null) {
+                                    text_render.drawMdMatches(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, ms, act_idx, th);
+                                },
+                                .table => |ms| if (doc.table) |*tl| {
+                                    table_render.drawMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, tl, ms, act_idx, th);
+                                },
+                                .pdf => {},
+                            }
+                        }
+                    }
+                    const md_doc: ?*text_render.DocLayout = if (state.shared.text_doc) |*d| (if (d.md != null) d else null) else null;
+                    const tbl_doc: ?*const table_render.TableLayout = if (state.shared.text_doc) |*d| (if (d.table) |*tl| tl else null) else null;
+                    if (state.shared.sel_active and md_doc != null) {
+                        const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
+                        text_render.drawMdSelection(md_doc.?, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.sel_a, state.shared.sel_b, th);
+                    } else if (state.shared.sel_active and tbl_doc != null) {
+                        compose.drawTableSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_metrics, tbl_doc.?, state.shared.sel_a, state.shared.sel_b, th);
+                    } else if (state.shared.sel_active) {
+                        compose.drawTextSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w, state.shared.text_metrics, state.shared.text_lines.items, state.shared.sel_a, state.shared.sel_b, th);
+                    }
+                    // Scrollbar flottanti egui, disegnate dal Canvas straight di zicro
+                    // direttamente sul frame RGBA8 (rilettura []u8 → []u32 aliasata).
+                    const buf = composited_rgba.*;
+                    const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
+                    var sc_canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, cur_w) * cur_h], cur_w, cur_h);
+                    state.shared.sc.draw(&sc_canvas);
+                    // Barra delle linguette in fondo (workbook multi-foglio), sopra tutto.
+                    compose.blitTabBar(composited_rgba.*, cur_w, cur_h, &state.shared.tab_bar);
+                } else {
+                    // Sorgente assente (es. win_kind video ma setupVideo fallito, o
+                    // alloc immagine fallita): frame vuoto — composeFrame con 0×0
+                    // dividerebbe per zero (NaN → panic su @intFromFloat). Né pixel
+                    // meno di w×h: dopo un init del renderer fallito, fra l'errore e il
+                    // messaggio sostitutivo, `decoded` è ancora la mesh con
+                    // `is_mesh` già falso e w/h sono quelle di un documento di testo
+                    // (pixel vuoti): leggerli andrebbe fuori memoria.
+                    if (state.shared.static_w == 0 or state.shared.static_h == 0 or
+                        state.shared.static_rgba.len < @as(usize, state.shared.static_w) * state.shared.static_h * 4)
+                    {
+                        @memset(composited_rgba.*[0 .. @as(usize, cur_w) * cur_h * 4], 0);
+                    } else {
+                        // PDF a schermo intero: la pagina riempie la larghezza (`input.viewZoom`).
+                        const pdf_fs = win.fullscreen and gui_state_mod.isPdfPath(state.shared.current_file_path);
+                        // Appena entrati a schermo intero su un PDF la lettura parte dalla cima.
+                        if (pdf_fs and !self.prev_pdf_fs) state.shared.pan_y = 1e9;
+                        self.prev_pdf_fs = pdf_fs;
+                        const dims = compose.rotatedDims(state.shared.static_w, state.shared.static_h, state.shared.rotation);
+                        const vz = input.viewZoom(state.shared.zoom, pdf_fs, cur_w, cur_h, dims[0], dims[1]);
+                        // Mantieni l'immagine sempre centrata / dentro i bordi (no re-center manuale).
+                        input.clampImagePan(&state.shared.pan_x, &state.shared.pan_y, vz, cur_w, cur_h, dims[0], dims[1]);
+                        if (state.shared.search.open and state.shared.search.results == .pdf and state.shared.search.scroll_pending) {
+                            search_bar.scrollToActivePdfLocked(state, cur_w, cur_h, vz);
+                        }
+                        // Catena mip nell'orientamento nativo (nessun rebuild su rotazione o cambio sfondo).
+                        state.shared.mips.ensure(state.gpa, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.static_serial, state.shared.static_has_alpha);
+                        const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
+                        compose.composeFrame(composited_rgba.*, cur_w, cur_h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, &state.shared.mips, state.shared.static_has_alpha, state.shared.alpha_bg);
+                        if (trace_on) self.tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
+                        if (state.shared.search.open and state.shared.search.results == .pdf and state.shared.search.results.pdf.matches.len > 0) {
+                            const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(state.shared.current_file_path).pageNumber());
+                            const act_idx: ?usize = if (state.shared.search.active_valid) state.shared.search.active else null;
+                            text_render.drawPdfMatches(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, cur_page, state.shared.search.results.pdf, act_idx, state.uiTheme());
+                        }
+                    }
+                }
+
+                // Nome file in alto a destra (monospazio), sopra ogni contenuto. Nel
+                // ramo mesh (render o riuso del readback) il frame viene composto DOPO
+                // l'unlock: label e flag lì.
+                if (mesh_push == null and mesh_voxel_push == null and !mesh_reuse) {
+                    if (!state.shared.search.open) {
+                        if (self.name_raster) |*r| {
+                            const clickable = state.shared.source == .file and state.shared.current_file_path.len > 0;
+                            drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, gui_state_mod.labelName(state), label_alpha, if (print_mod.printable(state)) state.shared.print.hover else null, clickable, state.shared.label_hover, state.shared.truncation_reason.len > 0, state.shared.trunc_hover, state.uiTheme(), !state.shared.is_text);
+                        } else {
+                            print_mod.button.store(0, .monotonic);
+                            gui_state_mod.label_rect.store(0, .monotonic);
+                            gui_state_mod.trunc_badge_rect.clear();
+                        }
+                    } else {
+                        print_mod.button.store(0, .monotonic);
+                        gui_state_mod.label_rect.store(0, .monotonic);
+                        gui_state_mod.trunc_badge_rect.clear();
+                    }
+                    drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &self.name_raster, &self.ui_body, &self.ui_small, &self.spin_frame, true, win.fullscreen, win.scaleFactor(), false);
+                    did_compose = true;
+                }
+            }
+
+            // Nitidezza allo zoom profondo (#73): gestita per PDF e immagini > 4096 px
+            // (mai su coarse, animazioni o errori). Rilascia subito tornando indietro;
+            // al salire oltre soglia attende `hires_mod.debounce_s` prima di lanciare
+            // il job asincrono fuori da `shared.mutex`.
+            var hires_free_buf: []align(4) u8 = &.{};
+            var hires_launch: ?HiResReq = null;
+            var hires_debouncing = false;
+            if (!state.shared.is_text and !state.shared.is_mesh and !state.video.isActive() and
+                !state.shared.loading and !state.shared.decoded_is_coarse and !state.shared.anim_active and
+                state.shared.decoded == .image and state.shared.source == .file and
+                state.shared.static_w > 0 and state.shared.static_h > 0)
+            {
+                const sh = &state.shared;
+                const is_pdf = gui_state_mod.isPdfPath(sh.current_file_path);
+                const bw = if (sh.hires_active) sh.base_w else sh.static_w;
+                const bh = if (sh.hires_active) sh.base_h else sh.static_h;
+                const dims = compose.rotatedDims(bw, bh, sh.rotation);
+                const pdf_fs = win.fullscreen and is_pdf;
+                const vz = input.viewZoom(sh.zoom, pdf_fs, cur_w, cur_h, dims[0], dims[1]);
+                const dec = hires_mod.decideTarget(.{
+                    .is_pdf = is_pdf,
+                    .base_w = bw,
+                    .base_h = bh,
+                    .orig_w = sh.orig_w,
+                    .orig_h = sh.orig_h,
+                    .cur_w = sh.static_w,
+                    .cur_h = sh.static_h,
+                    .win_w = cur_w,
+                    .win_h = cur_h,
+                    .rotation = sh.rotation,
+                    .view_zoom = vz,
+                    .hires_active = sh.hires_active,
+                    .hires_level = sh.hires_level,
+                });
+                switch (dec) {
+                    .release_to_base => {
+                        hires_free_buf = nav.dropHiresLocked(state);
+                        sh.file_changed = true;
+                    },
+                    .keep => {
+                        sh.hires_debounce_s = 0;
+                    },
+                    .upgrade => |target_param| {
+                        if (!sh.hires_inflight and target_param != sh.hires_failed) {
+                            if (sh.zoom != sh.hires_last_zoom or sh.hires_debounce_s <= 0) {
+                                if (sh.zoom != sh.hires_last_zoom) {
+                                    sh.hires_last_zoom = sh.zoom;
+                                    sh.hires_debounce_s = hires_mod.debounce_s;
+                                    hires_debouncing = true;
+                                } else if (sh.hires_debounce_s == 0) {
+                                    sh.hires_debounce_s = hires_mod.debounce_s;
+                                    hires_debouncing = true;
+                                }
+                            } else {
+                                sh.hires_debounce_s -= self.frame_dt;
+                                if (sh.hires_debounce_s > 0) {
+                                    hires_debouncing = true;
+                                } else {
+                                    sh.hires_debounce_s = 0;
+                                    if (state.gpa.dupe(u8, sh.current_file_path)) |p_copy| {
+                                        sh.hires_gen +%= 1;
+                                        sh.hires_inflight = true;
+                                        hires_launch = .{
+                                            .path = p_copy,
+                                            .seq = sh.load_seq,
+                                            .hires_gen = sh.hires_gen,
+                                            .target_param = target_param,
+                                        };
+                                    } else |_| {}
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+
+            if (test_state_on) emitTestStateLocked(state, &self.last_state_buf, &self.last_state_len);
+            const anim_running = state.shared.anim_active and !state.shared.anim_paused;
+            const fx_need_kick = state.shared.fx.need_kick;
+            if (trace_on) iter_lock_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - lock_t0));
+            state.shared.mutex.unlock(state.io);
+            if (follow_sync_len > 0) {
+                state.follow_watcher.setTarget(state.io, state.gpa, follow_sync_buf[0..follow_sync_len], follow_sync_sess, follow_sync_shown, self.follow_max_bytes, follow_reload);
+            } else if (follow_want_clear) {
+                state.follow_watcher.clearTarget(state.io, state.gpa);
+            }
+            if (hires_free_buf.len > 0) state.gpa.free(hires_free_buf);
+            if (hires_launch) |req| spawnHiResWorker(state, req);
+            if (fx_need_kick) file_explorer.kickWorkers(state);
+            if (retired_to_free.items.len > 0) gui_state_mod.freeRetiredDecoded(state.gpa, &retired_to_free);
+
+            // Render mesh FUORI da `shared.mutex` (input reattivo durante il drag),
+            // sotto `renderer_mutex` che lo serializza con setMesh/setMeshMaterials
+            // (applyDecoded, thread loader) e setVoxels/resetFrameSync (toggleVoxel).
+            if (native and (mesh_push != null or mesh_voxel_push != null or mesh_reuse)) {
+                state.renderer_mutex.lockUncancelable(state.io);
+                // Non-null solo per un render mesh (non voxel) riuscito con la color
+                // image dmabuf-backed attiva (issue #11, opt-in ZUER_MESH_DMABUF):
+                // letto SOTTO renderer_mutex, subito dopo render(), perché è quello
+                // stesso render (via ensureTarget) a decidere se color_image è
+                // esportabile per questa size — nessun'altra fonte di scrittura corre.
+                var mesh_dmabuf: ?gpu.Renderer.DmabufInfo = null;
+                var device_lost = false;
+                const mesh_rgba: ?[]const u8 = blk: {
+                    // Difensivo: con push non-null il setMesh ha già inizializzato
+                    // il renderer; se l'init era fallita, salta il frame GPU.
+                    if (!state.renderer_ready) break :blk null;
+                    // Camera ferma: l'ultimo readback (null se non è più valido, e
+                    // allora il ramo sotto riarma un render vero).
+                    if (mesh_reuse) break :blk state.renderer.lastFrame(cur_w, cur_h);
+                    if (trace_on) self.tr[7] += 1;
+                    if (mesh_voxel_push) |*vpc| {
+                        break :blk state.renderer.renderVoxel(cur_w, cur_h, vpc) catch |e| {
+                            // Errore Vulkan transitorio: non uccidere il worker (finestra
+                            // congelata per sempre) — logga, riarma il redraw e riprova.
+                            // Device perso: il renderer va rifatto (sotto).
+                            std.debug.print("[gui] renderVoxel fallito: {s}\n", .{@errorName(e)});
+                            if (e == error.VulkanDeviceLost) device_lost = true;
+                            break :blk null;
+                        };
+                    }
+                    state.renderer.vt_zoom = mesh_vt_zoom;
+                    const r = state.renderer.render(cur_w, cur_h, &mesh_push.?) catch |e| {
+                        // Come sopra: salta il frame invece di terminare il loop.
+                        std.debug.print("[gui] render mesh fallito: {s}\n", .{@errorName(e)});
+                        if (e == error.VulkanDeviceLost) device_lost = true;
+                        break :blk null;
+                    };
+                    mesh_dmabuf = state.renderer.colorDmabuf();
+                    self.last_mesh_dmabuf = mesh_dmabuf != null;
+                    break :blk r;
+                };
+                // Device perso: geometria e texture sono andate con lui. Si distrugge
+                // il renderer e si ricarica il file corrente (la mesh si ricarica su
+                // un device nuovo, o — oltre i tentativi — mostra il messaggio di
+                // renderer non disponibile invece di una finestra congelata).
+                if (device_lost) _ = gui_state_mod.rendererLostLocked(state);
+                state.renderer_mutex.unlock(state.io);
+                if (device_lost) {
+                    state.shared.mutex.lockUncancelable(state.io);
+                    const reload = state.gpa.dupe(u8, state.shared.current_file_path) catch null;
+                    state.shared.mutex.unlock(state.io);
+                    if (reload) |p| {
+                        defer state.gpa.free(p);
+                        nav.enqueueLoad(state, p);
+                    }
+                }
+                if (mesh_rgba) |mr| {
+                    if (mesh_dmabuf) |d| {
+                        // Fast path zero-copy: color_image va presentata DIRETTAMENTE
+                        // via dmabuf (mr è deliberatamente stantio, vedi il commento
+                        // su Renderer.render — niente readback/composeFrame per lei).
+                        // L'area contenuto resta trasparente: il subsurface dmabuf
+                        // (piazzato SOTTO il parent da Zrame, vedi window_wayland.zig)
+                        // mostra la mesh, e qui sopra restano solo label/overlay.
+                        const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
+                        @memset(composited_rgba.*[0 .. @as(usize, cur_w) * cur_h * 4], 0);
+                        if (trace_on) self.tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
+                        if (!win.presentDmabuf(0, d.fd, d.width, d.height, d.stride, d.fourcc, d.modifier)) {
+                            // Il compositor ha rifiutato il piano dmabuf (modifier o
+                            // protocollo): disattiva il path dmabuf e forza il fallback
+                            // readback CPU al frame successivo.
+                            std.debug.print("[gui] presentDmabuf rifiutato dal compositor: fallback readback CPU\n", .{});
+                            state.renderer_mutex.lockUncancelable(state.io);
+                            if (state.renderer_ready) state.renderer.disableDmabuf();
+                            state.renderer_mutex.unlock(state.io);
+                            self.last_mesh_dmabuf = false;
+                            self.mesh_settle = true;
+                        }
+                    } else {
+                        // Il readback appartiene al renderer (2 slot pipelined) e il
+                        // worker è l'unico a chiamare render: lo slot resta valido
+                        // fino al prossimo render, quindi comporre fuori dal lock è sicuro.
+                        const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
+                        compose.composeFrame(composited_rgba.*, cur_w, cur_h, mr, cur_w, cur_h, 0, 1.0, 0.0, 0.0, null, false, .checker);
+                        if (trace_on) self.tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
+                    }
+                    if (self.name_raster) |*r| {
+                        drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, mesh_name_buf[0..mesh_name_len], label_alpha, null, mesh_clickable, mesh_label_hover, mesh_truncated, mesh_trunc_hover, state.uiTheme(), true);
+                    } else {
+                        print_mod.button.store(0, .monotonic);
+                        gui_state_mod.label_rect.store(0, .monotonic);
+                        gui_state_mod.trunc_badge_rect.clear();
+                    }
+                    // Overlay (esploratore file + YouTube) anche sulle mesh: qui il frame
+                    // è composto fuori dal lock, quindi lo stato va riletto sotto mutex.
+                    state.shared.mutex.lockUncancelable(state.io);
+                    const ov_t0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
+                    drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &self.name_raster, &self.ui_body, &self.ui_small, &self.spin_frame, true, win.fullscreen, win.scaleFactor(), false);
+                    const mesh_fx_kick = state.shared.fx.need_kick;
+                    if (trace_on) iter_lock_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - ov_t0));
+                    state.shared.mutex.unlock(state.io);
+                    if (mesh_fx_kick) file_explorer.kickWorkers(state);
+                    did_compose = true;
+                } else if (mesh_reuse) {
+                    // Readback non più valido: al prossimo giro un render vero (che
+                    // qui è sincrono: frame_index azzerato o target nuovo).
+                    self.mesh_settle = true;
+                } else {
+                    // Riarma il redraw così il prossimo giro riprova il render.
+                    state.shared.mutex.lockUncancelable(state.io);
+                    state.shared.file_changed = true;
+                    state.shared.mutex.unlock(state.io);
+                }
+            }
+
+            // Present FUORI dal lock: `presentRgbaRegion` copia comunque il frame nel
+            // mailbox di zrame (`stageFrameRegion`), ma segnala `frame_dirty` così il
+            // backend finestra ricompone e danneggia solo quel rettangolo (o tutto se null).
+            if (did_compose) {
+                const pres_t0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
+                win.presentRgbaRegion(cur_w, cur_h, composited_rgba.*, frame_dirty);
+                if (trace_on) self.tr_present_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pres_t0));
+                if (anim_running) {
+                    // Il worker prepara il fotogramma seguente solo dopo che questo è
+                    // passato alla finestra. Su Wayland una finestra nascosta non riceve
+                    // conferme dal compositor: dopo qualche mancanza di fila si scende a
+                    // un fotogramma al secondo, e la prima conferma riporta al passo
+                    // normale. Gli altri sistemi non danno conferme: niente attesa.
+                    if (comptime builtin.os.tag == .linux and builtin.abi != .android) {
+                        if (win.waitFrame(if (self.anim_misses < anim_hidden_after) 50 else 1000)) {
+                            self.anim_misses = 0;
+                        } else if (self.anim_misses < anim_hidden_after) {
+                            self.anim_misses += 1;
+                        }
+                    }
+                    state.anim.notePresented(state.io);
+                }
+                if (self.last_mesh_dmabuf) {
+                    self.full_frame_w = 0;
+                } else if (frame_dirty == null) {
+                    self.full_frame_w = cur_w;
+                    self.full_frame_h = cur_h;
+                }
+                if (self.present_pulse > 0) self.present_pulse -= 1;
+                self.last_label_alpha = label_alpha;
+            }
+
+            // 60 Hz mentre la mesh si muove (drag/zoom) o durante l'animazione dello
+            // scroll testo; 20 Hz a riposo (così il dispatch input resta reattivo). Il
+            // dt restituito alimenta l'animazione delle scrollbar al giro successivo.
+            // Clamp: il pacer inattivo (l'altro ramo) porta un `last` vecchio → dt enorme
+            // al primo tick dopo un cambio di ritmo; limitalo così i fade non scattano.
+            if (trace_on) {
+                if (did_compose) {
+                    self.tr[1] += 1;
+                    self.tr_lock_ns += iter_lock_ns;
+                }
+                self.tr_acc += self.frame_dt;
+                if (self.tr_acc >= 1.0) {
+                    const rn: f64 = if (self.tr[1] > 0) @floatFromInt(self.tr[1]) else 1.0;
+                    const lock_ms = if (self.tr[1] > 0) @as(f64, @floatFromInt(self.tr_lock_ns)) / 1e6 / rn else 0.0;
+                    const paint_ms = if (self.tr[1] > 0) @as(f64, @floatFromInt(self.tr_paint_ns)) / 1e6 / rn else 0.0;
+                    const present_ms = if (self.tr[1] > 0) @as(f64, @floatFromInt(self.tr_present_ns)) / 1e6 / rn else 0.0;
+                    if (self.tr_doc_frames > 0) {
+                        const dn: f64 = @floatFromInt(self.tr_doc_frames);
+                        const bg_ms = @as(f64, @floatFromInt(self.tr_bg_ns)) / 1e6 / dn;
+                        const glyph_ms = @as(f64, @floatFromInt(self.tr_glyph_ns)) / 1e6 / dn;
+                        std.debug.print("[trace] ticks={d} renders={d} lock_ms={d:.2} paint_ms={d:.2} present_ms={d:.2} bg_ms={d:.2} glyph_ms={d:.2} mesh_gpu={d} size={d} file_changed={d} pulse={d} sc_tick={d} load_seq={d} nav_gen={d} win={d}x{d} static={d}x{d} zoom={d:.2} pan={d:.0},{d:.0} scroll_y={d:.1} file={s}\n", .{ self.tr[0], self.tr[1], lock_ms, paint_ms, present_ms, bg_ms, glyph_ms, self.tr[7], self.tr[2], self.tr[3], self.tr[5], self.tr[6], state.shared.load_seq, state.nav.gen, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.zoom, state.shared.pan_x, state.shared.pan_y, state.shared.sc.offset[1], gui_state_mod.labelName(state) });
+                    } else {
+                        std.debug.print("[trace] ticks={d} renders={d} lock_ms={d:.2} paint_ms={d:.2} present_ms={d:.2} mesh_gpu={d} size={d} file_changed={d} pulse={d} sc_tick={d} load_seq={d} nav_gen={d} win={d}x{d} static={d}x{d} zoom={d:.2} pan={d:.0},{d:.0} scroll_y={d:.1} file={s}\n", .{ self.tr[0], self.tr[1], lock_ms, paint_ms, present_ms, self.tr[7], self.tr[2], self.tr[3], self.tr[5], self.tr[6], state.shared.load_seq, state.nav.gen, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.zoom, state.shared.pan_x, state.shared.pan_y, state.shared.sc.offset[1], gui_state_mod.labelName(state) });
+                    }
+                    self.tr = @splat(0);
+                    self.tr_lock_ns = 0;
+                    self.tr_paint_ns = 0;
+                    self.tr_present_ns = 0;
+                    self.tr_bg_ns = 0;
+                    self.tr_glyph_ns = 0;
+                    self.tr_doc_frames = 0;
+                    self.tr_acc = 0;
+                }
+            }
+            // Anche durante un caricamento (`now_loading`): così il contenuto appena
+            // installato dal thread di decode viene composto entro ~16 ms invece
+            // che fino a 50 ms dopo — pesa proprio sui file veloci, sotto la soglia
+            // dello spinner. A riposo su Linux dorme su `render_wake` con scadenza a
+            // 50 ms (#92): il primo input sveglia subito il worker, e se una notifica
+            // manca resta la cadenza a 20 Hz. Altrove `Wake.wait` dorme al più 4 ms,
+            // quindi resta `pacer_20`.
+            if (mesh_moved or text_animating or self.present_pulse > 0 or now_loading or anim_running or hires_debouncing) {
+                _ = self.pacer_60.tick();
+            } else if (comptime builtin.os.tag == .linux) {
+                state.render_wake.wait(wake_snap, 50 * std.time.ns_per_ms);
+                // Un mouse da 1000 Hz notifica a ogni movimento: il primo evento passa
+                // subito, i seguenti a raffica si raccolgono in un giro ogni 8 ms.
+                const notified = state.render_wake.prepare() != wake_snap;
+                const spent_ns = std.Io.Clock.awake.now(state.io).nanoseconds - self.last_tick_ns;
+                if (notified and self.wake_burst and spent_ns < wake_burst_ns) {
+                    state.io.sleep(.fromNanoseconds(wake_burst_ns - spent_ns), .awake) catch {};
+                }
+                self.wake_burst = notified;
+            } else {
+                _ = self.pacer_20.tick();
+            }
+            const now_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
+            self.frame_dt = @min(0.1, @as(f32, @floatFromInt(@max(0, now_ns - self.last_tick_ns))) / 1e9);
+            self.last_tick_ns = now_ns;
+        }
+    }
+};
+
 fn renderWorker(
     win: *zrame.Window,
     state: *GuiAppState,
@@ -1068,1196 +2316,9 @@ fn renderWorker(
     // ereditano priorità `critical`, mentre loader (`interactive`) e prefetch
     // (`background`) mantengono ciascuno la propria.
     scheduler.setThreadPriority(.critical);
-    var last_w: u32 = 0;
-    var last_h: u32 = 0;
-    var last_text_w: u32 = 0;
-    var pending_text_w: u32 = 0;
-    var resize_quiet_s: f32 = 0;
-    var last_text_zoom: f32 = 0;
-    var last_label_alpha: f32 = 1;
-    // Taglia del framebuffer già azzerato dal loader (senza overlay): finché
-    // resta la stessa si pulisce solo il riquadro dello spinner.
-    var loader_clean_w: u32 = 0;
-    var loader_clean_h: u32 = 0;
-    // Taglia dell'ultimo frame intero presentato (non video/loader/dmabuf):
-    // consente di consegnare il solo rettangolo dell'etichetta durante il fade.
-    var full_frame_w: u32 = 0;
-    var full_frame_h: u32 = 0;
-    // ZUER_TRACE=1: stampa ogni secondo quante ricomposizioni e per quale motivo.
-    const trace_on = getenv("ZUER_TRACE") != null;
-    // ZUER_TEST_STATE=1: emette una riga `[state]` su stderr a ogni cambio stato.
-    const test_state_on = getenv("ZUER_TEST_STATE") != null;
-    var last_state_buf: [1536]u8 = undefined;
-    var last_state_len: usize = 0;
-    // Presentazioni di fila senza conferma del compositor (vedi le animazioni sotto).
-    const anim_hidden_after = 4;
-    var anim_misses: u32 = 0;
-    var tr_acc: f32 = 0;
-    var tr: [8]u32 = @splat(0); // ticks, renders, size, file_changed, mesh, pulse, sc_tick, mesh_gpu
-    var tr_lock_ns: u64 = 0;
-    var tr_paint_ns: u64 = 0;
-    var tr_present_ns: u64 = 0;
-    var tr_bg_ns: u64 = 0;
-    var tr_glyph_ns: u64 = 0;
-    var tr_doc_frames: u32 = 0;
-    var last_seq: u32 = 0;
-    var last_theme_mode: ui_theme.Mode = state.themeMode();
-    // Ultima camera renderizzata: le mesh si ri-renderizzano SOLO quando cambia
-    // (NaN iniziale ⇒ primo frame sempre reso). Senza questo il worker presenta
-    // a 60 Hz all'infinito anche a mesh ferma, contendendo il socket Wayland col
-    // thread di dispatch input → tasti (ESC) poco reattivi.
-    var last_yaw: f32 = std.math.nan(f32);
-    var last_pitch: f32 = std.math.nan(f32);
-    var last_zoom: f32 = std.math.nan(f32);
-
-    var pacer_60 = zicro.time.Pacer.hz(state.io, 60.0);
-    var pacer_20 = zicro.time.Pacer.hz(state.io, 20.0);
-    // Pacer dedicato al video in riproduzione: campiona il clock più fitto (120 Hz)
-    // per rilevare i confini dei frame con meno jitter → meno scatti.
-    var pacer_vid = zicro.time.Pacer.hz(state.io, 120.0);
-    // Fotogramma dello spinner di caricamento (animazione a 60 Hz).
-    var spin_frame: u32 = 0;
-    // Tracking del ramo video per il gate "presenta solo se cambia qualcosa":
-    // dimensioni e alpha dei controlli all'ultimo present.
-    var vid_pw: u32 = 0;
-    var vid_ph: u32 = 0;
-    var vid_prev_ctrl: f32 = -1;
-    // Video sul piano dmabuf: qui si compone solo l'overlay, trasparente sul video.
-    // `vid_prev_gpu` coglie l'ingresso/uscita (va ripresentato subito: il poster CPU
-    // coprirebbe il piano); `vid_ovl_acc` cadenza i controlli visibili a ~8 Hz.
-    var vid_prev_gpu = false;
-    var vid_ovl_acc: f32 = 0;
-    // ZUER_TRACE: ricomposizioni dell'overlay video al secondo (piene / a fascia) e
-    // tempo speso a comporle e consegnarle.
-    var ovl_tr = struct { full: u32 = 0, band: u32 = 0, ns: u64 = 0, acc: f32 = 0 }{};
-    var vid_ovl_key: u64 = 0;
-    // Taglia del buffer all'ultimo present INTERO: un present della sola fascia dei
-    // controlli vale solo se il resto del buffer è ancora quello.
-    var vid_full_w: u32 = 0;
-    var vid_full_h: u32 = 0;
-    // PDF a schermo intero al frame precedente (per partire dalla cima all'ingresso).
-    var prev_pdf_fs = false;
-    // Proporzioni imposte alla finestra (`w << 32 | h`, 0 = libere).
-    var win_aspect: u64 = 0;
-    // Dopo un cambio contenuto (navigazione) ripresenta per qualche frame: il
-    // frame staged viene committato dal thread finestra solo su un suo "wake", e
-    // se il primo redraw è differito (entrambi gli slot buffer occupati) resterebbe
-    // in sospeso finché un input non risveglia il loop → la mesh/immagine "appare
-    // solo dopo un click". Più present ravvicinati garantiscono il commit.
-    var present_pulse: u32 = 0;
-    // Mesh: render GPU solo quando cambia qualcosa (camera, taglia, contenuto); a
-    // camera ferma (dissolvenza dell'etichetta, spinner, present di rinforzo) si
-    // ricompone l'ultimo readback. `render` è pipelined e restituisce il frame
-    // precedente: dopo l'ultimo cambio serve UN render in più (`mesh_settle`)
-    // perché a schermo arrivi la camera finale. Col piano dmabuf si renderizza
-    // sempre, come prima (il readback lì è stantio di proposito).
-    var mesh_settle = false;
-    var last_mesh_dmabuf = false;
-    // Soglia anti-flash dello spinner: mostralo solo se il caricamento supera
-    // ~120 ms (i file veloci/piccoli si aprono senza far lampeggiare il loader).
-    // Sotto soglia il worker continua a mostrare il contenuto PRECEDENTE.
-    var load_elapsed: f64 = 0;
-    var was_loading = false;
-
-    // Rasterizzatore monospazio (Hack) per la label del nome file in alto a destra.
-    // Creato una volta e riusato; null se l'init fallisce (label semplicemente omessa).
-    var name_raster: ?glyph.Raster = glyph.Raster.init(state.gpa, 13.0) catch null;
-    defer if (name_raster) |*r| r.deinit();
-    // Testo proporzionale dei pannelli a griglia (YouTube, esploratore): corpo e dettagli.
-    var ui_body: ?glyph.Raster = glyph.Raster.initFamily(state.gpa, 14.5, .prose) catch null;
-    defer if (ui_body) |*r| r.deinit();
-    var ui_small: ?glyph.Raster = glyph.Raster.initFamily(state.gpa, 12.5, .prose) catch null;
-    defer if (ui_small) |*r| r.deinit();
-    // Raster dedicato ai sottotitoli (corpo più grande della label nome file).
-    var sub_raster: ?glyph.Raster = if (has_video) glyph.Raster.init(state.gpa, 17.0) catch null else null;
-    defer if (sub_raster) |*r| r.deinit();
-
-    // La primitiva scrollbar `state.shared.sc` è condivisa coi callback input: qui la si usa
-    // solo entro il lock del mutex (già preso attorno alla sezione compose).
-    // Secondi trascorsi dall'ultimo giro: misurati in Zuer sull'orologio `awake`
-    // così il passaggio tra 60 Hz e risveglio anticipato su `Wake` (#92) usa
-    // sempre il tempo reale e non fa scattare le dissolvenze. Primo giro: 1/60.
-    var frame_dt: f32 = 1.0 / 60.0;
-    var last_tick_ns: i96 = std.Io.Clock.awake.now(state.io).nanoseconds;
-    // L'ultima attesa su `render_wake` è finita per una notifica (vedi fondo ciclo).
-    var wake_burst = false;
-    const wake_burst_ns: i96 = 8 * std.time.ns_per_ms;
-    // Modalità follow (-f, #82): limite di RAM e ultima sessione agganciata al watcher.
-    const follow_max_bytes: usize = if (state.follow) decoder_mod.maxFollowSize(state.io, state.gpa) else 0;
-    var follow_synced_session: u32 = 0;
-
-    while (!win.closed) {
-        var follow_ev: follow_mod.Event = .none;
-        defer follow_ev.deinit(state.gpa);
-        // Dimensione FISICA del content rect (non `panel_w/h`, che sono logici):
-        // su output scalati (HiDPI/frazionario) un frame logico verrebbe centrato
-        // da zrame con un bordo vuoto tutt'attorno — presentando a contentPx il
-        // contenuto riempie il vetro da bordo a bordo, 1:1 col puntatore.
-        const cpx = win.contentPx();
-        const cur_w = cpx.w;
-        const cur_h = cpx.h;
-        if (cur_w == 0 or cur_h == 0) {
-            // Clamp: alternando pacer_60/pacer_20 quello inattivo ha `last` vecchio e
-            // restituisce un dt enorme al primo tick → il fade delle barre scatterebbe.
-            frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
-            last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
-            continue;
-        }
-
-        // Protocollo Wake (#92): snapshot PRIMA di acquisire il lock e leggere lo
-        // stato; i produttori notificano DOPO aver rilasciato il lock. Così una
-        // notifica arrivata in mezzo non si perde mai.
-        const wake_snap = state.render_wake.prepare();
-        state.shared.mutex.lockUncancelable(state.io);
-        const lock_t0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
-        var iter_lock_ns: u64 = 0;
-
-        // Scheda informazioni aperta: segue il contenuto (navigazione, pagina PDF).
-        if (state.shared.info and state.shared.info_card.seq != state.shared.load_seq) {
-            info_popup.build(state);
-            state.shared.file_changed = true;
-        }
-
-        updateWindowAspectLocked(state, win, &win_aspect);
-
-        // Traccia da quanto dura il caricamento per la soglia anti-flash.
-        const now_loading = state.shared.loading;
-        if (now_loading and !was_loading) load_elapsed = 0;
-        load_elapsed = if (now_loading) load_elapsed + frame_dt else 0;
-        was_loading = now_loading;
-        // Inattività per l'auto-hide dell'etichetta nome file (reset da input/nav).
-        state.shared.ui_idle_s += frame_dt;
-        print_mod.tick(&state.shared, frame_dt);
-        const label_alpha = labelAlpha(state.shared.ui_idle_s);
-        const label_ch = !state.shared.home.isActive() and @abs(label_alpha - last_label_alpha) > 0.002;
-
-        // Caricamento in corso da oltre la soglia: anima lo spinner a 60 Hz finché
-        // `applyDecoded` non azzera il flag. Sotto soglia si prosegue mostrando il
-        // contenuto precedente (niente lampeggio del loader sui file veloci).
-        if (now_loading and load_elapsed >= 0.12) {
-            print_mod.button.store(0, .monotonic);
-            gui_state_mod.label_rect.store(0, .monotonic);
-            gui_state_mod.trunc_badge_rect.clear();
-            gui_state_mod.pdf_hud_rect.clear();
-            // Fuori dal lock: lo spinner tocca solo il framebuffer del worker (che
-            // ne è l'unico proprietario) e `presentRgba` COPIA subito il frame nel
-            // mailbox di zrame (`chrome.stageFrame`, thread-safe) — nessuno stato
-            // condiviso in gioco, i callback input non restano bloccati.
-            //
-            // Con un overlay aperto (esploratore, ricerca YouTube) il lock invece
-            // si tiene: l'overlay va disegnato sopra lo spinner, e legge lo stato
-            // condiviso. Prima qui non si disegnava: per tutto il caricamento
-            // frecce e Invio agivano su una griglia che non si vedeva.
-            const overlay_open = state.shared.fx.isActive() or state.shared.yt.isActive();
-            if (!overlay_open) state.shared.mutex.unlock(state.io);
-            if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "loader")) {
-                loader_clean_w = 0;
-                if (overlay_open) state.shared.mutex.unlock(state.io);
-                frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
-                last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
-                continue;
-            }
-            const bbox_only = !overlay_open and loader_clean_w == cur_w and loader_clean_h == cur_h;
-            drawLoader(composited_rgba.*, cur_w, cur_h, spin_frame, bbox_only, state.uiTheme());
-            if (overlay_open) {
-                loader_clean_w = 0;
-                full_frame_w = 0;
-                var ov_spin = spin_frame;
-                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &ov_spin, false, win.fullscreen, win.scaleFactor(), false);
-                state.shared.mutex.unlock(state.io);
-            } else {
-                loader_clean_w = cur_w;
-                loader_clean_h = cur_h;
-                full_frame_w = 0;
-            }
-            win.presentRgba(cur_w, cur_h, composited_rgba.*);
-            spin_frame +%= 1;
-            _ = pacer_60.tick();
-            last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
-            continue;
-        }
-
-        // Video: percorso a sé (come lo spinner). Guida la riproduzione in tempo
-        // reale (accumulo di `frame_dt`), compone il frame corrente e vi disegna
-        // sopra i controlli overlay stile YouTube, poi presenta e ricomincia.
-        // `has_video` only: the player is libav-backed, gated out when video is off.
-        const media_active = has_video and state.video.isActive();
-        if (media_active != state.media_active.load(.monotonic)) {
-            state.media_active.store(media_active, .release);
-            state.style_dirty.store(true, .release);
-            state.shared.file_changed = true; // il present sveglia `on_draw`
-        }
-        if (media_active) {
-            print_mod.button.store(0, .monotonic);
-            gui_state_mod.label_rect.store(0, .monotonic);
-            gui_state_mod.trunc_badge_rect.clear();
-            gui_state_mod.pdf_hud_rect.clear();
-            loader_clean_w = 0;
-            full_frame_w = 0;
-            const vs = &state.video;
-            if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "video")) {
-                state.shared.mutex.unlock(state.io);
-                frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
-                last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
-                continue;
-            }
-            // Audio-only (mp3, wav…): nessun frame video da decodificare, il
-            // "frame" è l'oscilloscopio disegnato più sotto direttamente nel buffer
-            // finestra. `static_w/h` seguono la finestra così il fit-rect è pieno e
-            // l'hit-test dei controlli (che usa le stesse dimensioni) resta corretto.
-            if (!vs.audio_only) if (vs.decoder) |dec| {
-                if (dec.engineLost()) nav.restartLostEngineLocked(state) else if (dec.takeStreamFailed()) |at| {
-                    if (!yt_backend.streamFailed(state, at)) nav.streamFailedLocked(state);
-                }
-            };
-            const audio_only = vs.audio_only;
-            // Taglia di presentazione al produttore: i prossimi frame arrivano
-            // già alla dimensione del fit-rect (scalati con filtro di qualità nel
-            // decoder / da mpv), niente ricampionamento nearest nel compose.
-            if (!audio_only) {
-                if (vs.decoder) |dec| {
-                    const tf = videomod.videoFitRect(cur_w, cur_h, state.shared.static_w, state.shared.static_h);
-                    dec.setTargetSize(tf.w, tf.h);
-                    // Video che riempie la finestra: i suoi angoli sono quelli della
-                    // finestra, da arrotondare come per ogni altro contenuto.
-                    const fills = tf.w + 1 >= cur_w and tf.h + 1 >= cur_h;
-                    dec.setCornerRadius(if (fills) win.contentCornerPx() else 0);
-                }
-            }
-            videomod.applyPitch(vs, state.shared.audio_pitch);
-            const new_frame = if (audio_only) blk: {
-                const nf = videomod.advanceAudio(vs, frame_dt);
-                state.shared.static_w = cur_w;
-                state.shared.static_h = cur_h;
-                break :blk nf;
-            } else videomod.advanceVideo(.{
-                .gpa = state.gpa,
-                .rgba = &state.shared.static_rgba,
-                .w = &state.shared.static_w,
-                .h = &state.shared.static_h,
-            }, vs, frame_dt);
-            // Stream YouTube: qualità Auto che sale con la vista, coda a fine video.
-            yt_backend.tickStream(state, cur_h, frame_dt);
-            // Auto-hide: controlli visibili in pausa, durante lo scrubbing o entro
-            // 2.5 s dall'ultimo movimento del mouse; poi sfumano (fade ~8/s).
-            vs.idle_s += frame_dt;
-            const want: f32 = if (!vs.playing or vs.scrubbing or vs.idle_s < 2.5) 1.0 else 0.0;
-            vs.controls += (want - vs.controls) * @min(1.0, frame_dt * 8.0);
-            // La coda dell'esponenziale (invisibile) costerebbe un present per tick.
-            if (@abs(want - vs.controls) < 0.03) vs.controls = want;
-            // Presenta solo se è cambiato qualcosa: nuovo frame, resize, oppure
-            // l'alpha dei controlli si sta muovendo. In pausa a controlli fermi
-            // non ricomponiamo (niente 60 Hz sprecati sullo stesso fotogramma).
-            // L'overlay YouTube conta come cambiamento: digitazione/selezione
-            // arrivano via `file_changed` (consumato qui: il ramo normale non
-            // gira finché il video è attivo), lo spinner anima da sé.
-            const size_ch = (cur_w != vid_pw or cur_h != vid_ph);
-            const ctrl_ch = @abs(vs.controls - vid_prev_ctrl) > 0.002;
-            const yt_active = state.shared.yt.isActive();
-            const yt_anim = yt_active and (state.shared.yt.searching or state.shared.yt.opening);
-            const yt_ch = state.shared.file_changed;
-            state.shared.file_changed = false;
-            const gpu_video = !audio_only and if (vs.decoder) |d| d.gpuPresenting() else false;
-            const gpu_ch = gpu_video != vid_prev_gpu;
-            vid_ovl_acc += frame_dt;
-            // Si ricompone quando cambia ciò che i controlli mostrano (secondo o
-            // pixel del cursore: avanzamento, o un seek anche in pausa), al più a
-            // 8 Hz — su un video lungo il cursore si muove di rado.
-            const ovl_key: u64 = if (vs.dur_s > 0) @as(u64, @intFromFloat(@max(0, vs.pos_s))) << 32 | @as(u64, @intFromFloat(@max(0, vs.pos_s / vs.dur_s) * @as(f64, @floatFromInt(cur_w)))) else 0;
-            const ovl_tick = gpu_video and vs.controls > 0.01 and vid_ovl_acc >= 1.0 / 8.0 and ovl_key != vid_ovl_key;
-            // Temporizzatore del micro-HUD sul video (tonalità, «Copiato», ecc.):
-            // nessun ridisegno finché è fermo opaco; ridisegna solo nel fade e allo scadere.
-            var vid_hud_ch = false;
-            if (state.shared.hud_kind != .none) {
-                state.shared.link_msg_s -= frame_dt;
-                if (state.shared.link_msg_s <= 0) {
-                    gui_state_mod.clearLinkMsgLocked(state);
-                    vid_hud_ch = true;
-                } else if (hud_mod.isFading(state.shared.link_msg_s)) {
-                    vid_hud_ch = true;
-                }
-            }
-            const do_present = new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch or ovl_tick or vid_hud_ch;
-            const vid_clickable = state.shared.source == .file and state.shared.current_file_path.len > 0;
-            const vid_label_hover = state.shared.label_hover;
-            const only_tick = ovl_tick and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch or vid_hud_ch);
-            const band_only = only_tick and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info;
-            const only_label = label_ch and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or gpu_ch or ovl_tick or vid_hud_ch);
-            const label_only_vid = gpu_video and only_label and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info and state.shared.print.phase == .none and state.shared.hud_kind == .none;
-            var pres_dirty: ?zrame.Rect = null;
-            if (do_present) last_label_alpha = label_alpha;
-            var pres_w: u32 = 0;
-            var pres_h: u32 = 0;
-            const ovl_t0 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
-            if (do_present) {
-                // Buffer STRETTO in aspect-fit: zrame lo centra nel vetro e ne arrotonda
-                // gli angoli col solito content_radius — stesso frame di ogni altro tipo
-                // di file (nessun percorso speciale per il video).
-                const fr = videomod.videoFitRect(cur_w, cur_h, state.shared.static_w, state.shared.static_h);
-                var label_only_done = false;
-                if (label_only_vid and fr.w == vid_full_w and fr.h == vid_full_h) {
-                    if (name_raster) |*r| {
-                        const lname = gui_state_mod.labelName(state);
-                        if (filenameLabelRect(fr.w, fr.h, r, lname, false, false)) |lr| {
-                            // Se il frame video è basso e il riquadro dell'etichetta
-                            // invade la fascia dei controlli visibili, ridisegna il
-                            // frame intero per non cancellare un pezzo dei controlli.
-                            const ctrl_top = if (vs.controls > 0.01) fr.h -| videomod.controlsBandRows(fr.h) else fr.h;
-                            if (lr.y + lr.h <= ctrl_top) {
-                                clearRectRgba(composited_rgba.*, fr.w, lr);
-                                drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, lname, label_alpha, null, vid_clickable, vid_label_hover, false, false, state.uiTheme(), true);
-                                pres_dirty = lr;
-                                label_only_done = true;
-                            }
-                        }
-                    }
-                }
-                if (!label_only_done) {
-                    if (audio_only) {
-                        // Oscilloscopio disegnato a piena finestra (fr = cur_w×cur_h):
-                        // niente static_rgba/composeFrame, si dipinge diretto nel buffer.
-                        videomod.drawOscilloscope(composited_rgba.*, fr.w, fr.h, vs);
-                    } else if (gpu_video and band_only and fr.w == vid_full_w and fr.h == vid_full_h) {
-                        const rows = videomod.controlsBandRows(fr.h);
-                        @memset(composited_rgba.*[@as(usize, fr.w) * (fr.h - rows) * 4 .. @as(usize, fr.w) * fr.h * 4], 0);
-                        pres_dirty = .{ .x = 0, .y = fr.h - rows, .w = fr.w, .h = rows };
-                    } else if (gpu_video) {
-                        // Il frame è già a schermo (subsurface dmabuf, sotto la finestra):
-                        // qui solo trasparenza, su cui vanno controlli e overlay.
-                        @memset(composited_rgba.*[0 .. @as(usize, fr.w) * fr.h * 4], 0);
-                    } else {
-                        // composeFrame copre l'intero buffer fr.w×fr.h (interno + margini
-                        // azzerati riga per riga): nessun memset preventivo.
-                        compose.composeFrame(composited_rgba.*, fr.w, fr.h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, 0, 1.0, 0.0, 0.0, null, false, .checker);
-                    }
-                    const raster: ?*glyph.Raster = if (name_raster) |*r| r else null;
-                    // Sottotitoli YouTube (toggle `c`): cue corrente sopra i controlli,
-                    // sotto ogni overlay. Stato letto sotto lock (siamo dentro `mutex`).
-                    if (!audio_only and state.shared.yt.subs_on) {
-                        if (yt_backend.currentSubText(state, vs.pos_s)) |sub_txt| {
-                            if (sub_raster) |*r| videomod.drawSubtitle(composited_rgba.*, fr.w, fr.h, r, sub_txt);
-                        }
-                    }
-                    // Fascia trasparente sotto i controlli: piano dmabuf e nessun sottotitolo
-                    // (disegnato prima, può cadere nelle righe dello scrim).
-                    videomod.drawVideoControls(composited_rgba.*, fr.w, fr.h, vs, raster, gpu_video and !state.shared.yt.subs_on);
-                    // Fuori dalla fascia dei controlli il buffer è già quello buono.
-                    if (pres_dirty == null) {
-                        if (name_raster) |*r| drawFilenameLabel(composited_rgba.*, fr.w, fr.h, r, gui_state_mod.labelName(state), label_alpha, null, vid_clickable, vid_label_hover, false, false, state.uiTheme(), true);
-                        vid_full_w = fr.w;
-                        vid_full_h = fr.h;
-                    }
-                    drawOverlaysLocked(state, composited_rgba.*, fr.w, fr.h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor(), true);
-                }
-                vid_pw = cur_w;
-                vid_ph = cur_h;
-                vid_prev_ctrl = vs.controls;
-                vid_prev_gpu = gpu_video;
-                vid_ovl_acc = 0;
-                vid_ovl_key = ovl_key;
-                pres_w = fr.w;
-                pres_h = fr.h;
-            }
-            // Stato del pacer campionato ANCORA sotto lock (il worker lo rilegge
-            // dopo l'unlock); il catch-up post-seek conta come "busy" così il
-            // recupero prosegue a 120 Hz anche in pausa.
-            const busy = vs.playing or vs.scrubbing or vs.settle_seek or ctrl_ch or yt_anim;
-            state.shared.mutex.unlock(state.io);
-            // Present FUORI dal lock: `presentRgba` copia subito il buffer (di cui
-            // il worker è unico proprietario) nel mailbox di zrame → i callback
-            // input non aspettano la copia del frame.
-            if (do_present) win.presentRgbaRegion(pres_w, pres_h, composited_rgba.*, pres_dirty);
-            if (trace_on) {
-                if (do_present) {
-                    if (pres_dirty != null) ovl_tr.band += 1 else ovl_tr.full += 1;
-                    ovl_tr.ns += @intCast(std.Io.Clock.awake.now(state.io).nanoseconds - ovl_t0);
-                }
-                ovl_tr.acc += frame_dt;
-                if (ovl_tr.acc >= 1.0) {
-                    const n = ovl_tr.full + ovl_tr.band;
-                    std.debug.print("[trace] overlay video: piene={d} fascia={d} ms_totali={d:.1} ms_medi={d:.2}\n", .{ ovl_tr.full, ovl_tr.band, @as(f64, @floatFromInt(ovl_tr.ns)) / 1e6, if (n > 0) @as(f64, @floatFromInt(ovl_tr.ns)) / 1e6 / @as(f64, @floatFromInt(n)) else 0 });
-                    ovl_tr = .{};
-                }
-            }
-            // Vsync: dopo un present in riproduzione, attendi il frame callback
-            // del compositor (zrame.waitFrame) così la fase del loop si aggancia
-            // al repaint reale — il frame appena committato viene mostrato al
-            // refresh e il successivo parte da lì. Il pacer subito dopo NON
-            // dorme oltre (fa resync senza burst) e fornisce solo il dt. Su
-            // Win32/finestra occlusa waitFrame ritorna subito o a timeout e
-            // resta il solo pacing software di prima.
-            // Anche l'audio si aggancia al vsync via waitFrame: è LUI a dare la
-            // cadenza fluida (~refresh dello schermo), il pacer sotto fornisce solo
-            // il dt. Saltarlo (com'era) lasciava l'oscilloscopio al solo pacer
-            // software → present non sincronizzati col compositor e scatti percepiti.
-            if (do_present and busy) _ = win.waitFrame(20);
-            // In riproduzione: clock a 120 Hz così, dopo il waitFrame (vsync), il
-            // pacer NON dorme oltre e fornisce solo il dt. A riposo (pausa, controlli
-            // fermi) 20 Hz. Video e audio condividono lo stesso percorso.
-            frame_dt = @min(0.1, @as(f32, @floatCast(if (busy) pacer_vid.tick() else pacer_20.tick())));
-            last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
-            continue;
-        }
-
-        var did_compose = false;
-        // Job mesh campionato sotto lock e renderizzato DOPO l'unlock (vedi ramo
-        // mesh sotto): push constants pronti + nome file copiato (il path può
-        // essere liberato da una navigazione concorrente dopo l'unlock).
-        var mesh_push: ?gpu.PushConstants = null;
-        var mesh_voxel_push: ?gpu.VoxelPush = null;
-        var mesh_vt_zoom: f32 = 1.0;
-        var mesh_name_buf: [512]u8 = undefined;
-        var mesh_name_len: usize = 0;
-        var mesh_clickable = false;
-        var mesh_label_hover = false;
-        var mesh_truncated = false;
-        var mesh_trunc_hover = false;
-        var mesh_reuse = false;
-        const cur_theme = state.themeMode();
-        const theme_changed = cur_theme != last_theme_mode;
-        if (theme_changed) last_theme_mode = cur_theme;
-        const size_changed = (cur_w != last_w or cur_h != last_h);
-        // La mesh va ridisegnata solo se la camera è cambiata (drag/zoom).
-        const mesh_moved = state.shared.is_mesh and
-            (state.shared.yaw != last_yaw or state.shared.pitch != last_pitch or state.shared.zoom != last_zoom);
-        const mesh_dirty = state.shared.is_mesh and (mesh_moved or size_changed or state.shared.file_changed);
-        // Lasciata la mesh (o in modalità voxel, sotto): niente render di assestamento.
-        if (!state.shared.is_mesh) mesh_settle = false;
-        var need_render = size_changed or state.shared.file_changed or mesh_moved or mesh_settle or theme_changed;
-        // Un cambio contenuto arma qualche present di rinforzo (vedi present_pulse).
-        if (state.shared.file_changed) present_pulse = 4;
-        if (present_pulse > 0) need_render = true;
-        // Spinner dell'overlay YouTube, dell'esploratore file o della barra di ricerca.
-        if (state.shared.yt.isActive() and (state.shared.yt.searching or state.shared.yt.opening)) need_render = true;
-        var text_animating = false;
-        if (state.shared.fx.isActive() and (state.shared.fx.scanning or state.shared.fx.sorting)) {
-            need_render = true;
-            text_animating = true;
-        }
-        if (state.shared.home.isActive() and state.shared.home.checking and state.shared.home.items.len == 0) {
-            need_render = true;
-            text_animating = true;
-        }
-        if (state.shared.search.open and (state.shared.search.searching or state.shared.search.pending_restart)) {
-            need_render = true;
-            text_animating = true;
-        }
-        // Temporizzatore del micro-HUD (zoom, tonalità, «Copiato», pagina PDF,
-        // avvisi): fermo opaco non ridisegna; anima solo nel fade finale (0.5 s)
-        // e poi azzera in un solo frame → zero ridisegni a riposo (#89).
-        if (state.shared.hud_kind != .none and !state.shared.page_jump_open) {
-            state.shared.link_msg_s -= frame_dt;
-            if (state.shared.link_msg_s <= 0) {
-                gui_state_mod.clearLinkMsgLocked(state);
-                need_render = true;
-            } else if (hud_mod.isFading(state.shared.link_msg_s)) {
-                need_render = true;
-                text_animating = true;
-            }
-        }
-        // Eventuali `Decoded` ritirati da liberare DOPO l'unlock di `shared.mutex`.
-        var retired_to_free: std.ArrayList(decoder_mod.Decoded) = .empty;
-        // Se il solo motivo del ridisegno è la dissolvenza dell'etichetta nome-file,
-        // possiamo passare il suo riquadro come dirty-rect a `presentRgbaRegion`:
-        // `stageFrameRegion` copia comunque il frame nel mailbox, ma il backend
-        // finestra ricompone e danneggia solo quel rettangolo a 60 Hz.
-        var non_label_render = need_render;
-        // Dissolvenza dell'etichetta: ridisegna (a 60 Hz) finché l'alpha cambia.
-        if (label_ch) {
-            need_render = true;
-            text_animating = true;
-        }
-        if (trace_on) {
-            tr[0] += 1;
-            if (size_changed) tr[2] += 1;
-            if (state.shared.file_changed) tr[3] += 1;
-            if (mesh_moved) tr[4] += 1;
-            if (present_pulse > 0) tr[5] += 1;
-        }
-
-        // Modalità follow (-f, #82): applica gli eventi già letti fuori dal lock
-        // dal thread dedicato (`follow_watcher`), aggiornando il layout in modo
-        // incrementale e lasciando ferma la vista se l'utente ha scorso in su.
-        //
-        // L'evento si ritira solo quando si può applicare: durante il caricamento di
-        // un altro file resta in attesa (se quello fallisce, qui si continua).
-        var follow_pin = false;
-        var follow_sync_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var follow_sync_len: usize = 0;
-        var follow_sync_sess: u32 = 0;
-        var follow_sync_shown: u64 = 0;
-        var follow_reload = false;
-        var follow_want_clear = false;
-        if (state.follow and !state.shared.loading) {
-            const path = state.shared.current_file_path;
-            // Una voce d'archivio (`log.zip#a.txt`) non cresce: seguirne il contenitore
-            // accoderebbe al testo i byte compressi.
-            const followable = state.shared.is_text and state.shared.decoded == .text and
-                state.shared.source == .file and path.len > 0 and path.len <= follow_sync_buf.len and
-                decoder_mod.stripFragment(path).len == path.len;
-            if (followable) {
-                if (follow_synced_session == state.shared.follow_session and state.follow_watcher.hasPending()) {
-                    follow_ev = state.follow_watcher.takeEvent(state.io);
-                    const fo = applyFollowEvent(state, &follow_ev, cur_h, follow_max_bytes, &retired_to_free);
-                    if (fo.changed) {
-                        need_render = true;
-                        non_label_render = true;
-                        follow_pin = fo.pin_bottom;
-                    }
-                    if (fo.lost) {
-                        follow_reload = true;
-                        follow_synced_session = 0;
-                    }
-                }
-                if (follow_synced_session != state.shared.follow_session and state.shared.decoded == .text) {
-                    @memcpy(follow_sync_buf[0..path.len], path);
-                    follow_sync_len = path.len;
-                    follow_sync_sess = state.shared.follow_session;
-                    follow_sync_shown = state.shared.decoded.text.len;
-                    follow_synced_session = state.shared.follow_session;
-                }
-            } else if (follow_synced_session != 0) {
-                follow_want_clear = true;
-                follow_synced_session = 0;
-            }
-        }
-
-        // I blocchi del markdown (`MdParsed`) servono finché il markdown è sullo
-        // schermo: lasciato per un'immagine o un video, si liberano subito.
-        if (state.shared.decoded != .markdown) state.md_parsed.deinit();
-        if (state.shared.is_text) {
-            // (Ri)compone il testo quando cambiano larghezza finestra, zoom o
-            // file: un solo tentativo per cambio di parametri (evita di ripetere
-            // il layout a 20 Hz se qualcosa fallisce in modo persistente).
-            // Il layout/raster pesante avviene FUORI dal lock (rasterizeText
-            // rilascia e riacquisisce `shared.mutex` col pin di `decoded`):
-            // `last_seq` va catturato PRIMA — se il contenuto cambia durante la
-            // finestra senza lock, il mismatch con load_seq rifà il raster.
-            // Il raster ora avviene in pixel FISICI (cur_w = contentPx): il corpo va
-            // moltiplicato per la scala della superficie o il testo rimpicciolirebbe
-            // sugli output HiDPI (stessa dimensione visiva di prima, ma nitida).
-            const tz = std.math.clamp(state.shared.zoom, text_zoom_min, text_zoom_max) * win.scaleFactor();
-            const must_relayout = last_text_w == 0 or last_text_zoom != tz or last_seq != state.shared.load_seq or theme_changed;
-            var do_relayout = must_relayout;
-            if (!must_relayout and last_text_w != cur_w) {
-                if (cur_w != pending_text_w) {
-                    pending_text_w = cur_w;
-                    resize_quiet_s = 0;
-                } else {
-                    resize_quiet_s += frame_dt;
-                }
-                const dw: u32 = if (cur_w > last_text_w) cur_w - last_text_w else last_text_w - cur_w;
-                // Evita di re-impaginare il documento a ogni pixel di drag: aggiorna
-                // subito su salti grandi (≥ 48 px) o dopo ~120 ms di quiete; nel
-                // frattempo il frame ridisegna il layout corrente senza scatti.
-                if (dw >= 48 or resize_quiet_s >= 0.12) do_relayout = true;
-            } else {
-                pending_text_w = cur_w;
-                resize_quiet_s = 0;
-            }
-            if (do_relayout) {
-                const preserve_sel = theme_changed and last_text_w == cur_w and last_text_zoom == tz and last_seq == state.shared.load_seq;
-                last_seq = state.shared.load_seq;
-                var rast_retired = rasterizeText(state, cur_w, tz, preserve_sel);
-                appendRetiredList(state.gpa, &retired_to_free, &rast_retired);
-                last_text_w = cur_w;
-                last_text_zoom = tz;
-                pending_text_w = cur_w;
-                resize_quiet_s = 0;
-                need_render = true;
-                non_label_render = true;
-            }
-            // La scrollbar flottante egui possiede l'offset di scroll: la geometria
-            // viene da viewport (finestra) e contenuto (testo rasterizzato); `tick`
-            // applica rotella/tasti smussati + fade + kinetica di `dt` e clampa. Poi
-            // rispecchiamo l'offset in scroll_y/scroll_x per compose/selezione/header.
-            // Wheel/click/motion sono instradati alla primitiva dai callback (sotto lock).
-            state.shared.sc.setViewport(.{ .x = 0, .y = 0, .w = @floatFromInt(cur_w), .h = @floatFromInt(cur_h) });
-            const sc_content_w = compose.textScrollContentW(cur_w, state.shared.static_w, state.shared.text_layout_w);
-            state.shared.sc.setContent(@floatFromInt(sc_content_w), @floatFromInt(state.shared.static_h));
-            if (follow_pin) {
-                // tail -f: contenuto cresciuto mentre si era in fondo → resta in fondo.
-                const max_off = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
-                state.shared.sc.offset[1] = max_off;
-                state.shared.sc.vel[1] = 0;
-                need_render = true;
-                non_label_render = true;
-            }
-            if (state.shared.search.scroll_pending and search_bar.scrollToActiveLocked(state, cur_w, cur_h)) {
-                need_render = true;
-                non_label_render = true;
-            }
-            // Applica l'azione post-caricamento (ancora `#sezione` o ripristino
-            // altezza di `Backspace`) SOLO quando il layout di QUESTO `load_seq`
-            // è installato (`text_doc != null` e `text_doc_seq == load_seq`): se
-            // `rasterizeText` è stato scartato per un cambio contenuto concorrente,
-            // aspetta il giro successivo in cui il layout nuovo viene installato.
-            if (state.shared.pending_post_load.stage == .committed) {
-                const ppl = &state.shared.pending_post_load;
-                if (ppl.load_seq != state.shared.load_seq) {
-                    ppl.clear(state.gpa);
-                } else if (!state.shared.loading and state.shared.text_doc != null and state.shared.text_doc_seq == ppl.load_seq) {
-                    switch (ppl.action) {
-                        .none => {},
-                        .restore_scroll => |rs| {
-                            const max_y = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
-                            const max_x = @max(0.0, @as(f32, @floatFromInt(sc_content_w)) - @as(f32, @floatFromInt(cur_w)));
-                            state.shared.sc.offset[1] = std.math.clamp(rs.y, 0.0, max_y);
-                            state.shared.sc.offset[0] = std.math.clamp(rs.x, 0.0, max_x);
-                            state.shared.sc.vel = .{ 0, 0 };
-                            state.shared.sc.unprocessed = .{ 0, 0 };
-                        },
-                        .anchor => |raw_anc| {
-                            if (state.shared.text_doc) |*doc| {
-                                if (doc.md) |*mdv| {
-                                    if (md_link.normalizeAnchorAlloc(state.gpa, raw_anc)) |norm| {
-                                        defer state.gpa.free(norm);
-                                        if (md_layout.findAnchorY(&mdv.doc, norm)) |ay| {
-                                            const max_y = @max(0.0, @as(f32, @floatFromInt(state.shared.static_h)) - @as(f32, @floatFromInt(cur_h)));
-                                            state.shared.sc.offset[1] = std.math.clamp(@max(0.0, ay - 16.0), 0.0, max_y);
-                                            state.shared.sc.vel[1] = 0;
-                                            state.shared.sc.unprocessed[1] = 0;
-                                        } else {
-                                            gui_state_mod.setLinkMsgLocked(state, "Sezione non trovata");
-                                        }
-                                    } else |_| {}
-                                }
-                            }
-                        },
-                    }
-                    ppl.clear(state.gpa);
-                    need_render = true;
-                    non_label_render = true;
-                }
-            }
-            if (state.shared.sc.tick(frame_dt)) {
-                need_render = true;
-                non_label_render = true;
-                text_animating = true;
-                if (trace_on) tr[6] += 1;
-            }
-            state.shared.scroll_y = state.shared.sc.scrollY();
-            state.shared.scroll_x = state.shared.sc.scrollX();
-            if (recomputeMdHoverLocked(state, cur_w, cur_h)) {
-                need_render = true;
-                non_label_render = true;
-            }
-        } else {
-            if (state.shared.md_hover_link != null) state.shared.md_hover_link = null;
-            if (state.shared.pending_post_load.stage == .committed and !state.shared.loading) {
-                state.shared.pending_post_load.clear(state.gpa);
-            }
-        }
-
-        var frame_dirty: ?zrame.Rect = null;
-        if (need_render) {
-            loader_clean_w = 0;
-            state.shared.file_changed = false;
-            last_w = cur_w;
-            last_h = cur_h;
-
-            if (!ensureFramebuffer(state.gpa, composited_rgba, cur_w, cur_h, "frame")) {
-                full_frame_w = 0;
-                state.shared.file_changed = true;
-                state.shared.mutex.unlock(state.io);
-                if (retired_to_free.items.len > 0) gui_state_mod.freeRetiredDecoded(state.gpa, &retired_to_free);
-                frame_dt = @min(0.1, @as(f32, @floatCast(pacer_20.tick())));
-                last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
-                continue;
-            }
-
-            if (!non_label_render and label_ch and full_frame_w == cur_w and full_frame_h == cur_h and
-                !last_mesh_dmabuf and !state.shared.fx.isActive() and !state.shared.yt.isActive() and !state.shared.home.isActive() and
-                !state.shared.search.open and !state.shared.help and !state.shared.info and state.shared.print.phase == .none)
-            {
-                if (name_raster) |*r| {
-                    frame_dirty = filenameLabelRect(cur_w, cur_h, r, gui_state_mod.labelName(state), !state.shared.is_mesh and print_mod.printable(state), state.shared.truncation_reason.len > 0);
-                }
-            }
-
-            if (native and state.shared.is_mesh) {
-                // Il render Vulkan (vkWaitForFences, ms per frame) NON gira più
-                // sotto `shared.mutex`: durante un drag affamava i callback input
-                // (ESC/tasti lenti). Qui, sotto lock, si campionano solo i push
-                // constants (pura CPU) e il nome file; il render avviene dopo
-                // l'unlock, serializzato con setMesh/setVoxels da `renderer_mutex`.
-                // `hasVoxels` è coerente: `setVoxels` avviene sotto `shared.mutex`
-                // (toggleVoxel), che qui stiamo tenendo.
-                if (state.shared.voxel_mode and state.renderer_ready and state.renderer.hasVoxels()) {
-                    // Modalità voxel (tasto V): ray-march della griglia invece
-                    // della mesh triangolata.
-                    mesh_settle = false; // il voxel è sincrono: niente frame in ritardo
-                    mesh_voxel_push = gpu.buildVoxelPush(state.shared.mesh_center, state.shared.mesh_max_size / state.shared.zoom, state.shared.yaw, state.shared.pitch, cur_w, cur_h, state.shared.voxel_bbox_min, state.shared.voxel_bbox_size, state.shared.voxel_dim);
-                } else if (!mesh_dirty and !mesh_settle and !last_mesh_dmabuf) {
-                    mesh_reuse = true;
-                } else {
-                    mesh_push = gpu.buildPushConstants(state.shared.mesh_center, state.shared.mesh_max_size / state.shared.zoom, state.shared.yaw, state.shared.pitch, cur_w, cur_h, state.shared.mesh_material);
-                    mesh_vt_zoom = state.shared.zoom; // pilota il mip dinamico delle texture virtuali
-                    mesh_settle = mesh_dirty; // un render in più dopo l'ultimo cambio
-                }
-                const bn = gui_state_mod.labelName(state);
-                mesh_name_len = @min(bn.len, mesh_name_buf.len);
-                @memcpy(mesh_name_buf[0..mesh_name_len], bn[0..mesh_name_len]);
-                mesh_clickable = state.shared.source == .file and state.shared.current_file_path.len > 0;
-                mesh_label_hover = state.shared.label_hover;
-                mesh_truncated = state.shared.truncation_reason.len > 0;
-                mesh_trunc_hover = state.shared.trunc_hover;
-                last_yaw = state.shared.yaw;
-                last_pitch = state.shared.pitch;
-                last_zoom = state.shared.zoom;
-            } else if (state.shared.is_text) {
-                // Tabelle: àncora la banda header (top padding + riga intestazione)
-                // in cima durante lo scroll verticale. Clampata all'altezza finestra.
-                const header_band: u32 = if (state.shared.is_table) blk: {
-                    const m = state.shared.text_metrics;
-                    const hb = m.pad_y + m.line_h;
-                    break :blk if (hb > 0) @min(@as(u32, @intCast(hb)), cur_h) else 0;
-                } else 0;
-                const th = state.uiTheme();
-                if (state.shared.text_doc) |*doc| {
-                    // Layout ritenuto: dipingi SOLO le righe visibili direttamente
-                    // nel frame (stessa geometria di selezione/hit-test). Le
-                    // tabelle hanno il loro pittore (fondo/zebra/griglia/celle +
-                    // header ancorato); documenti e markdown quello a griglia.
-                    const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
-                    if (doc.table) |*tl| {
-                        const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
-                        table_render.paintViewport(tl, doc.raster, doc.width, doc.height, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, th) catch |e| {
-                            std.debug.print("[gui] paintViewport tabella fallito: {s}\n", .{@errorName(e)});
-                        };
-                        if (trace_on) tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
-                    } else if (doc.md != null) {
-                        const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
-                        text_render.paintMdViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th) catch |e| {
-                            std.debug.print("[gui] paintMdViewport fallito: {s}\n", .{@errorName(e)});
-                        };
-                        if (trace_on) tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
-                        if (state.shared.md_hover_link) |hlink| {
-                            text_render.drawMdLinkHover(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, hlink, th);
-                        }
-                    } else {
-                        if (trace_on) {
-                            var doc_tr: text_render.PaintDocTrace = .{};
-                            text_render.paintDocViewportTraced(doc, state.shared.decoded.textSlice() orelse "", composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th, state.io, &doc_tr) catch |e| {
-                                std.debug.print("[gui] paintDocViewport fallito: {s}\n", .{@errorName(e)});
-                            };
-                            tr_bg_ns += doc_tr.bg_ns;
-                            tr_glyph_ns += doc_tr.glyph_ns;
-                            tr_paint_ns += doc_tr.bg_ns + doc_tr.glyph_ns;
-                            tr_doc_frames += 1;
-                        } else {
-                            text_render.paintDocViewport(doc, state.shared.decoded.textSlice() orelse "", composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th) catch |e| {
-                                std.debug.print("[gui] paintDocViewport fallito: {s}\n", .{@errorName(e)});
-                            };
-                        }
-                    }
-                } else {
-                    // Nessun layout pronto (impaginazione fallita o scartata per
-                    // cambio contenuto): frame trasparente.
-                    @memset(composited_rgba.*[0 .. @as(usize, cur_w) * cur_h * 4], 0);
-                }
-                // Listato archivio: evidenzia la riga selezionata (overlay, nessuna
-                // ri-rasterizzazione della tabella bitmap).
-                if (state.shared.is_table and state.shared.table_sel_row >= 0) {
-                    compose.drawTableRowHighlight(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_metrics, state.shared.table_sel_row, header_band, th);
-                }
-                // Evidenziazione match di ricerca nel viewport (solo i visibili, O(log M + vis)).
-                if (state.shared.search.open and state.shared.search.results.len() > 0) {
-                    if (state.shared.text_doc) |*doc| {
-                        const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
-                        const act_idx: ?usize = if (state.shared.search.active_valid) state.shared.search.active else null;
-                        switch (state.shared.search.results) {
-                            .none => {},
-                            .text => |ms| if (state.shared.decoded.textSlice()) |txt| {
-                                text_render.drawTextMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.text_metrics, txt, doc.row_spans, ms, act_idx, th);
-                            },
-                            .markdown => |ms| if (doc.md != null) {
-                                text_render.drawMdMatches(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, ms, act_idx, th);
-                            },
-                            .table => |ms| if (doc.table) |*tl| {
-                                table_render.drawMatches(composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, tl, ms, act_idx, th);
-                            },
-                            .pdf => {},
-                        }
-                    }
-                }
-                const md_doc: ?*text_render.DocLayout = if (state.shared.text_doc) |*d| (if (d.md != null) d else null) else null;
-                const tbl_doc: ?*const table_render.TableLayout = if (state.shared.text_doc) |*d| (if (d.table) |*tl| tl else null) else null;
-                if (state.shared.sel_active and md_doc != null) {
-                    const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
-                    text_render.drawMdSelection(md_doc.?, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, state.shared.sel_a, state.shared.sel_b, th);
-                } else if (state.shared.sel_active and tbl_doc != null) {
-                    compose.drawTableSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_metrics, tbl_doc.?, state.shared.sel_a, state.shared.sel_b, th);
-                } else if (state.shared.sel_active) {
-                    compose.drawTextSelection(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w, state.shared.text_metrics, state.shared.text_lines.items, state.shared.sel_a, state.shared.sel_b, th);
-                }
-                // Scrollbar flottanti egui, disegnate dal Canvas straight di zicro
-                // direttamente sul frame RGBA8 (rilettura []u8 → []u32 aliasata).
-                const buf = composited_rgba.*;
-                const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
-                var sc_canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, cur_w) * cur_h], cur_w, cur_h);
-                state.shared.sc.draw(&sc_canvas);
-                // Barra delle linguette in fondo (workbook multi-foglio), sopra tutto.
-                compose.blitTabBar(composited_rgba.*, cur_w, cur_h, &state.shared.tab_bar);
-            } else {
-                // Sorgente assente (es. win_kind video ma setupVideo fallito, o
-                // alloc immagine fallita): frame vuoto — composeFrame con 0×0
-                // dividerebbe per zero (NaN → panic su @intFromFloat). Né pixel
-                // meno di w×h: dopo un init del renderer fallito, fra l'errore e il
-                // messaggio sostitutivo, `decoded` è ancora la mesh con
-                // `is_mesh` già falso e w/h sono quelle di un documento di testo
-                // (pixel vuoti): leggerli andrebbe fuori memoria.
-                if (state.shared.static_w == 0 or state.shared.static_h == 0 or
-                    state.shared.static_rgba.len < @as(usize, state.shared.static_w) * state.shared.static_h * 4)
-                {
-                    @memset(composited_rgba.*[0 .. @as(usize, cur_w) * cur_h * 4], 0);
-                } else {
-                    // PDF a schermo intero: la pagina riempie la larghezza (`input.viewZoom`).
-                    const pdf_fs = win.fullscreen and gui_state_mod.isPdfPath(state.shared.current_file_path);
-                    // Appena entrati a schermo intero su un PDF la lettura parte dalla cima.
-                    if (pdf_fs and !prev_pdf_fs) state.shared.pan_y = 1e9;
-                    prev_pdf_fs = pdf_fs;
-                    const dims = compose.rotatedDims(state.shared.static_w, state.shared.static_h, state.shared.rotation);
-                    const vz = input.viewZoom(state.shared.zoom, pdf_fs, cur_w, cur_h, dims[0], dims[1]);
-                    // Mantieni l'immagine sempre centrata / dentro i bordi (no re-center manuale).
-                    input.clampImagePan(&state.shared.pan_x, &state.shared.pan_y, vz, cur_w, cur_h, dims[0], dims[1]);
-                    if (state.shared.search.open and state.shared.search.results == .pdf and state.shared.search.scroll_pending) {
-                        search_bar.scrollToActivePdfLocked(state, cur_w, cur_h, vz);
-                    }
-                    // Catena mip nell'orientamento nativo (nessun rebuild su rotazione o cambio sfondo).
-                    state.shared.mips.ensure(state.gpa, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.static_serial, state.shared.static_has_alpha);
-                    const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
-                    compose.composeFrame(composited_rgba.*, cur_w, cur_h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, &state.shared.mips, state.shared.static_has_alpha, state.shared.alpha_bg);
-                    if (trace_on) tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
-                    if (state.shared.search.open and state.shared.search.results == .pdf and state.shared.search.results.pdf.matches.len > 0) {
-                        const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(state.shared.current_file_path).pageNumber());
-                        const act_idx: ?usize = if (state.shared.search.active_valid) state.shared.search.active else null;
-                        text_render.drawPdfMatches(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, cur_page, state.shared.search.results.pdf, act_idx, state.uiTheme());
-                    }
-                }
-            }
-
-            // Nome file in alto a destra (monospazio), sopra ogni contenuto. Nel
-            // ramo mesh (render o riuso del readback) il frame viene composto DOPO
-            // l'unlock: label e flag lì.
-            if (mesh_push == null and mesh_voxel_push == null and !mesh_reuse) {
-                if (!state.shared.search.open) {
-                    if (name_raster) |*r| {
-                        const clickable = state.shared.source == .file and state.shared.current_file_path.len > 0;
-                        drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, gui_state_mod.labelName(state), label_alpha, if (print_mod.printable(state)) state.shared.print.hover else null, clickable, state.shared.label_hover, state.shared.truncation_reason.len > 0, state.shared.trunc_hover, state.uiTheme(), !state.shared.is_text);
-                    } else {
-                        print_mod.button.store(0, .monotonic);
-                        gui_state_mod.label_rect.store(0, .monotonic);
-                        gui_state_mod.trunc_badge_rect.clear();
-                    }
-                } else {
-                    print_mod.button.store(0, .monotonic);
-                    gui_state_mod.label_rect.store(0, .monotonic);
-                    gui_state_mod.trunc_badge_rect.clear();
-                }
-                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor(), false);
-                did_compose = true;
-            }
-        }
-
-        // Nitidezza allo zoom profondo (#73): gestita per PDF e immagini > 4096 px
-        // (mai su coarse, animazioni o errori). Rilascia subito tornando indietro;
-        // al salire oltre soglia attende `hires_mod.debounce_s` prima di lanciare
-        // il job asincrono fuori da `shared.mutex`.
-        var hires_free_buf: []align(4) u8 = &.{};
-        var hires_launch: ?HiResReq = null;
-        var hires_debouncing = false;
-        if (!state.shared.is_text and !state.shared.is_mesh and !state.video.isActive() and
-            !state.shared.loading and !state.shared.decoded_is_coarse and !state.shared.anim_active and
-            state.shared.decoded == .image and state.shared.source == .file and
-            state.shared.static_w > 0 and state.shared.static_h > 0)
-        {
-            const sh = &state.shared;
-            const is_pdf = gui_state_mod.isPdfPath(sh.current_file_path);
-            const bw = if (sh.hires_active) sh.base_w else sh.static_w;
-            const bh = if (sh.hires_active) sh.base_h else sh.static_h;
-            const dims = compose.rotatedDims(bw, bh, sh.rotation);
-            const pdf_fs = win.fullscreen and is_pdf;
-            const vz = input.viewZoom(sh.zoom, pdf_fs, cur_w, cur_h, dims[0], dims[1]);
-            const dec = hires_mod.decideTarget(.{
-                .is_pdf = is_pdf,
-                .base_w = bw,
-                .base_h = bh,
-                .orig_w = sh.orig_w,
-                .orig_h = sh.orig_h,
-                .cur_w = sh.static_w,
-                .cur_h = sh.static_h,
-                .win_w = cur_w,
-                .win_h = cur_h,
-                .rotation = sh.rotation,
-                .view_zoom = vz,
-                .hires_active = sh.hires_active,
-                .hires_level = sh.hires_level,
-            });
-            switch (dec) {
-                .release_to_base => {
-                    hires_free_buf = nav.dropHiresLocked(state);
-                    sh.file_changed = true;
-                },
-                .keep => {
-                    sh.hires_debounce_s = 0;
-                },
-                .upgrade => |target_param| {
-                    if (!sh.hires_inflight and target_param != sh.hires_failed) {
-                        if (sh.zoom != sh.hires_last_zoom or sh.hires_debounce_s <= 0) {
-                            if (sh.zoom != sh.hires_last_zoom) {
-                                sh.hires_last_zoom = sh.zoom;
-                                sh.hires_debounce_s = hires_mod.debounce_s;
-                                hires_debouncing = true;
-                            } else if (sh.hires_debounce_s == 0) {
-                                sh.hires_debounce_s = hires_mod.debounce_s;
-                                hires_debouncing = true;
-                            }
-                        } else {
-                            sh.hires_debounce_s -= frame_dt;
-                            if (sh.hires_debounce_s > 0) {
-                                hires_debouncing = true;
-                            } else {
-                                sh.hires_debounce_s = 0;
-                                if (state.gpa.dupe(u8, sh.current_file_path)) |p_copy| {
-                                    sh.hires_gen +%= 1;
-                                    sh.hires_inflight = true;
-                                    hires_launch = .{
-                                        .path = p_copy,
-                                        .seq = sh.load_seq,
-                                        .hires_gen = sh.hires_gen,
-                                        .target_param = target_param,
-                                    };
-                                } else |_| {}
-                            }
-                        }
-                    }
-                },
-            }
-        }
-
-        if (test_state_on) emitTestStateLocked(state, &last_state_buf, &last_state_len);
-        const anim_running = state.shared.anim_active and !state.shared.anim_paused;
-        const fx_need_kick = state.shared.fx.need_kick;
-        if (trace_on) iter_lock_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - lock_t0));
-        state.shared.mutex.unlock(state.io);
-        if (follow_sync_len > 0) {
-            state.follow_watcher.setTarget(state.io, state.gpa, follow_sync_buf[0..follow_sync_len], follow_sync_sess, follow_sync_shown, follow_max_bytes, follow_reload);
-        } else if (follow_want_clear) {
-            state.follow_watcher.clearTarget(state.io, state.gpa);
-        }
-        if (hires_free_buf.len > 0) state.gpa.free(hires_free_buf);
-        if (hires_launch) |req| spawnHiResWorker(state, req);
-        if (fx_need_kick) file_explorer.kickWorkers(state);
-        if (retired_to_free.items.len > 0) gui_state_mod.freeRetiredDecoded(state.gpa, &retired_to_free);
-
-        // Render mesh FUORI da `shared.mutex` (input reattivo durante il drag),
-        // sotto `renderer_mutex` che lo serializza con setMesh/setMeshMaterials
-        // (applyDecoded, thread loader) e setVoxels/resetFrameSync (toggleVoxel).
-        if (native and (mesh_push != null or mesh_voxel_push != null or mesh_reuse)) {
-            state.renderer_mutex.lockUncancelable(state.io);
-            // Non-null solo per un render mesh (non voxel) riuscito con la color
-            // image dmabuf-backed attiva (issue #11, opt-in ZUER_MESH_DMABUF):
-            // letto SOTTO renderer_mutex, subito dopo render(), perché è quello
-            // stesso render (via ensureTarget) a decidere se color_image è
-            // esportabile per questa size — nessun'altra fonte di scrittura corre.
-            var mesh_dmabuf: ?gpu.Renderer.DmabufInfo = null;
-            var device_lost = false;
-            const mesh_rgba: ?[]const u8 = blk: {
-                // Difensivo: con push non-null il setMesh ha già inizializzato
-                // il renderer; se l'init era fallita, salta il frame GPU.
-                if (!state.renderer_ready) break :blk null;
-                // Camera ferma: l'ultimo readback (null se non è più valido, e
-                // allora il ramo sotto riarma un render vero).
-                if (mesh_reuse) break :blk state.renderer.lastFrame(cur_w, cur_h);
-                if (trace_on) tr[7] += 1;
-                if (mesh_voxel_push) |*vpc| {
-                    break :blk state.renderer.renderVoxel(cur_w, cur_h, vpc) catch |e| {
-                        // Errore Vulkan transitorio: non uccidere il worker (finestra
-                        // congelata per sempre) — logga, riarma il redraw e riprova.
-                        // Device perso: il renderer va rifatto (sotto).
-                        std.debug.print("[gui] renderVoxel fallito: {s}\n", .{@errorName(e)});
-                        if (e == error.VulkanDeviceLost) device_lost = true;
-                        break :blk null;
-                    };
-                }
-                state.renderer.vt_zoom = mesh_vt_zoom;
-                const r = state.renderer.render(cur_w, cur_h, &mesh_push.?) catch |e| {
-                    // Come sopra: salta il frame invece di terminare il loop.
-                    std.debug.print("[gui] render mesh fallito: {s}\n", .{@errorName(e)});
-                    if (e == error.VulkanDeviceLost) device_lost = true;
-                    break :blk null;
-                };
-                mesh_dmabuf = state.renderer.colorDmabuf();
-                last_mesh_dmabuf = mesh_dmabuf != null;
-                break :blk r;
-            };
-            // Device perso: geometria e texture sono andate con lui. Si distrugge
-            // il renderer e si ricarica il file corrente (la mesh si ricarica su
-            // un device nuovo, o — oltre i tentativi — mostra il messaggio di
-            // renderer non disponibile invece di una finestra congelata).
-            if (device_lost) _ = gui_state_mod.rendererLostLocked(state);
-            state.renderer_mutex.unlock(state.io);
-            if (device_lost) {
-                state.shared.mutex.lockUncancelable(state.io);
-                const reload = state.gpa.dupe(u8, state.shared.current_file_path) catch null;
-                state.shared.mutex.unlock(state.io);
-                if (reload) |p| {
-                    defer state.gpa.free(p);
-                    nav.enqueueLoad(state, p);
-                }
-            }
-            if (mesh_rgba) |mr| {
-                if (mesh_dmabuf) |d| {
-                    // Fast path zero-copy: color_image va presentata DIRETTAMENTE
-                    // via dmabuf (mr è deliberatamente stantio, vedi il commento
-                    // su Renderer.render — niente readback/composeFrame per lei).
-                    // L'area contenuto resta trasparente: il subsurface dmabuf
-                    // (piazzato SOTTO il parent da Zrame, vedi window_wayland.zig)
-                    // mostra la mesh, e qui sopra restano solo label/overlay.
-                    const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
-                    @memset(composited_rgba.*[0 .. @as(usize, cur_w) * cur_h * 4], 0);
-                    if (trace_on) tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
-                    if (!win.presentDmabuf(0, d.fd, d.width, d.height, d.stride, d.fourcc, d.modifier)) {
-                        // Il compositor ha rifiutato il piano dmabuf (modifier o
-                        // protocollo): disattiva il path dmabuf e forza il fallback
-                        // readback CPU al frame successivo.
-                        std.debug.print("[gui] presentDmabuf rifiutato dal compositor: fallback readback CPU\n", .{});
-                        state.renderer_mutex.lockUncancelable(state.io);
-                        if (state.renderer_ready) state.renderer.disableDmabuf();
-                        state.renderer_mutex.unlock(state.io);
-                        last_mesh_dmabuf = false;
-                        mesh_settle = true;
-                    }
-                } else {
-                    // Il readback appartiene al renderer (2 slot pipelined) e il
-                    // worker è l'unico a chiamare render: lo slot resta valido
-                    // fino al prossimo render, quindi comporre fuori dal lock è sicuro.
-                    const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
-                    compose.composeFrame(composited_rgba.*, cur_w, cur_h, mr, cur_w, cur_h, 0, 1.0, 0.0, 0.0, null, false, .checker);
-                    if (trace_on) tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
-                }
-                if (name_raster) |*r| {
-                    drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, mesh_name_buf[0..mesh_name_len], label_alpha, null, mesh_clickable, mesh_label_hover, mesh_truncated, mesh_trunc_hover, state.uiTheme(), true);
-                } else {
-                    print_mod.button.store(0, .monotonic);
-                    gui_state_mod.label_rect.store(0, .monotonic);
-                    gui_state_mod.trunc_badge_rect.clear();
-                }
-                // Overlay (esploratore file + YouTube) anche sulle mesh: qui il frame
-                // è composto fuori dal lock, quindi lo stato va riletto sotto mutex.
-                state.shared.mutex.lockUncancelable(state.io);
-                const ov_t0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
-                drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor(), false);
-                const mesh_fx_kick = state.shared.fx.need_kick;
-                if (trace_on) iter_lock_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - ov_t0));
-                state.shared.mutex.unlock(state.io);
-                if (mesh_fx_kick) file_explorer.kickWorkers(state);
-                did_compose = true;
-            } else if (mesh_reuse) {
-                // Readback non più valido: al prossimo giro un render vero (che
-                // qui è sincrono: frame_index azzerato o target nuovo).
-                mesh_settle = true;
-            } else {
-                // Riarma il redraw così il prossimo giro riprova il render.
-                state.shared.mutex.lockUncancelable(state.io);
-                state.shared.file_changed = true;
-                state.shared.mutex.unlock(state.io);
-            }
-        }
-
-        // Present FUORI dal lock: `presentRgbaRegion` copia comunque il frame nel
-        // mailbox di zrame (`stageFrameRegion`), ma segnala `frame_dirty` così il
-        // backend finestra ricompone e danneggia solo quel rettangolo (o tutto se null).
-        if (did_compose) {
-            const pres_t0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
-            win.presentRgbaRegion(cur_w, cur_h, composited_rgba.*, frame_dirty);
-            if (trace_on) tr_present_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pres_t0));
-            if (anim_running) {
-                // Il worker prepara il fotogramma seguente solo dopo che questo è
-                // passato alla finestra. Su Wayland una finestra nascosta non riceve
-                // conferme dal compositor: dopo qualche mancanza di fila si scende a
-                // un fotogramma al secondo, e la prima conferma riporta al passo
-                // normale. Gli altri sistemi non danno conferme: niente attesa.
-                if (comptime builtin.os.tag == .linux and builtin.abi != .android) {
-                    if (win.waitFrame(if (anim_misses < anim_hidden_after) 50 else 1000)) {
-                        anim_misses = 0;
-                    } else if (anim_misses < anim_hidden_after) {
-                        anim_misses += 1;
-                    }
-                }
-                state.anim.notePresented(state.io);
-            }
-            if (last_mesh_dmabuf) {
-                full_frame_w = 0;
-            } else if (frame_dirty == null) {
-                full_frame_w = cur_w;
-                full_frame_h = cur_h;
-            }
-            if (present_pulse > 0) present_pulse -= 1;
-            last_label_alpha = label_alpha;
-        }
-
-        // 60 Hz mentre la mesh si muove (drag/zoom) o durante l'animazione dello
-        // scroll testo; 20 Hz a riposo (così il dispatch input resta reattivo). Il
-        // dt restituito alimenta l'animazione delle scrollbar al giro successivo.
-        // Clamp: il pacer inattivo (l'altro ramo) porta un `last` vecchio → dt enorme
-        // al primo tick dopo un cambio di ritmo; limitalo così i fade non scattano.
-        if (trace_on) {
-            if (did_compose) {
-                tr[1] += 1;
-                tr_lock_ns += iter_lock_ns;
-            }
-            tr_acc += frame_dt;
-            if (tr_acc >= 1.0) {
-                const rn: f64 = if (tr[1] > 0) @floatFromInt(tr[1]) else 1.0;
-                const lock_ms = if (tr[1] > 0) @as(f64, @floatFromInt(tr_lock_ns)) / 1e6 / rn else 0.0;
-                const paint_ms = if (tr[1] > 0) @as(f64, @floatFromInt(tr_paint_ns)) / 1e6 / rn else 0.0;
-                const present_ms = if (tr[1] > 0) @as(f64, @floatFromInt(tr_present_ns)) / 1e6 / rn else 0.0;
-                if (tr_doc_frames > 0) {
-                    const dn: f64 = @floatFromInt(tr_doc_frames);
-                    const bg_ms = @as(f64, @floatFromInt(tr_bg_ns)) / 1e6 / dn;
-                    const glyph_ms = @as(f64, @floatFromInt(tr_glyph_ns)) / 1e6 / dn;
-                    std.debug.print("[trace] ticks={d} renders={d} lock_ms={d:.2} paint_ms={d:.2} present_ms={d:.2} bg_ms={d:.2} glyph_ms={d:.2} mesh_gpu={d} size={d} file_changed={d} pulse={d} sc_tick={d} load_seq={d} nav_gen={d} win={d}x{d} static={d}x{d} zoom={d:.2} pan={d:.0},{d:.0} scroll_y={d:.1} file={s}\n", .{ tr[0], tr[1], lock_ms, paint_ms, present_ms, bg_ms, glyph_ms, tr[7], tr[2], tr[3], tr[5], tr[6], state.shared.load_seq, state.nav.gen, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.zoom, state.shared.pan_x, state.shared.pan_y, state.shared.sc.offset[1], gui_state_mod.labelName(state) });
-                } else {
-                    std.debug.print("[trace] ticks={d} renders={d} lock_ms={d:.2} paint_ms={d:.2} present_ms={d:.2} mesh_gpu={d} size={d} file_changed={d} pulse={d} sc_tick={d} load_seq={d} nav_gen={d} win={d}x{d} static={d}x{d} zoom={d:.2} pan={d:.0},{d:.0} scroll_y={d:.1} file={s}\n", .{ tr[0], tr[1], lock_ms, paint_ms, present_ms, tr[7], tr[2], tr[3], tr[5], tr[6], state.shared.load_seq, state.nav.gen, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.zoom, state.shared.pan_x, state.shared.pan_y, state.shared.sc.offset[1], gui_state_mod.labelName(state) });
-                }
-                tr = @splat(0);
-                tr_lock_ns = 0;
-                tr_paint_ns = 0;
-                tr_present_ns = 0;
-                tr_bg_ns = 0;
-                tr_glyph_ns = 0;
-                tr_doc_frames = 0;
-                tr_acc = 0;
-            }
-        }
-        // Anche durante un caricamento (`now_loading`): così il contenuto appena
-        // installato dal thread di decode viene composto entro ~16 ms invece
-        // che fino a 50 ms dopo — pesa proprio sui file veloci, sotto la soglia
-        // dello spinner. A riposo su Linux dorme su `render_wake` con scadenza a
-        // 50 ms (#92): il primo input sveglia subito il worker, e se una notifica
-        // manca resta la cadenza a 20 Hz. Altrove `Wake.wait` dorme al più 4 ms,
-        // quindi resta `pacer_20`.
-        if (mesh_moved or text_animating or present_pulse > 0 or now_loading or anim_running or hires_debouncing) {
-            _ = pacer_60.tick();
-        } else if (comptime builtin.os.tag == .linux) {
-            state.render_wake.wait(wake_snap, 50 * std.time.ns_per_ms);
-            // Un mouse da 1000 Hz notifica a ogni movimento: il primo evento passa
-            // subito, i seguenti a raffica si raccolgono in un giro ogni 8 ms.
-            const notified = state.render_wake.prepare() != wake_snap;
-            const spent_ns = std.Io.Clock.awake.now(state.io).nanoseconds - last_tick_ns;
-            if (notified and wake_burst and spent_ns < wake_burst_ns) {
-                state.io.sleep(.fromNanoseconds(wake_burst_ns - spent_ns), .awake) catch {};
-            }
-            wake_burst = notified;
-        } else {
-            _ = pacer_20.tick();
-        }
-        const now_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
-        frame_dt = @min(0.1, @as(f32, @floatFromInt(@max(0, now_ns - last_tick_ns))) / 1e9);
-        last_tick_ns = now_ns;
-    }
+    var rw = RenderWorker.init(win, state, composited_rgba);
+    defer rw.deinit();
+    rw.run();
 }
 
 const HiResReq = struct {
