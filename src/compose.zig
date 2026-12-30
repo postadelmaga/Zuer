@@ -6,10 +6,24 @@
 //! del viewer, così la matematica del compositing sta in un modulo solo.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const aspect_fit = @import("aspect_fit.zig");
+const scheduler = @import("scheduler.zig");
 const text_render = @import("text_render.zig");
 const table_render = @import("table_render.zig");
 const ui_theme = @import("ui_theme.zig");
+
+/// Soglia minima di pixel di destinazione oltre cui `composeFrame` (e i livelli
+/// grandi di `MipChain`) distribuiscono le fasce di righe sullo scheduler.
+/// 1 MP: 1000×700 (0,7 MP) resta interamente in linea; 1920×1080 e 3840×2160
+/// usano il pool.
+const default_parallel_px_threshold: usize = 1_000_000;
+const parallel_band_rows: u32 = 32;
+var test_parallel_px_threshold: usize = default_parallel_px_threshold;
+
+inline fn parallelPxThreshold() usize {
+    return if (builtin.is_test) test_parallel_px_threshold else default_parallel_px_threshold;
+}
 
 /// Numero massimo di linguette di cui teniamo i confini per l'hit-test. Fogli
 /// oltre questo limite si disegnano ma non sono cliccabili (workbook enormi).
@@ -568,6 +582,62 @@ fn composeAlphaFrame(
     bilinear: bool,
     alpha_bg: AlphaBg,
 ) void {
+    const draw_px = @as(usize, end_x - start_x) * (end_y - start_y);
+    const total_rows = end_y - start_y;
+    if (draw_px >= parallelPxThreshold() and total_rows > parallel_band_rows and scheduler.get() != null) {
+        const Ctx = struct {
+            composited_rgba: []align(4) u8,
+            W: u32,
+            start_x: u32,
+            end_x: u32,
+            start_y: u32,
+            end_y: u32,
+            fit_x: i32,
+            fit_y: i32,
+            src: []const u8,
+            sw: u32,
+            sh: u32,
+            rw: u32,
+            rh: u32,
+            rotation: u2,
+            inv_w: u64,
+            inv_h: u64,
+            bilinear: bool,
+            alpha_bg: AlphaBg,
+
+            fn run(raw: ?*anyopaque, band: usize) callconv(.c) void {
+                const c: *const @This() = @ptrCast(@alignCast(raw.?));
+                const y0 = c.start_y + @as(u32, @intCast(band)) * parallel_band_rows;
+                const y1 = @min(y0 + parallel_band_rows, c.end_y);
+                switch (c.alpha_bg) {
+                    inline else => |bg| composeAlphaFrameBg(bg, c.composited_rgba, c.W, c.start_x, c.end_x, y0, y1, c.fit_x, c.fit_y, c.src, c.sw, c.sh, c.rw, c.rh, c.rotation, c.inv_w, c.inv_h, c.bilinear),
+                }
+            }
+        };
+        var ctx = Ctx{
+            .composited_rgba = composited_rgba,
+            .W = W,
+            .start_x = start_x,
+            .end_x = end_x,
+            .start_y = start_y,
+            .end_y = end_y,
+            .fit_x = fit_x,
+            .fit_y = fit_y,
+            .src = src,
+            .sw = sw,
+            .sh = sh,
+            .rw = rw,
+            .rh = rh,
+            .rotation = rotation,
+            .inv_w = inv_w,
+            .inv_h = inv_h,
+            .bilinear = bilinear,
+            .alpha_bg = alpha_bg,
+        };
+        const n_bands = (total_rows + parallel_band_rows - 1) / parallel_band_rows;
+        scheduler.parallelForGlobal(n_bands, &ctx, Ctx.run);
+        return;
+    }
     switch (alpha_bg) {
         inline else => |bg| composeAlphaFrameBg(bg, composited_rgba, W, start_x, end_x, start_y, end_y, fit_x, fit_y, src, sw, sh, rw, rh, rotation, inv_w, inv_h, bilinear),
     }
@@ -895,125 +965,57 @@ pub fn composeFrame(
     const start_rx = @as(u64, @intCast(@as(i32, @intCast(start_x)) - fit_x));
 
     if (bilinear) {
-        // Bilineare a virgola fissa 32.32: centro del pixel destinazione → coordinate
-        // nello spazio ruotato (−0.5 per allineare i centri), poi i 4 texel sono
-        // letti direttamente dal buffer nativo secondo `rotation` con gli stessi
-        // pesi (wu, wv) → identità bit-a-bit con la rotazione fisica su copia.
-        const half: i64 = 1 << 31;
-        const step: i64 = @intCast(inv_w);
-        const start_u_fp: i64 = @as(i64, @intCast((start_rx * 2 + 1) * inv_w / 2)) - half;
-        const sw_us: usize = sw;
-        var py = start_y;
-        while (py < end_y) : (py += 1) {
-            const idx_row = py * W * 4;
-            if (start_x > 0) @memset(composited_rgba[idx_row .. idx_row + start_x * 4], 0);
-            if (end_x < W) @memset(composited_rgba[idx_row + end_x * 4 .. idx_row + W * 4], 0);
+        const draw_px = @as(usize, row_px) * (end_y - start_y);
+        const total_rows = end_y - start_y;
+        if (draw_px >= parallelPxThreshold() and total_rows > parallel_band_rows and scheduler.get() != null) {
+            const Ctx = struct {
+                composited_rgba: []align(4) u8,
+                W: u32,
+                start_x: u32,
+                end_x: u32,
+                start_y: u32,
+                end_y: u32,
+                fit_x: i32,
+                fit_y: i32,
+                src: []const u8,
+                sw: u32,
+                sh: u32,
+                rw: u32,
+                rh: u32,
+                rotation: u2,
+                inv_w: u64,
+                inv_h: u64,
 
-            const ry = @as(u64, @intCast(@as(i32, @intCast(py)) - fit_y));
-            var v_fp: i64 = @as(i64, @intCast((ry * 2 + 1) * inv_h / 2)) - half;
-            if (v_fp < 0) v_fp = 0;
-            const lv0: u32 = @min(@as(u32, @intCast(v_fp >> 32)), rh - 1);
-            const lv1: u32 = @min(lv0 + 1, rh - 1);
-            const wv: u32 = @intCast((v_fp >> 24) & 0xFF);
-            const dst_bytes = composited_rgba[idx_row + start_x * 4 ..][0 .. row_px * 4];
-            var u_fp: i64 = start_u_fp;
-
-            switch (rotation) {
-                0 => {
-                    const row0 = src[@as(usize, lv0) * sw_us * 4 ..];
-                    const row1 = src[@as(usize, lv1) * sw_us * 4 ..];
-                    var i: usize = 0;
-                    while (i < row_px) : (i += 1) {
-                        const uc: i64 = if (u_fp < 0) 0 else u_fp;
-                        const lu0: u32 = @min(@as(u32, @intCast(uc >> 32)), rw - 1);
-                        const lu1: u32 = @min(lu0 + 1, rw - 1);
-                        const wu: u32 = @intCast((uc >> 24) & 0xFF);
-                        const a = row0[@as(usize, lu0) * 4 ..][0..4];
-                        const b = row0[@as(usize, lu1) * 4 ..][0..4];
-                        const c = row1[@as(usize, lu0) * 4 ..][0..4];
-                        const d = row1[@as(usize, lu1) * 4 ..][0..4];
-                        inline for (0..4) |k| {
-                            const top = @as(u32, a[k]) * (256 - wu) + @as(u32, b[k]) * wu;
-                            const bot = @as(u32, c[k]) * (256 - wu) + @as(u32, d[k]) * wu;
-                            dst_bytes[i * 4 + k] = @intCast((top * (256 - wv) + bot * wv) >> 16);
-                        }
-                        u_fp += step;
-                    }
-                },
-                1 => {
-                    // 90° orario: R(u, v) = src(v, sh - 1 - u).
-                    const sx0: usize = lv0;
-                    const sx1: usize = lv1;
-                    var i: usize = 0;
-                    while (i < row_px) : (i += 1) {
-                        const uc: i64 = if (u_fp < 0) 0 else u_fp;
-                        const lu0: u32 = @min(@as(u32, @intCast(uc >> 32)), rw - 1);
-                        const lu1: u32 = @min(lu0 + 1, rw - 1);
-                        const wu: u32 = @intCast((uc >> 24) & 0xFF);
-                        const sy0: usize = sh - 1 - lu0;
-                        const sy1: usize = sh - 1 - lu1;
-                        const a = src[(sy0 * sw_us + sx0) * 4 ..][0..4];
-                        const b = src[(sy1 * sw_us + sx0) * 4 ..][0..4];
-                        const c = src[(sy0 * sw_us + sx1) * 4 ..][0..4];
-                        const d = src[(sy1 * sw_us + sx1) * 4 ..][0..4];
-                        inline for (0..4) |k| {
-                            const top = @as(u32, a[k]) * (256 - wu) + @as(u32, b[k]) * wu;
-                            const bot = @as(u32, c[k]) * (256 - wu) + @as(u32, d[k]) * wu;
-                            dst_bytes[i * 4 + k] = @intCast((top * (256 - wv) + bot * wv) >> 16);
-                        }
-                        u_fp += step;
-                    }
-                },
-                2 => {
-                    // 180°: R(u, v) = src(sw - 1 - u, sh - 1 - v).
-                    const row0 = src[@as(usize, sh - 1 - lv0) * sw_us * 4 ..];
-                    const row1 = src[@as(usize, sh - 1 - lv1) * sw_us * 4 ..];
-                    var i: usize = 0;
-                    while (i < row_px) : (i += 1) {
-                        const uc: i64 = if (u_fp < 0) 0 else u_fp;
-                        const lu0: u32 = @min(@as(u32, @intCast(uc >> 32)), rw - 1);
-                        const lu1: u32 = @min(lu0 + 1, rw - 1);
-                        const wu: u32 = @intCast((uc >> 24) & 0xFF);
-                        const sx0: usize = sw - 1 - lu0;
-                        const sx1: usize = sw - 1 - lu1;
-                        const a = row0[sx0 * 4 ..][0..4];
-                        const b = row0[sx1 * 4 ..][0..4];
-                        const c = row1[sx0 * 4 ..][0..4];
-                        const d = row1[sx1 * 4 ..][0..4];
-                        inline for (0..4) |k| {
-                            const top = @as(u32, a[k]) * (256 - wu) + @as(u32, b[k]) * wu;
-                            const bot = @as(u32, c[k]) * (256 - wu) + @as(u32, d[k]) * wu;
-                            dst_bytes[i * 4 + k] = @intCast((top * (256 - wv) + bot * wv) >> 16);
-                        }
-                        u_fp += step;
-                    }
-                },
-                3 => {
-                    // 270° orario: R(u, v) = src(sw - 1 - v, u).
-                    const sx0: usize = sw - 1 - lv0;
-                    const sx1: usize = sw - 1 - lv1;
-                    var i: usize = 0;
-                    while (i < row_px) : (i += 1) {
-                        const uc: i64 = if (u_fp < 0) 0 else u_fp;
-                        const lu0: u32 = @min(@as(u32, @intCast(uc >> 32)), rw - 1);
-                        const lu1: u32 = @min(lu0 + 1, rw - 1);
-                        const wu: u32 = @intCast((uc >> 24) & 0xFF);
-                        const sy0: usize = lu0;
-                        const sy1: usize = lu1;
-                        const a = src[(sy0 * sw_us + sx0) * 4 ..][0..4];
-                        const b = src[(sy1 * sw_us + sx0) * 4 ..][0..4];
-                        const c = src[(sy0 * sw_us + sx1) * 4 ..][0..4];
-                        const d = src[(sy1 * sw_us + sx1) * 4 ..][0..4];
-                        inline for (0..4) |k| {
-                            const top = @as(u32, a[k]) * (256 - wu) + @as(u32, b[k]) * wu;
-                            const bot = @as(u32, c[k]) * (256 - wu) + @as(u32, d[k]) * wu;
-                            dst_bytes[i * 4 + k] = @intCast((top * (256 - wv) + bot * wv) >> 16);
-                        }
-                        u_fp += step;
-                    }
-                },
-            }
+                fn run(raw: ?*anyopaque, band: usize) callconv(.c) void {
+                    const c: *const @This() = @ptrCast(@alignCast(raw.?));
+                    const y0 = c.start_y + @as(u32, @intCast(band)) * parallel_band_rows;
+                    const y1 = @min(y0 + parallel_band_rows, c.end_y);
+                    composeBilinearOpaqueRows(c.composited_rgba, c.W, c.start_x, c.end_x, y0, y1, c.fit_x, c.fit_y, c.src, c.sw, c.sh, c.rw, c.rh, c.rotation, c.inv_w, c.inv_h);
+                }
+            };
+            var ctx = Ctx{
+                .composited_rgba = composited_rgba,
+                .W = W,
+                .start_x = start_x,
+                .end_x = end_x,
+                .start_y = start_y,
+                .end_y = end_y,
+                .fit_x = fit_x,
+                .fit_y = fit_y,
+                .src = src,
+                .sw = sw,
+                .sh = sh,
+                .rw = rw,
+                .rh = rh,
+                .rotation = rotation,
+                .inv_w = inv_w,
+                .inv_h = inv_h,
+            };
+            const n_bands = (total_rows + parallel_band_rows - 1) / parallel_band_rows;
+            scheduler.parallelForGlobal(n_bands, &ctx, Ctx.run);
+            return;
         }
+        composeBilinearOpaqueRows(composited_rgba, W, start_x, end_x, start_y, end_y, fit_x, fit_y, src, sw, sh, rw, rh, rotation, inv_w, inv_h);
         return;
     }
 
@@ -1104,6 +1106,147 @@ pub fn composeFrame(
                     const sy: usize = u;
                     const w32 = std.mem.readInt(u32, src[(sy * sw_us + sx) * 4 ..][0..4], .little);
                     std.mem.writeInt(u32, dst_bytes[i * 4 ..][0..4], w32, .little);
+                }
+            },
+        }
+    }
+}
+
+/// Fascia di righe `[y_begin, y_end)` del bilineare opaco a virgola fissa 32.32:
+/// ogni riga tocca solo il proprio tratto di `composited_rgba` e legge da `src`
+/// (nessuno stato condiviso → parallelizzabile per fasce senza lock).
+fn composeBilinearOpaqueRows(
+    composited_rgba: []align(4) u8,
+    W: u32,
+    start_x: u32,
+    end_x: u32,
+    y_begin: u32,
+    y_end: u32,
+    fit_x: i32,
+    fit_y: i32,
+    src: []const u8,
+    sw: u32,
+    sh: u32,
+    rw: u32,
+    rh: u32,
+    rotation: u2,
+    inv_w: u64,
+    inv_h: u64,
+) void {
+    @setRuntimeSafety(false);
+    const row_px = end_x - start_x;
+    const start_rx = @as(u64, @intCast(@as(i32, @intCast(start_x)) - fit_x));
+    const half: i64 = 1 << 31;
+    const step: i64 = @intCast(inv_w);
+    const start_u_fp: i64 = @as(i64, @intCast((start_rx * 2 + 1) * inv_w / 2)) - half;
+    const sw_us: usize = sw;
+    var py = y_begin;
+    while (py < y_end) : (py += 1) {
+        const idx_row = py * W * 4;
+        if (start_x > 0) @memset(composited_rgba[idx_row .. idx_row + start_x * 4], 0);
+        if (end_x < W) @memset(composited_rgba[idx_row + end_x * 4 .. idx_row + W * 4], 0);
+
+        const ry = @as(u64, @intCast(@as(i32, @intCast(py)) - fit_y));
+        var v_fp: i64 = @as(i64, @intCast((ry * 2 + 1) * inv_h / 2)) - half;
+        if (v_fp < 0) v_fp = 0;
+        const lv0: u32 = @min(@as(u32, @intCast(v_fp >> 32)), rh - 1);
+        const lv1: u32 = @min(lv0 + 1, rh - 1);
+        const wv: u32 = @intCast((v_fp >> 24) & 0xFF);
+        const dst_bytes = composited_rgba[idx_row + start_x * 4 ..][0 .. row_px * 4];
+        var u_fp: i64 = start_u_fp;
+
+        switch (rotation) {
+            0 => {
+                const row0 = src[@as(usize, lv0) * sw_us * 4 ..];
+                const row1 = src[@as(usize, lv1) * sw_us * 4 ..];
+                var i: usize = 0;
+                while (i < row_px) : (i += 1) {
+                    const uc: i64 = if (u_fp < 0) 0 else u_fp;
+                    const lu0: u32 = @min(@as(u32, @intCast(uc >> 32)), rw - 1);
+                    const lu1: u32 = @min(lu0 + 1, rw - 1);
+                    const wu: u32 = @intCast((uc >> 24) & 0xFF);
+                    const a = row0[@as(usize, lu0) * 4 ..][0..4];
+                    const b = row0[@as(usize, lu1) * 4 ..][0..4];
+                    const c = row1[@as(usize, lu0) * 4 ..][0..4];
+                    const d = row1[@as(usize, lu1) * 4 ..][0..4];
+                    inline for (0..4) |k| {
+                        const top = @as(u32, a[k]) * (256 - wu) + @as(u32, b[k]) * wu;
+                        const bot = @as(u32, c[k]) * (256 - wu) + @as(u32, d[k]) * wu;
+                        dst_bytes[i * 4 + k] = @intCast((top * (256 - wv) + bot * wv) >> 16);
+                    }
+                    u_fp += step;
+                }
+            },
+            1 => {
+                // 90° orario: R(u, v) = src(v, sh - 1 - u).
+                const sx0: usize = lv0;
+                const sx1: usize = lv1;
+                var i: usize = 0;
+                while (i < row_px) : (i += 1) {
+                    const uc: i64 = if (u_fp < 0) 0 else u_fp;
+                    const lu0: u32 = @min(@as(u32, @intCast(uc >> 32)), rw - 1);
+                    const lu1: u32 = @min(lu0 + 1, rw - 1);
+                    const wu: u32 = @intCast((uc >> 24) & 0xFF);
+                    const sy0: usize = sh - 1 - lu0;
+                    const sy1: usize = sh - 1 - lu1;
+                    const a = src[(sy0 * sw_us + sx0) * 4 ..][0..4];
+                    const b = src[(sy1 * sw_us + sx0) * 4 ..][0..4];
+                    const c = src[(sy0 * sw_us + sx1) * 4 ..][0..4];
+                    const d = src[(sy1 * sw_us + sx1) * 4 ..][0..4];
+                    inline for (0..4) |k| {
+                        const top = @as(u32, a[k]) * (256 - wu) + @as(u32, b[k]) * wu;
+                        const bot = @as(u32, c[k]) * (256 - wu) + @as(u32, d[k]) * wu;
+                        dst_bytes[i * 4 + k] = @intCast((top * (256 - wv) + bot * wv) >> 16);
+                    }
+                    u_fp += step;
+                }
+            },
+            2 => {
+                // 180°: R(u, v) = src(sw - 1 - u, sh - 1 - v).
+                const row0 = src[@as(usize, sh - 1 - lv0) * sw_us * 4 ..];
+                const row1 = src[@as(usize, sh - 1 - lv1) * sw_us * 4 ..];
+                var i: usize = 0;
+                while (i < row_px) : (i += 1) {
+                    const uc: i64 = if (u_fp < 0) 0 else u_fp;
+                    const lu0: u32 = @min(@as(u32, @intCast(uc >> 32)), rw - 1);
+                    const lu1: u32 = @min(lu0 + 1, rw - 1);
+                    const wu: u32 = @intCast((uc >> 24) & 0xFF);
+                    const sx0: usize = sw - 1 - lu0;
+                    const sx1: usize = sw - 1 - lu1;
+                    const a = row0[sx0 * 4 ..][0..4];
+                    const b = row0[sx1 * 4 ..][0..4];
+                    const c = row1[sx0 * 4 ..][0..4];
+                    const d = row1[sx1 * 4 ..][0..4];
+                    inline for (0..4) |k| {
+                        const top = @as(u32, a[k]) * (256 - wu) + @as(u32, b[k]) * wu;
+                        const bot = @as(u32, c[k]) * (256 - wu) + @as(u32, d[k]) * wu;
+                        dst_bytes[i * 4 + k] = @intCast((top * (256 - wv) + bot * wv) >> 16);
+                    }
+                    u_fp += step;
+                }
+            },
+            3 => {
+                // 270° orario: R(u, v) = src(sw - 1 - v, u).
+                const sx0: usize = sw - 1 - lv0;
+                const sx1: usize = sw - 1 - lv1;
+                var i: usize = 0;
+                while (i < row_px) : (i += 1) {
+                    const uc: i64 = if (u_fp < 0) 0 else u_fp;
+                    const lu0: u32 = @min(@as(u32, @intCast(uc >> 32)), rw - 1);
+                    const lu1: u32 = @min(lu0 + 1, rw - 1);
+                    const wu: u32 = @intCast((uc >> 24) & 0xFF);
+                    const sy0: usize = lu0;
+                    const sy1: usize = lu1;
+                    const a = src[(sy0 * sw_us + sx0) * 4 ..][0..4];
+                    const b = src[(sy1 * sw_us + sx0) * 4 ..][0..4];
+                    const c = src[(sy0 * sw_us + sx1) * 4 ..][0..4];
+                    const d = src[(sy1 * sw_us + sx1) * 4 ..][0..4];
+                    inline for (0..4) |k| {
+                        const top = @as(u32, a[k]) * (256 - wu) + @as(u32, b[k]) * wu;
+                        const bot = @as(u32, c[k]) * (256 - wu) + @as(u32, d[k]) * wu;
+                        dst_bytes[i * 4 + k] = @intCast((top * (256 - wv) + bot * wv) >> 16);
+                    }
+                    u_fp += step;
                 }
             },
         }
@@ -1554,4 +1697,67 @@ test "sampleBilinearAlpha e downsample2xAlpha: scorciatoie identiche al bit alla
         }
         try std.testing.expectEqualSlices(u8, &want, got[(y * (sw / 2) + x) * 4 ..][0..4]);
     };
+}
+
+test "parallelo identico al byte al seriale: bilineare, quattro rotazioni e alpha" {
+    const gpa = std.testing.allocator;
+    var th: std.Io.Threaded = .init(gpa, .{});
+    defer th.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0xc0de81);
+    const rnd = prng.random();
+
+    // Copre dimensioni pari/dispari, bilineare <1x e 1..4x, quattro rotazioni,
+    // pan non nullo, percorso opaco e tutti e quattro gli sfondi alpha.
+    const Case = struct { sw: u32, sh: u32, W: u32, H: u32, zoom: f32, px: f32, py: f32 };
+    const cases = [_]Case{
+        .{ .sw = 120, .sh = 80, .W = 200, .H = 150, .zoom = 1.0, .px = 0, .py = 0 },
+        .{ .sw = 101, .sh = 77, .W = 160, .H = 113, .zoom = 1.7, .px = 19, .py = -13 },
+        .{ .sw = 63, .sh = 41, .W = 180, .H = 140, .zoom = 5.5, .px = 25, .py = -15 },
+    };
+
+    const prev_thr = test_parallel_px_threshold;
+    defer test_parallel_px_threshold = prev_thr;
+
+    for (cases) |c| {
+        const src = try gpa.alignedAlloc(u8, .@"4", @as(usize, c.sw) * c.sh * 4);
+        defer gpa.free(src);
+        rnd.bytes(src);
+        // Inserisci pixel pienamente opachi, pienamente trasparenti e semitrasparenti.
+        for (0..@as(usize, c.sw) * c.sh) |idx| {
+            if (idx % 7 == 0) src[idx * 4 + 3] = 255 else if (idx % 7 == 1) src[idx * 4 + 3] = 0;
+        }
+        const out_ser = try gpa.alignedAlloc(u8, .@"4", @as(usize, c.W) * c.H * 4);
+        defer gpa.free(out_ser);
+        const out_par = try gpa.alignedAlloc(u8, .@"4", @as(usize, c.W) * c.H * 4);
+        defer gpa.free(out_par);
+
+        for ([_]u2{ 0, 1, 2, 3 }) |rot| {
+            // Seriale (scheduler globale assente)
+            @memset(out_ser, 0xAA);
+            composeFrame(out_ser, c.W, c.H, src, c.sw, c.sh, rot, c.zoom, c.px, c.py, null, false, .checker);
+
+            // Parallelo (soglia abbassata nei test + 3 worker a priorità critical)
+            test_parallel_px_threshold = 1;
+            scheduler.initGlobal(th.io(), .{ .workers = 3 });
+            scheduler.setThreadPriority(.critical);
+            @memset(out_par, 0x55);
+            composeFrame(out_par, c.W, c.H, src, c.sw, c.sh, rot, c.zoom, c.px, c.py, null, false, .checker);
+            scheduler.deinitGlobal();
+            try std.testing.expectEqualSlices(u8, out_ser, out_par);
+
+            // Percorso con alpha su tutti e 4 gli sfondi
+            for ([_]AlphaBg{ .checker, .glass, .light, .dark }) |bg| {
+                @memset(out_ser, 0xAA);
+                composeFrame(out_ser, c.W, c.H, src, c.sw, c.sh, rot, c.zoom, c.px, c.py, null, true, bg);
+
+                scheduler.initGlobal(th.io(), .{ .workers = 3 });
+                scheduler.setThreadPriority(.critical);
+                @memset(out_par, 0x55);
+                composeFrame(out_par, c.W, c.H, src, c.sw, c.sh, rot, c.zoom, c.px, c.py, null, true, bg);
+                scheduler.deinitGlobal();
+                try std.testing.expectEqualSlices(u8, out_ser, out_par);
+            }
+        }
+    }
 }

@@ -1064,6 +1064,10 @@ fn renderWorker(
     state: *GuiAppState,
     composited_rgba: *[]align(4) u8,
 ) void {
+    // Le chiamate a `scheduler.parallelForGlobal` durante la composizione
+    // ereditano priorità `critical`, mentre loader (`interactive`) e prefetch
+    // (`background`) mantengono ciascuno la propria.
+    scheduler.setThreadPriority(.critical);
     var last_w: u32 = 0;
     var last_h: u32 = 0;
     var last_text_w: u32 = 0;
