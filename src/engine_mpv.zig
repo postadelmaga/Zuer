@@ -221,8 +221,9 @@ pub const Session = struct {
             audio.* = null;
         }
         self.setPitch(dec, pitch);
-        if (@abs(now_s - opened_at) > 0.03) dec.seekAndFlush(now_s);
-        self.pos_s = now_s;
+        // `seek` e non solo `seekAndFlush`: il settle tiene la testina su `now_s`
+        // finché mpv non ci arriva, invece di mostrarla un attimo a `opened_at`.
+        if (@abs(now_s - opened_at) > 0.03) self.seek(dec, now_s) else self.pos_s = now_s;
         self.setPlaying(dec, playing);
     }
 
