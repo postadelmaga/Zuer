@@ -39,7 +39,7 @@ const player_mod = if (@import("build_options").video) @import("decoders/player.
 
 // Audio del player (thread + device zicro). Solo con video attivo; altrimenti uno
 // stub, mai usato (gui chiama il path video sotto `if (has_video)` comptime).
-const AudioPlayer = if (@import("build_options").video) @import("audio_player.zig").AudioPlayer else struct {};
+pub const AudioPlayer = if (@import("build_options").video) @import("audio_player.zig").AudioPlayer else struct {};
 
 // Thread di decodifica video + coda di frame (vedi `video_decoder.zig`). Gated
 // come AudioPlayer: importa libav solo con il video attivo, stub vuoto altrimenti
@@ -281,26 +281,38 @@ pub fn installDetached(vs: *VideoState, opened: ?DetachedAudio) bool {
     return true;
 }
 
-/// Decoder + poster per la RIACCENSIONE del video (toggle 'v'): apre `path`
-/// (file o URL) da `start_s`. Con `audio_src` (l'audio era nel motore prima del
-/// toggle) la sessione riprende ANCHE l'audio — un'apertura, un clock — e
-/// `dec.audio_inside` dice al chiamante di chiudere l'`AudioPlayer` del toggle.
-/// Senza (ripiego FFmpeg) il video è muto e l'audio in corso resta il clock.
-/// Il chiamante installa `dec` in `VideoState` sotto `mutex`.
-pub const VideoOnly = struct { dec: *VideoDecoder, rgba: []align(4) u8, w: u32, h: u32 };
+/// Decoder + poster per la RIACCENSIONE del video (toggle 'v' o ripartenza del
+/// motore perso): apre `path` (file o URL) da `start_s`, passando SEMPRE anche
+/// `audio_src` (la sorgente audio vera della sessione, che per un DASH è l'URL
+/// audio). Con mpv l'audio è suo (`dec.audio_inside`); col ripiego FFmpeg, se
+/// `need_audio` è vero (ripartenza da un motore che aveva l'audio dentro, senza
+/// `AudioPlayer` già acceso) apre anche l'`AudioPlayer` fuori dal lock.
+/// Il chiamante installa tutto in `VideoState` sotto `mutex`.
+pub const VideoOnly = struct { dec: *VideoDecoder, audio: ?*AudioPlayer = null, rgba: []align(4) u8, w: u32, h: u32 };
 
-pub fn openVideoOnly(path: []const u8, audio_src: ?[]const u8, start_s: f64, gpa: std.mem.Allocator) !VideoOnly {
+pub fn openVideoOnly(path: []const u8, audio_src: []const u8, start_s: f64, need_audio: bool, gpa: std.mem.Allocator) !VideoOnly {
     if (comptime @import("build_options").video) {
         const path_z = try gpa.dupeSentinel(u8, path, 0);
         defer gpa.free(path_z);
         const r = try VideoDecoder.start(path_z.ptr, gpa, video_max_dim, .{
-            .audio = audio_src != null,
             .audio_url = audio_src,
             .start_s = start_s,
             .paused = true,
             .pitch = pitch_now.load(.monotonic),
         });
-        return .{ .dec = r.dec, .rgba = r.rgba, .w = r.w, .h = r.h };
+        errdefer r.dec.stopAndDestroy();
+        errdefer gpa.free(r.rgba);
+        var audio: ?*AudioPlayer = null;
+        if (!r.dec.audio_inside and need_audio) {
+            const asrc_z = try gpa.dupeSentinel(u8, audio_src, 0);
+            defer gpa.free(asrc_z);
+            audio = AudioPlayer.startPausedAt(asrc_z.ptr, gpa, r.dec.originSeconds());
+            if (audio) |a| {
+                a.loop.store(false, .monotonic);
+                a.setPitch(pitch_now.load(.monotonic));
+            }
+        }
+        return .{ .dec = r.dec, .audio = audio, .rgba = r.rgba, .w = r.w, .h = r.h };
     }
     return error.NoVideo;
 }
@@ -460,9 +472,6 @@ pub fn advanceVideo(sink: FrameSink, vs: *VideoState, dt: f32) bool {
             vs.audio_clk_prev = ac;
             audio_pos = ac;
         }
-        // Propaga play/pausa al backend mpv (se attivo): il suo pacing è
-        // indipendente dal nostro ring, non basta smettere di drenarlo.
-        dec.setPlaying(vs.playing);
     }
     // Durante il settle post-seek `pos_s` resta fermo al target finché il frame di
     // destinazione non è pronto (poi vi si aggancia): niente avanzamento wall-clock
@@ -474,12 +483,6 @@ pub fn advanceVideo(sink: FrameSink, vs: *VideoState, dt: f32) bool {
             const err = audio_pos - vs.pos_s;
             if (@abs(err) > threshold) {
                 vs.pos_s = audio_pos;
-                // Grande deriva: il backend FFmpeg si riaggancia da solo
-                // scartando frame dal ring (già gestito da `pickInto` sotto),
-                // ma mpv pacing per conto proprio — va risincronizzato con un
-                // vero seek, altrimenti resta fermo sull'ultimo frame finché
-                // non raggiunge naturalmente il nuovo target.
-                dec.resyncIfMpv(audio_pos);
             } else vs.pos_s += err * 0.05;
         }
     }

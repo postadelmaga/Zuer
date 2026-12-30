@@ -523,10 +523,12 @@ pub const PreparedInstall = union(enum) {
         first_w: u32 = 0,
         first_h: u32 = 0,
         av_src: ?[]u8 = null,
+        av_src_audio: ?[]u8 = null,
     },
     video_reopen: struct {
         expected_src: []const u8,
         dec: ?*videomod.VideoDecoder = null,
+        audio: ?*videomod.AudioPlayer = null,
         rgba: []align(4) u8 = &.{},
         w: u32 = 0,
         h: u32 = 0,
@@ -554,11 +556,16 @@ pub const PreparedInstall = union(enum) {
                 if (has_video and s.video_owned) s.video.deinit();
                 state.gpa.free(s.first_rgba);
                 if (s.av_src) |a| state.gpa.free(a);
+                if (s.av_src_audio) |a| state.gpa.free(a);
                 s.* = .{};
             },
             .video_reopen => |*r| {
-                if (has_video) if (r.dec) |d| d.stopAndDestroy();
+                if (has_video) {
+                    if (r.audio) |a| a.stopAndDestroy();
+                    if (r.dec) |d| d.stopAndDestroy();
+                }
                 state.gpa.free(r.rgba);
+                r.audio = null;
                 r.dec = null;
                 r.rgba = &.{};
             },
@@ -650,15 +657,18 @@ pub fn prepareStreamInstall(
     local: videomod.VideoState,
     first: videomod.VideoFirst,
     vurl: []const u8,
+    aurl: []const u8,
     title: []u8,
 ) !PreparedInstall {
-    const av_src = state.gpa.dupe(u8, vurl) catch |e| {
+    errdefer {
         var loc = local;
         if (has_video) loc.deinit();
         state.gpa.free(first.rgba);
         state.gpa.free(title);
-        return e;
-    };
+    }
+    const av_src = try state.gpa.dupe(u8, vurl);
+    errdefer state.gpa.free(av_src);
+    const av_src_audio: ?[]u8 = if (!std.mem.eql(u8, aurl, vurl)) try state.gpa.dupe(u8, aurl) else null;
     return .{ .stream = .{
         .title = title,
         .video = local,
@@ -667,6 +677,7 @@ pub fn prepareStreamInstall(
         .first_w = first.w,
         .first_h = first.h,
         .av_src = av_src,
+        .av_src_audio = av_src_audio,
     } };
 }
 
@@ -675,6 +686,7 @@ pub fn prepareVideoReopenInstall(expected_src: []const u8, vo: videomod.VideoOnl
     return .{ .video_reopen = .{
         .expected_src = expected_src,
         .dec = vo.dec,
+        .audio = vo.audio,
         .rgba = vo.rgba,
         .w = vo.w,
         .h = vo.h,
@@ -877,10 +889,25 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                 if (@abs(now_s - r.start_pos) > 0.03) dec.seekAndFlush(now_s);
                 vs.pos_s = now_s;
             } else {
-                // Ripiego FFmpeg (o mpv + AudioPlayer esterno con resyncIfMpv):
-                // il video è muto e l'audio del toggle resta il clock.
-                if (vs.audio) |a| a.loop.store(false, .monotonic);
-                vs.seek_to = now_s;
+                // Ripiego FFmpeg: se l'`AudioPlayer` del toggle sta già suonando
+                // continua senza interruzioni e resta il clock (solo il video fa
+                // seek); se mancava (es. ripartenza da un motore mpv perso) si
+                // installa quello aperto fuori dal lock e si posizionano entrambi.
+                if (vs.audio) |a| {
+                    a.loop.store(false, .monotonic);
+                    dec.seekAndFlush(now_s);
+                    vs.pos_s = now_s;
+                    vs.audio_clk_prev = -1;
+                    vs.settle_seek = true;
+                } else {
+                    if (r.audio) |a| {
+                        r.audio = null;
+                        a.loop.store(false, .monotonic);
+                        a.setPitch(vs.pitch);
+                        vs.audio = a;
+                    }
+                    vs.seek_to = now_s;
+                }
             }
             dec.setPlaying(vs.playing);
             state.gpa.free(state.shared.static_rgba);
@@ -1039,7 +1066,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                 if (c.video) |pv| {
                     c.video = null;
                     state.video = pv.vs;
-                    gui_state_mod.setAvSrcOwned(state, c.av_src, pv.has_video);
+                    gui_state_mod.setAvSrcOwned(state, c.av_src, null, pv.has_video);
                     c.av_src = null;
                     state.gpa.free(state.shared.static_rgba);
                     state.shared.static_serial +%= 1;
@@ -1050,7 +1077,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                     state.shared.is_text = false;
                     state.shared.is_table = false;
                 } else {
-                    gui_state_mod.setAvSrcOwned(state, null, false);
+                    gui_state_mod.setAvSrcOwned(state, null, null, false);
                 }
             }
         },
@@ -1060,8 +1087,9 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
             s.title = &.{};
             state.video = s.video;
             s.video_owned = false;
-            gui_state_mod.setAvSrcOwned(state, s.av_src, true);
+            gui_state_mod.setAvSrcOwned(state, s.av_src, s.av_src_audio, true);
             s.av_src = null;
+            s.av_src_audio = null;
 
             state.gpa.free(state.shared.static_rgba);
             state.shared.static_serial +%= 1;
@@ -1289,12 +1317,18 @@ pub fn toggleVideoTrack(state: *GuiAppState) void {
         state.shared.mutex.unlock(state.io);
         return;
     };
-    const pos = if (vs.audio) |a| a.clockSeconds() else vs.pos_s;
-    const audio_src: ?[]u8 = if (vs.detached_audio_src) |a| (state.gpa.dupe(u8, a) catch null) else null;
-    state.shared.mutex.unlock(state.io);
-    const t = std.Thread.spawn(.{}, videoReopenWorker, .{ state, src, audio_src, pos }) catch {
+    const audio_ref = vs.detached_audio_src orelse state.shared.av_src_audio orelse src_ref;
+    const audio_src = state.gpa.dupe(u8, audio_ref) catch {
         state.gpa.free(src);
-        if (audio_src) |a| state.gpa.free(a);
+        state.shared.mutex.unlock(state.io);
+        return;
+    };
+    const pos = if (vs.audio) |a| a.clockSeconds() else vs.pos_s;
+    const need_audio = vs.audio == null;
+    state.shared.mutex.unlock(state.io);
+    const t = std.Thread.spawn(.{}, videoReopenWorker, .{ state, src, audio_src, pos, need_audio }) catch {
+        state.gpa.free(src);
+        state.gpa.free(audio_src);
         return;
     };
     t.detach();
@@ -1344,16 +1378,21 @@ pub fn restartLostEngineLocked(state: *GuiAppState) void {
     const dec = vs.decoder orelse return;
     const src_ref = state.shared.av_src_video orelse return;
     const src = state.gpa.dupe(u8, src_ref) catch return;
-    const audio_src: ?[]u8 = if (dec.audio_inside) (state.gpa.dupe(u8, dec.audio_url_owned orelse dec.path_owned) catch null) else null;
+    const audio_ref = dec.audio_url_owned orelse state.shared.av_src_audio orelse src_ref;
+    const audio_src = state.gpa.dupe(u8, audio_ref) catch {
+        state.gpa.free(src);
+        return;
+    };
     const pos = dec.clockSeconds();
+    const need_audio = vs.audio == null;
     std.log.warn("zuer video: riparto il motore video da {d:.2} s", .{pos});
     vs.decoder = null;
     dec.stopAndDestroy();
     // Lo stato in cui `videoReopenWorker` installa (come a video spento).
     vs.audio_only = true;
-    const t = std.Thread.spawn(.{}, videoReopenWorker, .{ state, src, audio_src, pos }) catch {
+    const t = std.Thread.spawn(.{}, videoReopenWorker, .{ state, src, audio_src, pos, need_audio }) catch {
         state.gpa.free(src);
-        if (audio_src) |a| state.gpa.free(a);
+        state.gpa.free(audio_src);
         return;
     };
     t.detach();
@@ -1380,11 +1419,11 @@ fn audioDetachWorker(state: *GuiAppState, asrc: []u8, vsrc: ?[]u8) void {
 
 /// Thread di riaccensione del video (toggle 'v' o ripartenza motore): apre il
 /// container fuori dal lock, poi installa tramite il punto unico di commit.
-fn videoReopenWorker(state: *GuiAppState, src: []u8, audio_src: ?[]u8, pos: f64) void {
+fn videoReopenWorker(state: *GuiAppState, src: []u8, audio_src: []u8, pos: f64, need_audio: bool) void {
     defer state.gpa.free(src);
-    defer if (audio_src) |a| state.gpa.free(a);
+    defer state.gpa.free(audio_src);
     if (comptime !has_video) return;
-    const vo = videomod.openVideoOnly(src, audio_src, @max(pos, 0), state.gpa) catch |e| {
+    const vo = videomod.openVideoOnly(src, audio_src, @max(pos, 0), need_audio, state.gpa) catch |e| {
         std.debug.print("[video] riaccensione video fallita: {s}\n", .{@errorName(e)});
         return;
     };

@@ -202,7 +202,6 @@ pub const VideoDecoder = struct {
     fail_pos_bits: std.atomic.Value(u64) = .init(0),
     path_owned: [:0]const u8 = &[_:0]u8{},
     audio_url_owned: ?[:0]const u8 = null,
-    want_audio: bool = true,
     start_state: std.atomic.Value(StartState) = .init(.pending),
     /// Posizione di mpv (`time-pos`, bit di un f64): l'autorità temporale.
     clock_bits: std.atomic.Value(u64) = .init(0),
@@ -229,8 +228,6 @@ pub const VideoDecoder = struct {
         /// Traccia audio in un URL separato (stream DASH): solo il motore mpv la
         /// usa; col ripiego FFmpeg la apre `AudioPlayer`.
         audio_url: ?[]const u8 = null,
-        /// false: video muto (l'audio della sorgente suona già altrove).
-        audio: bool = true,
         /// Posizione di partenza (s): la sessione apre lì, senza un seek dopo.
         start_s: f64 = 0,
         /// La sessione resta in pausa dopo il primo frame finché `setPlaying(true)`:
@@ -316,7 +313,6 @@ pub const VideoDecoder = struct {
             .max_dim = max_dim,
             .duration_s = 0,
             .frame_rate = 0,
-            .want_audio = opts.audio,
             .start_s = opts.start_s,
             .presenter = presenter_global,
             .pause_req = .init(opts.paused),
@@ -491,13 +487,6 @@ pub const VideoDecoder = struct {
         return self.buffering.load(.monotonic);
     }
 
-    /// Se il motore è mpv ma l'audio suona altrove (`AudioPlayer`), una grande
-    /// deriva dal clock audio va tradotta in un vero seek: mpv fa pacing per
-    /// conto suo e non si riaggancia scartando frame come il motore FFmpeg.
-    pub fn resyncIfMpv(self: *VideoDecoder, seconds: f64) void {
-        if (self.backend == .mpv) self.seekAndFlush(seconds);
-    }
-
     /// Riposiziona a `seconds`: bumpa `gen` (i frame in coda della posizione
     /// vecchia diventano stale → scartati da `pickInto`) e delega il seek al
     /// thread. Non tocca gli indici della coda.
@@ -633,7 +622,7 @@ pub const VideoDecoder = struct {
                             self.tail.store(1, .release);
                             // L'audio della sorgente è di mpv (anche se non c'è: allora
                             // non serve nemmeno un `AudioPlayer`).
-                            self.audio_inside = self.want_audio;
+                            self.audio_inside = true;
                             const fps = m.frameRate();
                             self.frame_rate = if (fps > 0) fps else 30.0;
                             self.duration_s = self.durationSeconds();
@@ -1189,7 +1178,7 @@ const MpvEngine = if (mpv_enabled) struct {
         m.audio_url = s.audio_url_owned;
         // Prima di caricare: l'audio che mpv precarica passa già dal filtro giusto.
         m.setPitch(s.pitch_req.load(.monotonic));
-        if (!m.loadFile(s.path_owned, s.want_audio, s.start_s)) {
+        if (!m.loadFile(s.path_owned, true, s.start_s)) {
             // mpv ha rifiutato il comando: nessun evento in arrivo, si ripiega subito.
             std.log.warn("zuer video: mpv ha rifiutato loadfile", .{});
             s.finishStart(.failed);

@@ -1142,7 +1142,7 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
 
     // Prepara tutte le allocazioni FUORI dal lock (`PreparedInstall` + `id_copy`):
     // il commit sotto `shared.mutex` è infallibile.
-    var inst = nav.prepareStreamInstall(state, local, first, vurl, title) catch {
+    var inst = nav.prepareStreamInstall(state, local, first, vurl, res.aurl, title) catch {
         state.gpa.free(sub_urls);
         state.shared.mutex.lockUncancelable(state.io);
         state.shared.yt.opening = false;

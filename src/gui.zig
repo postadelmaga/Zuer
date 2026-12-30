@@ -2577,6 +2577,7 @@ pub fn main(init: std.process.Init) !void {
     defer file_explorer.deinit(&gui_state);
     defer home_mod.deinit(&gui_state);
     defer if (gui_state.shared.av_src_video) |s| gpa.free(s);
+    defer if (gui_state.shared.av_src_audio) |s| gpa.free(s);
 
     defer {
         gui_state.shared.source.deinit(gpa);

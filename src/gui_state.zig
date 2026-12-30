@@ -411,10 +411,13 @@ pub const GuiAppState = struct {
         pending_post_load: PendingPostLoad = .{},
 
         // Sorgenti A/V del player corrente (percorso locale o URL yt), possedute:
-        // servono al toggle 'v' (video ↔ solo audio) per riaprire il container
-        // video. `av_has_video` = la sorgente HA uno stream video (per gli mp3 il
-        // toggle non ha senso).
+        // servono al toggle 'v' (video ↔ solo audio) e alla ripartenza del motore
+        // per riaprire video e traccia audio (anche con tracce DASH separate dopo
+        // un avvio su FFmpeg). `av_src_audio` è null quando coincide con `av_src_video`.
+        // `av_has_video` = la sorgente HA uno stream video (per gli mp3 il toggle
+        // non ha senso).
         av_src_video: ?[]u8 = null,
+        av_src_audio: ?[]u8 = null,
         av_has_video: bool = false,
 
         /// Sostituisce `source` (liberando il precedente) e riallinea la vista
@@ -674,11 +677,14 @@ pub const GuiAppState = struct {
     }
 };
 
-/// Registra la sorgente video corrente del player in `Shared` prendendo possesso
-/// di `src_owned` (già duplicata fuori lock): infallibile sotto `shared.mutex`.
-pub fn setAvSrcOwned(state: *GuiAppState, src_owned: ?[]u8, src_has_video: bool) void {
+/// Registra le sorgenti A/V correnti del player in `Shared` prendendo possesso
+/// di `src_owned` e `audio_owned` (già duplicate fuori lock): infallibile sotto
+/// `shared.mutex`. `audio_owned` è null quando coincide col video.
+pub fn setAvSrcOwned(state: *GuiAppState, src_owned: ?[]u8, audio_owned: ?[]u8, src_has_video: bool) void {
     if (state.shared.av_src_video) |o| state.gpa.free(o);
+    if (state.shared.av_src_audio) |o| state.gpa.free(o);
     state.shared.av_src_video = src_owned;
+    state.shared.av_src_audio = audio_owned;
     state.shared.av_has_video = src_has_video;
 }
 

@@ -217,9 +217,11 @@ pub fn main(init: std.process.Init) !void {
             // Una seconda sessione sulla stessa sorgente da S secondi, in pausa: è
             // la riaccensione del video col tasto `v` (`openVideoOnly`).
             const at = try std.fmt.parseFloat(f64, args.next() orelse "1");
+            const asrc = if (std.c.getenv("ZUER_BENCH_AUDIO_URL")) |a| std.mem.span(a) else path;
             const t0 = nowNs();
-            if (video.openVideoOnly(path, path, at, gpa)) |vo| { // audio dentro, come `videoReopenWorker`
+            if (video.openVideoOnly(path, asrc, at, false, gpa)) |vo| { // audio dentro, come `videoReopenWorker`
                 std.debug.print("bench: open-at s={d:.1} ms={d:.1} ok=true\n", .{ at, @as(f64, @floatFromInt(nowNs() - t0)) / 1e6 });
+                if (vo.audio) |a| a.stopAndDestroy();
                 vo.dec.stopAndDestroy();
                 gpa.free(vo.rgba);
             } else |e| std.debug.print("bench: open-at s={d:.1} ms={d:.1} ok=false err={s}\n", .{ at, @as(f64, @floatFromInt(nowNs() - t0)) / 1e6, @errorName(e) });
