@@ -15,7 +15,7 @@ const layout = @import("layout.zig");
 const ui = @import("video_ui.zig");
 
 // Riesporta le primitive di disegno/hit-test estratte in `video_ui.zig` (#66):
-// i chiamanti (`gui.zig`, `input.zig`) continuano a raggiungerle via `videomod.*`.
+// i chiamanti (`gui.zig`, `render_worker.zig`, `input.zig`) continuano a raggiungerle via `videomod.*`.
 pub const drawOscBackground = ui.drawOscBackground;
 pub const drawOscilloscope = ui.drawOscilloscope;
 pub const FitRect = ui.FitRect;
@@ -322,7 +322,7 @@ pub fn setupAudio(vs: *VideoState, path: []const u8, gpa: std.mem.Allocator) !Vi
         const w: u32 = layout.audio_win_w;
         const h: u32 = layout.audio_win_h;
         // 4-byte aligned: drawOscBackground riempie le righe come parole u32
-        // (stesso pattern del framebuffer del worker in gui.zig).
+        // (stesso pattern del framebuffer del worker in render_worker.zig).
         const rgba = try gpa.alignedAlloc(u8, .@"4", @as(usize, w) * h * 4);
         drawOscBackground(rgba, w, h);
 

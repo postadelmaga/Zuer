@@ -42,7 +42,7 @@ pub const TabBarState = struct {
 
 /// Alpha-blend src-over di un colore sul pixel RGBA in `buf[idx..]` (alpha
 /// straight; il canale alpha resta il massimo tra esistente e copertura).
-/// Condiviso da selezione/evidenziazione, etichette (gui.zig) e controlli video.
+/// Condiviso da selezione/evidenziazione, etichette (render_worker.zig) e controlli video.
 pub fn blendPixel(buf: []u8, idx: usize, r: u8, g: u8, b: u8, a: u8) void {
     if (a == 0) return;
     if (buf[idx + 3] == 0) {

@@ -371,7 +371,7 @@ fn ensureRowVisible(app_state: *GuiAppState, win: *zrame.Window, sel: i32) void 
     const line_h: f32 = @floatFromInt(m.line_h);
     const pad_y: f32 = @floatFromInt(m.pad_y);
     const vp_h: f32 = @floatFromInt(win.contentPx().h);
-    // Banda header pinnata (riga 0), identica a quella di gui.zig/compose.
+    // Banda header pinnata (riga 0), identica a quella di render_worker.zig/compose.
     const header_h = pad_y + line_h;
     const row_top = pad_y + @as(f32, @floatFromInt(1 + sel)) * line_h; // riga dati
     const row_bot = row_top + line_h;

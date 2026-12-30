@@ -42,7 +42,8 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
 
 | File | Mestiere |
 |---|---|
-| `gui.zig` | avvio, finestra, render worker (a riposo su Linux dorme su `Wake` con scadenza 50 ms e si sveglia subito su input/install) |
+| `gui.zig` | avvio, finestra, callback di input e segnali |
+| `render_worker.zig` | ciclo del render worker diviso per ramo (spinner, media, testo, immagini, mesh, overlay, hires, consegna, traccia; a riposo su Linux dorme su `Wake` con scadenza 50 ms e si sveglia subito su input/install) |
 | `gui_state.zig` | stato condiviso, raggruppato per lock (`shared`, `nav`, `pf`); la sorgente aperta è la union `Shared.source` |
 | `nav.zig` | file della cartella, caricamento, prefetch dei vicini, installazione |
 | `input.zig` | tastiera, rotella, mouse, selezione, comandi di vista |
