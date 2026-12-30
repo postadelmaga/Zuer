@@ -176,6 +176,7 @@ default_border none
 default_floating_border none
 gaps inner 0
 gaps outer 0
+for_window [app_id="it.zuer.gui"] fullscreen enable
 EOF
 
 export XDG_RUNTIME_DIR="$WORK/r"
