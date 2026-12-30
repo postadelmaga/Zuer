@@ -394,14 +394,40 @@ pub const MipChain = struct {
 };
 
 /// Riduzione 2× a media di blocchi 2×2 (box filter), RGBA8 con SIMD a 4 canali
-/// per immagini opache.
+/// per immagini opache. Sopra `parallelPxThreshold()` divide per fasce di righe
+/// sullo scheduler (ereditando la priorità del thread chiamante).
 fn downsample2x(src: []const u8, sw: u32, dst: []u8, dw: u32, dh: u32) void {
+    const out_px = @as(usize, dw) * dh;
+    if (out_px >= parallelPxThreshold() and dh > parallel_band_rows and scheduler.get() != null) {
+        const Ctx = struct {
+            src: []const u8,
+            sw: u32,
+            dst: []u8,
+            dw: u32,
+            dh: u32,
+
+            fn run(raw: ?*anyopaque, band: usize) callconv(.c) void {
+                const c: *const @This() = @ptrCast(@alignCast(raw.?));
+                const y0 = @as(u32, @intCast(band)) * parallel_band_rows;
+                const y1 = @min(y0 + parallel_band_rows, c.dh);
+                downsample2xRows(c.src, c.sw, c.dst, c.dw, y0, y1);
+            }
+        };
+        var ctx = Ctx{ .src = src, .sw = sw, .dst = dst, .dw = dw, .dh = dh };
+        const n_bands = (dh + parallel_band_rows - 1) / parallel_band_rows;
+        scheduler.parallelForGlobal(n_bands, &ctx, Ctx.run);
+        return;
+    }
+    downsample2xRows(src, sw, dst, dw, 0, dh);
+}
+
+fn downsample2xRows(src: []const u8, sw: u32, dst: []u8, dw: u32, y_begin: u32, y_end: u32) void {
     @setRuntimeSafety(false);
     const V4 = @Vector(4, u16);
     const two: V4 = @splat(2);
     const stride: usize = @as(usize, sw) * 4;
-    var y: u32 = 0;
-    while (y < dh) : (y += 1) {
+    var y = y_begin;
+    while (y < y_end) : (y += 1) {
         const r0 = @as(usize, y) * 2 * stride;
         const r1 = r0 + stride;
         const doff = @as(usize, y) * dw * 4;
@@ -423,12 +449,37 @@ fn downsample2x(src: []const u8, sw: u32, dst: []u8, dw: u32, dh: u32) void {
 /// sui bordi tra pixel opachi e pixel trasparenti. Scorciatoie bit-identiche
 /// quando i 4 pixel del blocco sono tutti opachi (shift) o tutti trasparenti.
 fn downsample2xAlpha(src: []const u8, sw: u32, dst: []u8, dw: u32, dh: u32) void {
+    const out_px = @as(usize, dw) * dh;
+    if (out_px >= parallelPxThreshold() and dh > parallel_band_rows and scheduler.get() != null) {
+        const Ctx = struct {
+            src: []const u8,
+            sw: u32,
+            dst: []u8,
+            dw: u32,
+            dh: u32,
+
+            fn run(raw: ?*anyopaque, band: usize) callconv(.c) void {
+                const c: *const @This() = @ptrCast(@alignCast(raw.?));
+                const y0 = @as(u32, @intCast(band)) * parallel_band_rows;
+                const y1 = @min(y0 + parallel_band_rows, c.dh);
+                downsample2xAlphaRows(c.src, c.sw, c.dst, c.dw, y0, y1);
+            }
+        };
+        var ctx = Ctx{ .src = src, .sw = sw, .dst = dst, .dw = dw, .dh = dh };
+        const n_bands = (dh + parallel_band_rows - 1) / parallel_band_rows;
+        scheduler.parallelForGlobal(n_bands, &ctx, Ctx.run);
+        return;
+    }
+    downsample2xAlphaRows(src, sw, dst, dw, 0, dh);
+}
+
+fn downsample2xAlphaRows(src: []const u8, sw: u32, dst: []u8, dw: u32, y_begin: u32, y_end: u32) void {
     @setRuntimeSafety(false);
     const V4 = @Vector(4, u16);
     const two: V4 = @splat(2);
     const stride: usize = @as(usize, sw) * 4;
-    var y: u32 = 0;
-    while (y < dh) : (y += 1) {
+    var y = y_begin;
+    while (y < y_end) : (y += 1) {
         const r0 = @as(usize, y) * 2 * stride;
         const r1 = r0 + stride;
         const doff = @as(usize, y) * dw * 4;
@@ -1758,6 +1809,35 @@ test "parallelo identico al byte al seriale: bilineare, quattro rotazioni e alph
                 scheduler.deinitGlobal();
                 try std.testing.expectEqualSlices(u8, out_ser, out_par);
             }
+        }
+    }
+
+    // MipChain.ensure (opaco e con alpha): livelli identici al byte tra seriale e parallelo.
+    const mw: u32 = 640;
+    const mh: u32 = 520;
+    const msrc = try gpa.alignedAlloc(u8, .@"4", @as(usize, mw) * mh * 4);
+    defer gpa.free(msrc);
+    rnd.bytes(msrc);
+    for (0..@as(usize, mw) * mh) |idx| {
+        if (idx % 5 == 0) msrc[idx * 4 + 3] = 255 else if (idx % 5 == 1) msrc[idx * 4 + 3] = 0;
+    }
+    for ([_]bool{ false, true }) |has_alpha| {
+        var mc_ser: MipChain = .{};
+        defer mc_ser.deinit(gpa);
+        mc_ser.ensure(gpa, msrc, mw, mh, 1, has_alpha);
+
+        test_parallel_px_threshold = 1;
+        scheduler.initGlobal(th.io(), .{ .workers = 3 });
+        scheduler.setThreadPriority(.interactive);
+        var mc_par: MipChain = .{};
+        defer mc_par.deinit(gpa);
+        mc_par.ensure(gpa, msrc, mw, mh, 1, has_alpha);
+        scheduler.deinitGlobal();
+
+        try std.testing.expectEqual(mc_ser.n, mc_par.n);
+        try std.testing.expect(mc_ser.n >= 2);
+        for (1..mc_ser.n) |li| {
+            try std.testing.expectEqualSlices(u8, mc_ser.levels[li], mc_par.levels[li]);
         }
     }
 }
