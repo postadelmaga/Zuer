@@ -722,6 +722,17 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
     {
+        // Stato e tipi puri della ricerca YouTube (#85).
+        const t = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/yt_state.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }) });
+        t.root_module.addImport("zicro", dep_zicro.module("zicro"));
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+    {
         // Client D-Bus condiviso (stampa via portale, FileManager1, tema sistema).
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("src/dbus.zig"),

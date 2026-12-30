@@ -18,8 +18,8 @@ const text_render = @import("text_render.zig");
 const videomod = @import("video.zig");
 const anim_ctrl = @import("anim_ctrl.zig");
 const follow_mod = @import("follow.zig");
-// Ricerca YouTube (overlay tasto `y`): stato dentro `Shared`, logica nel modulo.
-const yt_search = @import("yt_search.zig");
+// Ricerca YouTube (overlay tasto `y`): stato puro in `yt_state.zig`.
+const yt_state = @import("yt_state.zig");
 // Esploratore file (overlay tasto `e`): stesso schema dell'overlay YouTube.
 const file_explorer = @import("file_explorer.zig");
 // Schermata iniziale (avvio senza argomenti, #88).
@@ -356,9 +356,9 @@ pub const GuiAppState = struct {
         // `applyDecoded`, letta dall'input e dall'overlay di compose.
         table_sel_row: i32 = -1,
 
-        // Overlay di ricerca YouTube (tasto `y`): query, risultati e flag dei
+        // Overlay di ricerca YouTube (tasto `y`): query, risultati e stato dei
         // worker yt-dlp. Come tutto in `Shared`, ogni accesso sotto `mutex`.
-        yt: yt_search.YtState = .{},
+        yt: yt_state.YtState = .{},
 
         // Esploratore file (tasto `e`): cartella corrente, voci e miniature.
         // Come tutto in `Shared`, ogni accesso sotto `mutex`.

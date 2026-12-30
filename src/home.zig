@@ -19,7 +19,6 @@ const card_grid = @import("card_grid.zig");
 const scheduler = @import("scheduler.zig");
 const nav = @import("nav.zig");
 const file_explorer = @import("file_explorer.zig");
-const yt_search = @import("yt_search.zig");
 const decoder_mod = @import("decoder.zig");
 const gui_state_mod = @import("gui_state.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
@@ -46,6 +45,10 @@ const KEY_PGDOWN: u32 = 109;
 const KEY_DELETE: u32 = 111;
 
 pub const ActionId = enum { explore, youtube, help };
+
+/// Esito di `handleKey` / `handleMouse`: permette al chiamante (`input.zig`)
+/// di aprire l'overlay YouTube senza far dipendere `home.zig` da `yt_backend.zig`.
+pub const HandleResult = enum { unhandled, handled, open_yt, open_yt_swallow };
 
 pub const ActionDef = struct {
     id: ActionId,
@@ -99,6 +102,24 @@ pub const State = struct {
         self.gen +%= 1;
         return self.gen;
     }
+
+    /// Chiude la schermata iniziale senza dipendere da `GuiAppState`.
+    /// Ritorna true se era attiva.
+    pub fn close(h: *State, gpa: std.mem.Allocator) bool {
+        if (!h.isActive()) return false;
+        h.setActive(false);
+        _ = h.bumpGeneration();
+        h.checking = false;
+        h.hover_action = -1;
+        h.hover_remove = -1;
+        h.first_card_center = .{ -1, -1 };
+        _ = h.scroll.onRelease();
+        if (h.err) |e| {
+            gpa.free(e);
+            h.err = null;
+        }
+        return true;
+    }
 };
 
 /// Libera tutto lo stato posseduto (chiamata al deinit della GUI).
@@ -122,20 +143,9 @@ fn setErrLocked(state: *GuiAppState, msg: []const u8) void {
 
 /// Chiude la schermata iniziale (sotto `shared.mutex`).
 pub fn closeLocked(state: *GuiAppState) void {
-    const h = &state.shared.home;
-    if (!h.isActive()) return;
-    h.setActive(false);
-    _ = h.bumpGeneration();
-    h.checking = false;
-    h.hover_action = -1;
-    h.hover_remove = -1;
-    h.first_card_center = .{ -1, -1 };
-    _ = h.scroll.onRelease();
-    if (h.err) |e| {
-        state.gpa.free(e);
-        h.err = null;
+    if (state.shared.home.close(state.gpa)) {
+        state.shared.file_changed = true;
     }
-    state.shared.file_changed = true;
 }
 
 /// Attiva la schermata iniziale sotto `shared.mutex` e ritorna la generazione
@@ -413,26 +423,18 @@ fn removeAtIndexLocked(state: *GuiAppState, idx: usize) ?[]u8 {
     return removed_path;
 }
 
-fn runAction(state: *GuiAppState, id: ActionId) void {
+fn runAction(state: *GuiAppState, id: ActionId) HandleResult {
     switch (id) {
         .explore => {
             state.shared.mutex.lockUncancelable(state.io);
             closeLocked(state);
             state.shared.mutex.unlock(state.io);
             file_explorer.openDefault(state);
+            return .handled;
         },
         .youtube => {
-            if (comptime !has_video) return;
-            state.shared.mutex.lockUncancelable(state.io);
-            closeLocked(state);
-            const yt = &state.shared.yt;
-            yt.setActive(true);
-            yt.prewarm_sel = -2;
-            yt_search.populateDemoIfEnabledLocked(state);
-            yt_search.ensureQueueLoaded(state);
-            _ = yt.scroll.onRelease();
-            state.shared.file_changed = true;
-            state.shared.mutex.unlock(state.io);
+            if (comptime !has_video) return .handled;
+            return .open_yt;
         },
         .help => {
             state.shared.mutex.lockUncancelable(state.io);
@@ -440,6 +442,7 @@ fn runAction(state: *GuiAppState, id: ActionId) void {
             state.shared.info = false;
             state.shared.file_changed = true;
             state.shared.mutex.unlock(state.io);
+            return .handled;
         },
     }
 }
@@ -447,24 +450,24 @@ fn runAction(state: *GuiAppState, id: ActionId) void {
 // ── Tastiera ─────────────────────────────────────────────────────────────────
 
 /// Gestisce la tastiera quando la schermata iniziale è attiva.
-/// Ritorna true se il tasto è stato consumato.
 /// Lascia passare `h` (popup Guida) e `Ctrl+*` al chiamante.
-pub fn handleKey(state: *GuiAppState, win: *zrame.Window, key: u32) bool {
-    if (!state.shared.home.isActive()) return false;
-    if (state.ctrl_down) return false;
-    if (key == KEY_H) return false;
+pub fn handleKey(state: *GuiAppState, win: *zrame.Window, key: u32) HandleResult {
+    if (!state.shared.home.isActive()) return .unhandled;
+    if (state.ctrl_down) return .unhandled;
+    if (key == KEY_H) return .unhandled;
 
     var open_path: ?[]u8 = null;
     var open_is_dir = false;
     var remove_path: ?[]u8 = null;
     var action_to_run: ?ActionId = null;
+    var open_yt = false;
     var close_win = false;
 
     {
         state.shared.mutex.lockUncancelable(state.io);
         defer state.shared.mutex.unlock(state.io);
         const h = &state.shared.home;
-        if (!h.isActive()) return false;
+        if (!h.isActive()) return .unhandled;
         const n: i32 = @intCast(h.items.len);
         const cols: i32 = @max(h.grid_cols, card_grid.min_cols);
 
@@ -472,17 +475,7 @@ pub fn handleKey(state: *GuiAppState, win: *zrame.Window, key: u32) bool {
             KEY_ESC => close_win = true,
             KEY_E => action_to_run = .explore,
             KEY_Y => {
-                if (comptime has_video) {
-                    closeLocked(state);
-                    const yt = &state.shared.yt;
-                    yt.setActive(true);
-                    yt.prewarm_sel = -2;
-                    yt_search.populateDemoIfEnabledLocked(state);
-                    yt_search.ensureQueueLoaded(state);
-                    yt.swallow_text = true;
-                    _ = yt.scroll.onRelease();
-                    state.shared.file_changed = true;
-                }
+                if (comptime has_video) open_yt = true;
             },
             KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN => {
                 if (n > 0) {
@@ -522,29 +515,29 @@ pub fn handleKey(state: *GuiAppState, win: *zrame.Window, key: u32) bool {
                     remove_path = removeAtIndexLocked(state, @intCast(h.sel));
                 }
             },
-            else => return false,
+            else => return .unhandled,
         }
     }
 
+    if (open_yt) return .open_yt_swallow;
     if (close_win) {
         if (win.fullscreen) win.toggleFullscreen() else win.close();
-        return true;
+        return .handled;
     }
     if (action_to_run) |a| {
-        runAction(state, a);
-        return true;
+        return runAction(state, a);
     }
     if (remove_path) |p| {
         defer state.gpa.free(p);
         removeAsync(state, p);
-        return true;
+        return .handled;
     }
     if (open_path) |p| {
         defer state.gpa.free(p);
         openRecent(state, p, open_is_dir);
-        return true;
+        return .handled;
     }
-    return true;
+    return .handled;
 }
 
 // ── Geometria ────────────────────────────────────────────────────────────────
@@ -692,8 +685,8 @@ pub fn handleWheel(state: *GuiAppState, axis: u32, value: f32) bool {
     return true;
 }
 
-pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEvent) bool {
-    if (!state.shared.home.isActive()) return false;
+pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEvent) HandleResult {
+    if (!state.shared.home.isActive()) return .unhandled;
     var act_run: ?ActionId = null;
     var open_path: ?[]u8 = null;
     var open_is_dir = false;
@@ -705,7 +698,7 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
         state.shared.mutex.lockUncancelable(state.io);
         defer state.shared.mutex.unlock(state.io);
         const h = &state.shared.home;
-        if (!h.isActive()) return false;
+        if (!h.isActive()) return .unhandled;
         const cpx = win.contentPx();
         const lay = layoutFor(cpx.w, cpx.h, win.scaleFactor(), h.items.len, defs.len, h.err != null);
         h.grid_cols = lay.cols;
@@ -752,9 +745,9 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
                 if (event.button == 0x111) {
                     // Tasto destro: sposta la finestra, come altrove.
                     if (event.kind == .press) win.beginMove();
-                    return true;
+                    return .handled;
                 }
-                if (event.button != 0x110) return true;
+                if (event.button != 0x110) return .handled;
                 if (event.kind != .press) {
                     if (h.scroll.onRelease()) state.shared.file_changed = true;
                 } else hit: {
@@ -798,7 +791,7 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
     }
 
     if (act_run) |a| {
-        runAction(state, a);
+        return runAction(state, a);
     } else if (remove_path) |p| {
         defer state.gpa.free(p);
         removeAsync(state, p);
@@ -806,7 +799,7 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
         defer state.gpa.free(p);
         openRecent(state, p, open_is_dir);
     }
-    return consumed;
+    return if (consumed) .handled else .unhandled;
 }
 
 // ── Formattazione etichette ──────────────────────────────────────────────────

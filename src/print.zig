@@ -22,7 +22,7 @@ const zicro = @import("zicro");
 const paint = zicro.paint;
 const glyph = @import("glyph.zig");
 const ui_theme = @import("ui_theme.zig");
-const yt_search = @import("yt_search.zig");
+const overlay_ui = @import("overlay_ui.zig");
 const decoder_mod = @import("decoder.zig");
 const print_pdf = @import("print_pdf.zig");
 const diskcache = @import("diskcache.zig");
@@ -677,7 +677,7 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, ui: *const Ui, th:
     canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pw), @floatFromInt(ph), 14.0, th.panel_bg);
     var y = py + pad;
     for (lines[0..n]) |l| {
-        _ = yt_search.drawText(buf, W, H, raster, px + pad, y + raster.ascent, l.t, l.c, pw - 2 * pad);
+        _ = overlay_ui.drawMonoText(buf, W, H, raster, px + pad, y + raster.ascent, l.t, l.c, pw - 2 * pad);
         y += line_h;
     }
 }

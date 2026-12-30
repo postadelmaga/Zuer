@@ -37,7 +37,9 @@ const freeTextLines = gui_state_mod.freeTextLines;
 const nav = @import("nav.zig");
 // Callback input zrame (tastiera/rotella/mouse) + comandi di vista.
 const input = @import("input.zig");
-// Ricerca YouTube (overlay tasto `y`): stato in Shared, ricerca/streaming yt-dlp.
+// Ricerca YouTube (overlay tasto `y`): stato in `yt_state`, logica/yt-dlp in `yt_backend`, UI in `yt_search`.
+const yt_state = @import("yt_state.zig");
+const yt_backend = @import("yt_backend.zig");
 const yt_search = @import("yt_search.zig");
 const help_popup = @import("help_popup.zig");
 const info_popup = @import("info_popup.zig");
@@ -1280,7 +1282,9 @@ fn renderWorker(
             // finestra. `static_w/h` seguono la finestra così il fit-rect è pieno e
             // l'hit-test dei controlli (che usa le stesse dimensioni) resta corretto.
             if (!vs.audio_only) if (vs.decoder) |dec| {
-                if (dec.engineLost()) nav.restartLostEngineLocked(state) else if (dec.takeStreamFailed()) |at| nav.streamFailedLocked(state, at);
+                if (dec.engineLost()) nav.restartLostEngineLocked(state) else if (dec.takeStreamFailed()) |at| {
+                    if (!yt_backend.streamFailed(state, at)) nav.streamFailedLocked(state);
+                }
             };
             const audio_only = vs.audio_only;
             // Taglia di presentazione al produttore: i prossimi frame arrivano
@@ -1309,7 +1313,7 @@ fn renderWorker(
                 .h = &state.shared.static_h,
             }, vs, frame_dt);
             // Stream YouTube: qualità Auto che sale con la vista, coda a fine video.
-            yt_search.tickStream(state, cur_h, frame_dt);
+            yt_backend.tickStream(state, cur_h, frame_dt);
             // Auto-hide: controlli visibili in pausa, durante lo scrubbing o entro
             // 2.5 s dall'ultimo movimento del mouse; poi sfumano (fade ~8/s).
             vs.idle_s += frame_dt;
@@ -1406,7 +1410,7 @@ fn renderWorker(
                     // Sottotitoli YouTube (toggle `c`): cue corrente sopra i controlli,
                     // sotto ogni overlay. Stato letto sotto lock (siamo dentro `mutex`).
                     if (!audio_only and state.shared.yt.subs_on) {
-                        if (yt_search.currentSubText(state, vs.pos_s)) |sub_txt| {
+                        if (yt_backend.currentSubText(state, vs.pos_s)) |sub_txt| {
                             if (sub_raster) |*r| videomod.drawSubtitle(composited_rgba.*, fr.w, fr.h, r, sub_txt);
                         }
                     }
@@ -2459,7 +2463,7 @@ pub fn main(init: std.process.Init) !void {
     // Link YouTube come argomento: niente risoluzione file — si apre
     // direttamente lo stream nel player nativo (yt-dlp risolve titolo e URL su
     // un thread mentre il worker mostra lo spinner, vedi openById più sotto).
-    const yt_id: ?[]const u8 = if (has_video and !empty_start) yt_search.videoIdFromUrl(arg_path) else null;
+    const yt_id: ?[]const u8 = if (has_video and !empty_start) yt_state.videoIdFromUrl(arg_path) else null;
     const arg_stat_kind: ?std.Io.File.Kind = if (!empty_start and yt_id == null) blk: {
         if (std.Io.Dir.cwd().statFile(io, arg_path, .{})) |st| break :blk st.kind else |_| break :blk null;
     } else null;
@@ -2560,7 +2564,7 @@ pub fn main(init: std.process.Init) !void {
     defer gui_state.md_parsed.deinit();
     defer gui_state_mod.freeTextDoc(&gui_state);
     defer if (has_video) gui_state.video.deinit();
-    defer yt_search.deinit(&gui_state);
+    defer gui_state.shared.yt.deinit(gpa);
     defer file_explorer.deinit(&gui_state);
     defer home_mod.deinit(&gui_state);
     defer if (gui_state.shared.av_src_video) |s| gpa.free(s);
@@ -2741,7 +2745,7 @@ pub fn main(init: std.process.Init) !void {
         // detached (stesso percorso di Invio nell'overlay di ricerca); un
         // eventuale errore compare nell'overlay al posto dello spinner.
         gui_state.shared.mutex.lockUncancelable(io);
-        yt_search.openById(&gui_state, vid);
+        yt_backend.openById(&gui_state, vid);
         gui_state.shared.mutex.unlock(io);
     }
 

@@ -11,7 +11,7 @@ const zicro = @import("zicro");
 const paint = zicro.paint;
 const glyph = @import("glyph.zig");
 const ui_theme = @import("ui_theme.zig");
-const yt_search = @import("yt_search.zig");
+const overlay_ui = @import("overlay_ui.zig");
 
 const Entry = struct { k: []const u8, d: []const u8 };
 const Section = struct { title: []const u8, entries: []const Entry };
@@ -122,12 +122,12 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, th: *const ui_them
         }
         const x = px + pad + col * (col_w + pad);
         const max_w = px + pw - pad - x;
-        if (y + line_h <= y_end) _ = yt_search.drawText(buf, W, H, raster, x, y + raster.ascent, s.title, th.accent_rgb, max_w);
+        if (y + line_h <= y_end) _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, s.title, th.accent_rgb, max_w);
         y += line_h;
         for (s.entries) |e| {
             if (y + line_h > y_end) break;
-            _ = yt_search.drawText(buf, W, H, raster, x, y + raster.ascent, e.k, th.fg, @min(max_w, (key_cols - 1) * adv));
-            _ = yt_search.drawText(buf, W, H, raster, x + key_cols * adv, y + raster.ascent, e.d, th.dim, max_w - key_cols * adv);
+            _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, e.k, th.fg, @min(max_w, (key_cols - 1) * adv));
+            _ = overlay_ui.drawMonoText(buf, W, H, raster, x + key_cols * adv, y + raster.ascent, e.d, th.dim, max_w - key_cols * adv);
             y += line_h;
         }
         y += line_h;

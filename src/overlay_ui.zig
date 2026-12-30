@@ -302,6 +302,44 @@ pub fn badgeBR(canvas: *paint.Canvas, buf: []u8, W: u32, H: u32, f: *glyph.Raste
     _ = text(buf, W, H, f, bx + 6, by + 3 + f.ascent, s, media_badge_fg, .{ .clip = clip });
 }
 
+/// Testo monospazio troncato a `max_w` px; ritorna la larghezza usata.
+/// Usata dai popup (`help_popup`, `info_popup`, `print`).
+pub fn drawMonoText(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, x: i32, baseline: i32, s: []const u8, rgb: [3]u8, max_w: i32) i32 {
+    const wi: i32 = @intCast(W);
+    const hi: i32 = @intCast(H);
+    const cell = raster.advance;
+    if (cell <= 0 or max_w <= 0) return 0;
+    var pen_x = x;
+    var view = std.unicode.Utf8View.init(s) catch return 0;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (pen_x + cell > x + max_w) break;
+        const gph = raster.getGlyph(.regular, cp) catch {
+            pen_x += cell;
+            continue;
+        };
+        if (gph.bitmap.len != 0) {
+            const gx0 = pen_x + gph.xoff;
+            const gy0 = baseline + gph.yoff;
+            var gy: i32 = 0;
+            while (gy < gph.h) : (gy += 1) {
+                const py = gy0 + gy;
+                if (py < 0 or py >= hi) continue;
+                var gx: i32 = 0;
+                while (gx < gph.w) : (gx += 1) {
+                    const px = gx0 + gx;
+                    if (px < 0 or px >= wi) continue;
+                    const cov = gph.bitmap[@intCast(gy * gph.w + gx)];
+                    if (cov == 0) continue;
+                    blendPx(buf, @intCast((py * wi + px) * 4), rgb, cov);
+                }
+            }
+        }
+        pen_x += cell;
+    }
+    return pen_x - x;
+}
+
 /// Lente d'ingrandimento centrata in `cx,cy` (campo di ricerca).
 pub fn searchIcon(canvas: *paint.Canvas, cx: f32, cy: f32, size: f32, color: paint.Color) void {
     const r = size * 0.32;

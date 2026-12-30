@@ -9,7 +9,7 @@ const zicro = @import("zicro");
 const paint = zicro.paint;
 const glyph = @import("glyph.zig");
 const ui_theme = @import("ui_theme.zig");
-const yt_search = @import("yt_search.zig");
+const overlay_ui = @import("overlay_ui.zig");
 const decoder_mod = @import("decoder.zig");
 const gui_state_mod = @import("gui_state.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
@@ -314,17 +314,17 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, card: *const Card,
     const y_end = py + ph - pad;
     var y = py + pad;
     var tb: [256]u8 = undefined;
-    _ = yt_search.drawText(buf, W, H, raster, x, y + raster.ascent, ellipsize(&tb, card.title.slice(), cols), th.fg, inner_w);
+    _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, ellipsize(&tb, card.title.slice(), cols), th.fg, inner_w);
     y += line_h + @divTrunc(line_h, 2);
     const vcols = cols -| label_cols;
     for (card.rows[0..card.n]) |*r| {
         if (y + line_h > y_end) break;
-        _ = yt_search.drawText(buf, W, H, raster, x, y + raster.ascent, r.label, th.accent_rgb, (label_cols - 1) * adv);
+        _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, r.label, th.accent_rgb, (label_cols - 1) * adv);
         var vb: [256]u8 = undefined;
-        _ = yt_search.drawText(buf, W, H, raster, x + label_cols * adv, y + raster.ascent, ellipsize(&vb, r.value.slice(), vcols), th.value_fg, inner_w - label_cols * adv);
+        _ = overlay_ui.drawMonoText(buf, W, H, raster, x + label_cols * adv, y + raster.ascent, ellipsize(&vb, r.value.slice(), vcols), th.value_fg, inner_w - label_cols * adv);
         y += line_h;
     }
     if (y + line_h <= y_end + 4) {
-        _ = yt_search.drawText(buf, W, H, raster, x, y + @divTrunc(line_h, 2) + raster.ascent, "i  Esc  chiudi", th.faint, inner_w);
+        _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + @divTrunc(line_h, 2) + raster.ascent, "i  Esc  chiudi", th.faint, inner_w);
     }
 }

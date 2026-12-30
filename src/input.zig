@@ -19,6 +19,8 @@ const reveal = @import("reveal.zig");
 // Player video nativo: hit-test dei controlli overlay e seek da tastiera/mouse.
 const videomod = @import("video.zig");
 const nav = @import("nav.zig");
+const yt_state = @import("yt_state.zig");
+const yt_backend = @import("yt_backend.zig");
 const yt_search = @import("yt_search.zig");
 const file_explorer = @import("file_explorer.zig");
 const home_mod = @import("home.zig");
@@ -600,26 +602,23 @@ fn toggleVoxel(app_state: *GuiAppState) void {
 /// griglia: ←/→ muovono il caret o la card di conseguenza; ↓ dal campo entra
 /// nella griglia, ↑ dalla prima riga torna al campo. Shift/Ctrl+frecce, Home,
 /// End, Backspace e Canc lavorano sempre sul testo (zicro.line_edit).
+fn openYtOverlay(app_state: *GuiAppState, swallow_text: bool) void {
+    app_state.shared.mutex.lockUncancelable(app_state.io);
+    defer app_state.shared.mutex.unlock(app_state.io);
+    yt_backend.openOverlayLocked(app_state, swallow_text);
+}
+
 fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
     var need_save_queue = false;
     var home_refresh_gen: ?u32 = null;
-    defer if (need_save_queue) yt_search.saveQueue(app_state);
+    defer if (need_save_queue) yt_backend.saveQueue(app_state);
     defer if (home_refresh_gen) |g| home_mod.submitRefresh(app_state, g);
     app_state.shared.mutex.lockUncancelable(app_state.io);
     defer app_state.shared.mutex.unlock(app_state.io);
     const yt = &app_state.shared.yt;
     if (!yt.isActive()) {
         if (key == KEY_Y and !app_state.ctrl_down and build_options.video) {
-            home_mod.closeLocked(app_state);
-            yt.setActive(true);
-            yt.prewarm_sel = -2; // overlay appena aperto: il motore si preavvia di nuovo
-            yt_search.populateDemoIfEnabledLocked(app_state);
-            yt_search.ensureQueueLoaded(app_state);
-            // Il 'y' di apertura genera anche un evento testo (on_text è
-            // additivo a on_key): non deve finire nella query.
-            yt.swallow_text = true;
-            _ = yt.scroll.onRelease();
-            app_state.shared.file_changed = true;
+            yt_backend.openOverlayLocked(app_state, true);
             return true;
         }
         return false;
@@ -628,23 +627,23 @@ fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
     const shift = app_state.shift_down;
     if (app_state.ctrl_down) {
         switch (key) {
-            KEY_A => yt_search.editQuery(app_state, .select_all),
-            KEY_X => yt_search.editQuery(app_state, .cut),
-            KEY_BACKSPACE => yt_search.editQuery(app_state, .{ .backspace = true }),
-            KEY_DELETE => yt_search.editQuery(app_state, .{ .delete = true }),
-            KEY_LEFT => yt_search.editQuery(app_state, .{ .left = .{ .word = true, .extend = shift } }),
-            KEY_RIGHT => yt_search.editQuery(app_state, .{ .right = .{ .word = true, .extend = shift } }),
-            KEY_HOME => yt_search.editQuery(app_state, .{ .home = shift }),
-            KEY_END => yt_search.editQuery(app_state, .{ .end = shift }),
+            KEY_A => yt_backend.editQuery(app_state, .select_all),
+            KEY_X => yt_backend.editQuery(app_state, .cut),
+            KEY_BACKSPACE => yt_backend.editQuery(app_state, .{ .backspace = true }),
+            KEY_DELETE => yt_backend.editQuery(app_state, .{ .delete = true }),
+            KEY_LEFT => yt_backend.editQuery(app_state, .{ .left = .{ .word = true, .extend = shift } }),
+            KEY_RIGHT => yt_backend.editQuery(app_state, .{ .right = .{ .word = true, .extend = shift } }),
+            KEY_HOME => yt_backend.editQuery(app_state, .{ .home = shift }),
+            KEY_END => yt_backend.editQuery(app_state, .{ .end = shift }),
             // Con una card selezionata copia il link del video; con Ctrl+A
             // (o senza risultati) copia la query.
-            KEY_C => yt_search.copyQueryOrLink(app_state),
-            KEY_V => yt_search.startPaste(app_state),
+            KEY_C => yt_backend.copyQueryOrLink(app_state),
+            KEY_V => yt_backend.startPaste(app_state),
             // Ctrl+O: apri nel browser la pagina YouTube della card selezionata
             // (la `o` nuda è testo per la query, quindi serve il modificatore).
-            KEY_O => yt_search.openPageLocked(app_state),
+            KEY_O => yt_backend.openPageLocked(app_state),
             // Ctrl+Invio: la card selezionata entra nella coda (o ne esce).
-            KEY_ENTER => need_save_queue = yt_search.toggleQueueAtLocked(app_state, yt.sel),
+            KEY_ENTER => need_save_queue = yt_backend.toggleQueueAtLocked(app_state, yt.sel),
             else => {},
         }
         return true;
@@ -659,8 +658,8 @@ fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
             app_state.shared.file_changed = true;
         },
         KEY_LEFT, KEY_RIGHT => if (shift or yt.sel < 0) {
-            const m: yt_search.Move = .{ .word = false, .extend = shift };
-            yt_search.editQuery(app_state, if (key == KEY_LEFT) .{ .left = m } else .{ .right = m });
+            const m: yt_state.Move = .{ .word = false, .extend = shift };
+            yt_backend.editQuery(app_state, if (key == KEY_LEFT) .{ .left = m } else .{ .right = m });
         } else gridStep(app_state, key),
         KEY_UP => {
             const cols = @max(yt.grid_cols, card_grid.min_cols);
@@ -670,17 +669,17 @@ fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
             } else if (yt.sel >= 0) gridStep(app_state, key);
         },
         KEY_DOWN => if (yt.sel < 0) {
-            if (yt_search.shown(yt).len > 0) {
+            if (yt_state.shown(yt).len > 0) {
                 yt.sel = 0;
                 yt.follow_sel = true;
                 app_state.shared.file_changed = true;
             }
         } else gridStep(app_state, key),
-        KEY_HOME => yt_search.editQuery(app_state, .{ .home = shift }),
-        KEY_END => yt_search.editQuery(app_state, .{ .end = shift }),
-        KEY_DELETE => yt_search.editQuery(app_state, .{ .delete = false }),
+        KEY_HOME => yt_backend.editQuery(app_state, .{ .home = shift }),
+        KEY_END => yt_backend.editQuery(app_state, .{ .end = shift }),
+        KEY_DELETE => yt_backend.editQuery(app_state, .{ .delete = false }),
         KEY_PGUP, KEY_PGDOWN => {
-            const n: i32 = @intCast(yt_search.shown(yt).len);
+            const n: i32 = @intCast(yt_state.shown(yt).len);
             if (n > 0) {
                 const cols = @max(yt.grid_cols, card_grid.min_cols);
                 const step: i32 = 3 * cols;
@@ -692,16 +691,16 @@ fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
         KEY_ENTER => {
             // Un link YouTube incollato nella query si apre direttamente,
             // senza passare dalla ricerca.
-            if (yt_search.videoIdFromUrl(yt.query.text())) |vid| {
-                yt_search.openById(app_state, vid);
-            } else if (yt_search.shown(yt).len > 0 and yt.sel >= 0) {
-                yt_search.openSelected(app_state);
+            if (yt_state.videoIdFromUrl(yt.query.text())) |vid| {
+                yt_backend.openById(app_state, vid);
+            } else if (yt_state.shown(yt).len > 0 and yt.sel >= 0) {
+                yt_backend.openSelected(app_state);
             } else {
-                yt_search.startSearch(app_state);
+                yt_backend.startSearch(app_state);
             }
         },
         // L'autorepeat (tasto tenuto giù) arriva dalla finestra come pressioni ripetute.
-        KEY_BACKSPACE => yt_search.editQuery(app_state, .{ .backspace = false }),
+        KEY_BACKSPACE => yt_backend.editQuery(app_state, .{ .backspace = false }),
         else => {},
     }
     return true;
@@ -712,7 +711,7 @@ fn handleYtKey(app_state: *GuiAppState, key: u32) bool {
 /// `shared.mutex` acquisito.
 fn gridStep(app_state: *GuiAppState, key: u32) void {
     const yt = &app_state.shared.yt;
-    const n: i32 = @intCast(yt_search.shown(yt).len);
+    const n: i32 = @intCast(yt_state.shown(yt).len);
     if (n == 0) return;
     const cols: i32 = @max(yt.grid_cols, card_grid.min_cols);
     const step: i32 = switch (key) {
@@ -743,7 +742,7 @@ pub fn textCallback(win: *zrame.Window, bytes: [4]u8, len: u8, user: ?*anyopaque
         if (app_state.ctrl_down) return;
         // Inserimento al caret (rimpiazza la selezione); invalida i risultati
         // mostrati, che non corrispondono più alla query.
-        yt_search.editQuery(app_state, .{ .insert = bytes[0..len] });
+        yt_backend.editQuery(app_state, .{ .insert = bytes[0..len] });
         return;
     }
     const fx = &app_state.shared.fx;
@@ -927,7 +926,18 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     if (key == KEY_ESC and closePopup(app_state)) return;
 
     // Schermata iniziale (#88): frecce/Invio/Canc/e/y/Esc (il resto qui sotto).
-    if (home_mod.handleKey(app_state, win, key)) return;
+    switch (home_mod.handleKey(app_state, win, key)) {
+        .unhandled => {},
+        .handled => return,
+        .open_yt => {
+            openYtOverlay(app_state, false);
+            return;
+        },
+        .open_yt_swallow => {
+            openYtOverlay(app_state, true);
+            return;
+        },
+    }
     if (app_state.shared.home.isActive()) {
         if (!ctrl) switch (key) {
             KEY_H => togglePopup(app_state, .help),
@@ -1027,9 +1037,9 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
             KEY_C, KEY_N, KEY_O => {
                 app_state.shared.mutex.lockUncancelable(app_state.io);
                 switch (key) {
-                    KEY_C => yt_search.toggleSubs(app_state),
-                    KEY_N => yt_search.playNext(app_state),
-                    else => yt_search.openPageLocked(app_state),
+                    KEY_C => yt_backend.toggleSubs(app_state),
+                    KEY_N => yt_backend.playNext(app_state),
+                    else => yt_backend.openPageLocked(app_state),
                 }
                 app_state.shared.mutex.unlock(app_state.io);
                 return;
@@ -1061,7 +1071,7 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
             const sh = &app_state.shared;
             if (is_text and selectableRowCount(app_state) > 0) {
                 txt = buildSelectedText(app_state, app_state.gpa);
-            } else if (yt_search.currentLink(app_state)) |link| {
+            } else if (yt_backend.currentLink(app_state)) |link| {
                 txt = link; // uno stream non ha un percorso: si copia il suo indirizzo
             } else if (sh.decoded == .image and !video_active and !sh.source.isMessage()) {
                 copy_img = true;
@@ -1394,7 +1404,18 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
     // entra e destro avvia l'anteprima; su un file qualsiasi tasto la apre.
     if (file_explorer.handleMouse(app_state, win, event)) return true;
     // Schermata iniziale aperta (#88): azioni rapide e recenti.
-    if (home_mod.handleMouse(app_state, win, event)) return true;
+    switch (home_mod.handleMouse(app_state, win, event)) {
+        .unhandled => {},
+        .handled => return true,
+        .open_yt => {
+            openYtOverlay(app_state, false);
+            return true;
+        },
+        .open_yt_swallow => {
+            openYtOverlay(app_state, true);
+            return true;
+        },
+    }
     // Barra di ricerca aperta: consuma clic, doppio clic e trascinamento nel
     // proprio rettangolo (posiziona cursore / seleziona nel campo); rotella e
     // tasto destro continuano ad agire su documento e finestra.

@@ -15,7 +15,7 @@ const loader_mod = @import("loader.zig");
 const table_render = @import("table_render.zig");
 // Player video nativo (libav): la navigazione verso/da un video lo avvia/ferma.
 const videomod = @import("video.zig");
-const yt_search = @import("yt_search.zig");
+const yt_state = @import("yt_state.zig");
 const search_bar = @import("search_bar.zig");
 const anim_image = @import("anim_image.zig");
 const anim_ctrl = @import("anim_ctrl.zig");
@@ -932,7 +932,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
 
     switch (install.*) {
         .content => |*c| {
-            yt_search.clearCurrentStream(state);
+            state.shared.yt.clearCurrentStream(state.gpa);
             state.shared.setSourceLocked(state.gpa, c.source);
             c.source = .none;
 
@@ -1300,19 +1300,16 @@ pub fn toggleVideoTrack(state: *GuiAppState) void {
     t.detach();
 }
 
-/// La sorgente del video in riproduzione è finita o caduta a regime (vedi
-/// `VideoDecoder.stream_failed`). Uno stream YouTube si riapre dov'era, con
-/// indirizzi nuovi; un file si ricarica dal loader: se non è più leggibile ne
-/// esce il messaggio d'errore, se lo è riparte. Una seconda caduta a breve
-/// distanza non si ritenta (una sorgente che cade sempre non deve diventare un
-/// ciclo di riaperture). `at_s` = posizione della caduta. Con `mutex` preso.
-pub fn streamFailedLocked(state: *GuiAppState, at_s: f64) void {
+/// La sorgente del video locale in riproduzione è finita o caduta a regime
+/// (vedi `VideoDecoder.stream_failed`): ricarica dal loader (gli stream YouTube
+/// sono già gestiti dal chiamante con `yt_backend.streamFailed`). Una seconda
+/// caduta a breve distanza non si ritenta. Con `mutex` preso.
+pub fn streamFailedLocked(state: *GuiAppState) void {
     if (comptime !has_video) return;
-    if (yt_search.streamFailed(state, at_s)) return;
     const path = state.shared.current_file_path;
     if (path.len == 0) return;
     const now = zicro.widget.nowMs();
-    const again = state.shared.stream_fail_ms != 0 and now - state.shared.stream_fail_ms < yt_search.fail_retry_ms;
+    const again = state.shared.stream_fail_ms != 0 and now - state.shared.stream_fail_ms < yt_state.fail_retry_ms;
     state.shared.stream_fail_ms = now;
     if (again) {
         std.log.warn("zuer video: la sorgente è caduta di nuovo: non la riapro", .{});
