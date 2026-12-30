@@ -383,12 +383,29 @@ fn layoutTableDoc(gpa: std.mem.Allocator, cache: *glyph.RasterCache, c: decoder_
     };
 }
 
+/// Sotto-tempi di `paintDocViewport` raccolti solo quando `ZUER_TRACE=1`.
+pub const PaintDocTrace = struct {
+    bg_ns: u64 = 0,
+    glyph_ns: u64 = 0,
+};
+
 /// Dipinge nel buffer RGBA della finestra (W×H) la porzione visibile del
 /// documento: fondo = key di trasparenza con alpha 0 (vetro), poi SOLO le righe
 /// che intersecano il viewport. `off_y`/`x_src`/`x_dst` vengono da
 /// `compose.textBlitGeom` — la stessa geometria di selezione e hit-test, così i
 /// tre non possono divergere. Costo per frame: O(glifi visibili).
 pub fn paintDocViewport(dl: *DocLayout, src_text: []const u8, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, th: *const ui_theme.Theme) !void {
+    return paintDocViewportImpl(dl, src_text, buf, W, H, off_y, x_src, x_dst, th, null, null);
+}
+
+/// Come `paintDocViewport`, separando in `out` il tempo di fondo+gutter da
+/// quello del disegno glifi (chiamata solo con `ZUER_TRACE=1`).
+pub fn paintDocViewportTraced(dl: *DocLayout, src_text: []const u8, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, th: *const ui_theme.Theme, io: std.Io, out: *PaintDocTrace) !void {
+    return paintDocViewportImpl(dl, src_text, buf, W, H, off_y, x_src, x_dst, th, io, out);
+}
+
+fn paintDocViewportImpl(dl: *DocLayout, src_text: []const u8, buf: []u8, W: u32, H: u32, off_y: u32, x_src: u32, x_dst: u32, th: *const ui_theme.Theme, trace_io: ?std.Io, trace_out: ?*PaintDocTrace) !void {
+    const t0: i96 = if (trace_out != null) std.Io.Clock.awake.now(trace_io.?).nanoseconds else 0;
     // Fondo: key trasparente ovunque (margini oltre il documento = vetro). Il
     // buffer è allineato a 4 (composited_rgba), quindi si riempie a word: un
     // `@memset` u32 al posto del loop scalare byte-per-byte. Byte order R,G,B,A
@@ -400,7 +417,13 @@ pub fn paintDocViewport(dl: *DocLayout, src_text: []const u8, buf: []u8, W: u32,
     }
     const line_h = dl.raster.lineHeight();
     const advance = dl.raster.advance;
-    if (line_h <= 0 or advance <= 0) return;
+    if (line_h <= 0 or advance <= 0) {
+        if (trace_out) |tr| {
+            const t1 = std.Io.Clock.awake.now(trace_io.?).nanoseconds;
+            tr.bg_ns += @intCast(@max(0, t1 - t0));
+        }
+        return;
+    }
     const off_y_i: i32 = @intCast(off_y);
     const Wi: i32 = @intCast(W);
     const Hi: i32 = @intCast(H);
@@ -428,6 +451,9 @@ pub fn paintDocViewport(dl: *DocLayout, src_text: []const u8, buf: []u8, W: u32,
             }
         }
     }
+
+    const t1: i96 = if (trace_out != null) std.Io.Clock.awake.now(trace_io.?).nanoseconds else 0;
+    if (trace_out) |tr| tr.bg_ns += @intCast(@max(0, t1 - t0));
 
     // Prima riga che interseca il viewport (le righe partono a pad_y + r*line_h).
     const first: usize = if (off_y_i > pad_y) @intCast(@divTrunc(off_y_i - pad_y, line_h)) else 0;
@@ -459,6 +485,10 @@ pub fn paintDocViewport(dl: *DocLayout, src_text: []const u8, buf: []u8, W: u32,
                 try drawCodepointRgba(dl.raster, buf, Wi, Hi, pen_x, baseline, run.style, cp, run_col, &lut);
             }
         }
+    }
+    if (trace_out) |tr| {
+        const t2 = std.Io.Clock.awake.now(trace_io.?).nanoseconds;
+        tr.glyph_ns += @intCast(@max(0, t2 - t1));
     }
 }
 

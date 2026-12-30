@@ -123,6 +123,7 @@ Gli script di prova, tutti in `scripts/`:
 |---|---|
 | `verifica.sh [--rapida\|--cross\|--per-commit\|--rilascio] [base]` | verifica in copia isolata contro `.github/zicro.ref` riusando worktree e cache Zig (default: cima del ramo, script rapidi, `gui-check` Debug; `hostile`/`video` solo se toccati) |
 | `gui-check.sh [bin] [filtro]` | regressioni automatiche della finestra in sway headless su `[state]` (gira anche nella CI; `[filtro]` per un solo caso in pochi secondi) |
+| `gui-bench.sh [bin] [risoluzione] [scenario]` | misure della GUI in sway headless (`latenza`, `testo`, `immagine`, `markdown`, `tabella`, `riposo`): tempi da `[trace]`, FPS, latenza da `[state]`, risvegli e CPU per thread da `/proc` |
 | `edge-check.sh` | file limite (gira anche nella CI) |
 | `hostile-check.sh` | file ostili: entro 60 s e 4 GB, senza crash |
 | `image-check.sh`, `office-check.sh`, `pdf-check.sh`, `ffmpeg-check.sh` | un risultato giusto per formato; vogliono `zig-out/bin/feature-probe` (`zig build feature-probe`) |

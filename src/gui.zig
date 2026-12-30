@@ -1090,6 +1090,12 @@ fn renderWorker(
     var anim_misses: u32 = 0;
     var tr_acc: f32 = 0;
     var tr: [8]u32 = @splat(0); // ticks, renders, size, file_changed, mesh, pulse, sc_tick, mesh_gpu
+    var tr_lock_ns: u64 = 0;
+    var tr_paint_ns: u64 = 0;
+    var tr_present_ns: u64 = 0;
+    var tr_bg_ns: u64 = 0;
+    var tr_glyph_ns: u64 = 0;
+    var tr_doc_frames: u32 = 0;
     var last_seq: u32 = 0;
     var last_theme_mode: ui_theme.Mode = state.themeMode();
     // Ultima camera renderizzata: le mesh si ri-renderizzano SOLO quando cambia
@@ -1189,6 +1195,8 @@ fn renderWorker(
         }
 
         state.shared.mutex.lockUncancelable(state.io);
+        const lock_t0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
+        var iter_lock_ns: u64 = 0;
 
         // Scheda informazioni aperta: segue il contenuto (navigazione, pagina PDF).
         if (state.shared.info and state.shared.info_card.seq != state.shared.load_seq) {
@@ -1794,23 +1802,40 @@ fn renderWorker(
                     // header ancorato); documenti e markdown quello a griglia.
                     const geom = compose.textBlitGeom(cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, state.shared.text_layout_w, state.shared.text_center_min_w);
                     if (doc.table) |*tl| {
+                        const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
                         table_render.paintViewport(tl, doc.raster, doc.width, doc.height, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, header_band, th) catch |e| {
                             std.debug.print("[gui] paintViewport tabella fallito: {s}\n", .{@errorName(e)});
                         };
+                        if (trace_on) tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
                     } else if (doc.md != null) {
+                        const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
                         text_render.paintMdViewport(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th) catch |e| {
                             std.debug.print("[gui] paintMdViewport fallito: {s}\n", .{@errorName(e)});
                         };
+                        if (trace_on) tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
                         if (state.shared.md_hover_link) |hlink| {
                             text_render.drawMdLinkHover(doc, composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, hlink, th);
                         }
                     } else {
-                        text_render.paintDocViewport(doc, state.shared.decoded.textSlice() orelse "", composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th) catch |e| {
-                            std.debug.print("[gui] paintDocViewport fallito: {s}\n", .{@errorName(e)});
-                        };
+                        if (trace_on) {
+                            var doc_tr: text_render.PaintDocTrace = .{};
+                            text_render.paintDocViewportTraced(doc, state.shared.decoded.textSlice() orelse "", composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th, state.io, &doc_tr) catch |e| {
+                                std.debug.print("[gui] paintDocViewport fallito: {s}\n", .{@errorName(e)});
+                            };
+                            tr_bg_ns += doc_tr.bg_ns;
+                            tr_glyph_ns += doc_tr.glyph_ns;
+                            tr_paint_ns += doc_tr.bg_ns + doc_tr.glyph_ns;
+                            tr_doc_frames += 1;
+                        } else {
+                            text_render.paintDocViewport(doc, state.shared.decoded.textSlice() orelse "", composited_rgba.*, cur_w, cur_h, geom.off_y, geom.x_src, geom.x_dst, th) catch |e| {
+                                std.debug.print("[gui] paintDocViewport fallito: {s}\n", .{@errorName(e)});
+                            };
+                        }
                     }
                 } else if (state.shared.static_rgba.len >= @as(usize, state.shared.static_w) * state.shared.static_h * 4) {
+                    const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
                     compose.composeTextFrame(composited_rgba.*, cur_w, cur_h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.scroll_y, state.shared.scroll_x, header_band, state.shared.text_layout_w, state.shared.text_center_min_w);
+                    if (trace_on) tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
                 } else {
                     // Nessuna sorgente coerente (impaginazione fallita o scartata
                     // per cambio contenuto): frame vuoto invece di leggere oltre
@@ -1887,7 +1912,9 @@ fn renderWorker(
                     }
                     // Catena mip nell'orientamento nativo (nessun rebuild su rotazione o cambio sfondo).
                     state.shared.mips.ensure(state.gpa, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.static_serial, state.shared.static_has_alpha);
+                    const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
                     compose.composeFrame(composited_rgba.*, cur_w, cur_h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, &state.shared.mips, state.shared.static_has_alpha, state.shared.alpha_bg);
+                    if (trace_on) tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
                     if (state.shared.search.open and state.shared.search.results == .pdf and state.shared.search.results.pdf.matches.len > 0) {
                         const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(state.shared.current_file_path).pageNumber());
                         const act_idx: ?usize = if (state.shared.search.active_valid) state.shared.search.active else null;
@@ -1998,6 +2025,7 @@ fn renderWorker(
         if (test_state_on) emitTestStateLocked(state, &last_state_buf, &last_state_len);
         const anim_running = state.shared.anim_active and !state.shared.anim_paused;
         const fx_need_kick = state.shared.fx.need_kick;
+        if (trace_on) iter_lock_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - lock_t0));
         state.shared.mutex.unlock(state.io);
         if (follow_sync_len > 0) {
             state.follow_watcher.setTarget(state.io, state.gpa, follow_sync_buf[0..follow_sync_len], follow_sync_sess, follow_sync_shown, follow_max_bytes, follow_reload);
@@ -2073,7 +2101,9 @@ fn renderWorker(
                     // L'area contenuto resta trasparente: il subsurface dmabuf
                     // (piazzato SOTTO il parent da Zrame, vedi window_wayland.zig)
                     // mostra la mesh, e qui sopra restano solo label/overlay.
+                    const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
                     @memset(composited_rgba.*[0 .. @as(usize, cur_w) * cur_h * 4], 0);
+                    if (trace_on) tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
                     if (!win.presentDmabuf(0, d.fd, d.width, d.height, d.stride, d.fourcc, d.modifier)) {
                         // Il compositor ha rifiutato il piano dmabuf (modifier o
                         // protocollo): disattiva il path dmabuf e forza il fallback
@@ -2089,7 +2119,9 @@ fn renderWorker(
                     // Il readback appartiene al renderer (2 slot pipelined) e il
                     // worker è l'unico a chiamare render: lo slot resta valido
                     // fino al prossimo render, quindi comporre fuori dal lock è sicuro.
+                    const pt0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
                     compose.composeFrame(composited_rgba.*, cur_w, cur_h, mr, cur_w, cur_h, 0, 1.0, 0.0, 0.0, null, false, .checker);
+                    if (trace_on) tr_paint_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pt0));
                 }
                 if (name_raster) |*r| {
                     drawFilenameLabel(composited_rgba.*, cur_w, cur_h, r, mesh_name_buf[0..mesh_name_len], label_alpha, null, mesh_clickable, mesh_label_hover, mesh_truncated, mesh_trunc_hover, state.uiTheme(), true);
@@ -2101,8 +2133,10 @@ fn renderWorker(
                 // Overlay (esploratore file + YouTube) anche sulle mesh: qui il frame
                 // è composto fuori dal lock, quindi lo stato va riletto sotto mutex.
                 state.shared.mutex.lockUncancelable(state.io);
+                const ov_t0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
                 drawOverlaysLocked(state, composited_rgba.*, cur_w, cur_h, &name_raster, &ui_body, &ui_small, &spin_frame, true, win.fullscreen, win.scaleFactor(), false);
                 const mesh_fx_kick = state.shared.fx.need_kick;
+                if (trace_on) iter_lock_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - ov_t0));
                 state.shared.mutex.unlock(state.io);
                 if (mesh_fx_kick) file_explorer.kickWorkers(state);
                 did_compose = true;
@@ -2122,7 +2156,9 @@ fn renderWorker(
         // mailbox di zrame (`stageFrameRegion`), ma segnala `frame_dirty` così il
         // backend finestra ricompone e danneggia solo quel rettangolo (o tutto se null).
         if (did_compose) {
+            const pres_t0: i96 = if (trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
             win.presentRgbaRegion(cur_w, cur_h, composited_rgba.*, frame_dirty);
+            if (trace_on) tr_present_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pres_t0));
             if (anim_running) {
                 // Il worker prepara il fotogramma seguente solo dopo che questo è
                 // passato alla finestra. Su Wayland una finestra nascosta non riceve
@@ -2154,11 +2190,31 @@ fn renderWorker(
         // Clamp: il pacer inattivo (l'altro ramo) porta un `last` vecchio → dt enorme
         // al primo tick dopo un cambio di ritmo; limitalo così i fade non scattano.
         if (trace_on) {
-            if (need_render) tr[1] += 1;
+            if (did_compose) {
+                tr[1] += 1;
+                tr_lock_ns += iter_lock_ns;
+            }
             tr_acc += frame_dt;
             if (tr_acc >= 1.0) {
-                std.debug.print("[trace] ticks={d} renders={d} mesh_gpu={d} size={d} file_changed={d} pulse={d} sc_tick={d} load_seq={d} nav_gen={d} win={d}x{d} static={d}x{d} zoom={d:.2} pan={d:.0},{d:.0} scroll_y={d:.1} file={s}\n", .{ tr[0], tr[1], tr[7], tr[2], tr[3], tr[5], tr[6], state.shared.load_seq, state.nav.gen, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.zoom, state.shared.pan_x, state.shared.pan_y, state.shared.sc.offset[1], gui_state_mod.labelName(state) });
+                const rn: f64 = if (tr[1] > 0) @floatFromInt(tr[1]) else 1.0;
+                const lock_ms = if (tr[1] > 0) @as(f64, @floatFromInt(tr_lock_ns)) / 1e6 / rn else 0.0;
+                const paint_ms = if (tr[1] > 0) @as(f64, @floatFromInt(tr_paint_ns)) / 1e6 / rn else 0.0;
+                const present_ms = if (tr[1] > 0) @as(f64, @floatFromInt(tr_present_ns)) / 1e6 / rn else 0.0;
+                if (tr_doc_frames > 0) {
+                    const dn: f64 = @floatFromInt(tr_doc_frames);
+                    const bg_ms = @as(f64, @floatFromInt(tr_bg_ns)) / 1e6 / dn;
+                    const glyph_ms = @as(f64, @floatFromInt(tr_glyph_ns)) / 1e6 / dn;
+                    std.debug.print("[trace] ticks={d} renders={d} lock_ms={d:.2} paint_ms={d:.2} present_ms={d:.2} bg_ms={d:.2} glyph_ms={d:.2} mesh_gpu={d} size={d} file_changed={d} pulse={d} sc_tick={d} load_seq={d} nav_gen={d} win={d}x{d} static={d}x{d} zoom={d:.2} pan={d:.0},{d:.0} scroll_y={d:.1} file={s}\n", .{ tr[0], tr[1], lock_ms, paint_ms, present_ms, bg_ms, glyph_ms, tr[7], tr[2], tr[3], tr[5], tr[6], state.shared.load_seq, state.nav.gen, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.zoom, state.shared.pan_x, state.shared.pan_y, state.shared.sc.offset[1], gui_state_mod.labelName(state) });
+                } else {
+                    std.debug.print("[trace] ticks={d} renders={d} lock_ms={d:.2} paint_ms={d:.2} present_ms={d:.2} mesh_gpu={d} size={d} file_changed={d} pulse={d} sc_tick={d} load_seq={d} nav_gen={d} win={d}x{d} static={d}x{d} zoom={d:.2} pan={d:.0},{d:.0} scroll_y={d:.1} file={s}\n", .{ tr[0], tr[1], lock_ms, paint_ms, present_ms, tr[7], tr[2], tr[3], tr[5], tr[6], state.shared.load_seq, state.nav.gen, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.zoom, state.shared.pan_x, state.shared.pan_y, state.shared.sc.offset[1], gui_state_mod.labelName(state) });
+                }
                 tr = @splat(0);
+                tr_lock_ns = 0;
+                tr_paint_ns = 0;
+                tr_present_ns = 0;
+                tr_bg_ns = 0;
+                tr_glyph_ns = 0;
+                tr_doc_frames = 0;
                 tr_acc = 0;
             }
         }
