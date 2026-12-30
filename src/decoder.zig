@@ -577,6 +577,18 @@ fn defaultMaxSize(io: std.Io, allocator: std.mem.Allocator) usize {
     return computed;
 }
 
+/// Limite massimo di byte in RAM per la modalità follow (`-f`, #82): usa
+/// `ZUER_MAX_MB` se impostata (almeno 1 MB), altrimenti `defaultMaxSize`.
+pub fn maxFollowSize(io: std.Io, allocator: std.mem.Allocator) usize {
+    var max_size: usize = defaultMaxSize(io, allocator);
+    if (getenv("ZUER_MAX_MB")) |val| {
+        if (std.fmt.parseInt(usize, std.mem.span(val), 10)) |mb| {
+            if (mb > 0) max_size = mb * 1024 * 1024;
+        } else |_| {}
+    }
+    return max_size;
+}
+
 fn computeDefaultMaxSize(io: std.Io, allocator: std.mem.Allocator) usize {
     // Un telefono ha poca RAM e un visualizzatore non ha motivo di tenere in heap mezzo
     // gigabyte: su Android il tetto è fisso (era quello del vecchio dispatch Android).

@@ -48,6 +48,7 @@ const recent_mod = @import("recent.zig");
 const search_bar = @import("search_bar.zig");
 const hud_mod = @import("hud.zig");
 const hires_mod = @import("hires.zig");
+const follow_mod = @import("follow.zig");
 const unicode_path = @import("unicode_path.zig");
 const crash_log = @import("crash_log.zig");
 const crash_report = @import("crash_report.zig");
@@ -242,124 +243,253 @@ fn rasterizeTextGpu(state: *GuiAppState, name: []const u8, opts: text_render.Ren
     return true;
 }
 
-/// Poll della modalità follow (-f), da chiamare con `state.shared.mutex` acquisito
-/// e con `decoded == .text`: se il file corrente è cresciuto oltre i byte già
-/// mostrati, accoda i byte nuovi a `decoded.text` (buffer gpa per contratto:
-/// `Decoded.deinit` libera con gpa) e bumpa `load_seq` così il worker rifà il
-/// layout ritenuto. File rimpicciolito (rotazione log) → si riparte dal contenuto
-/// nuovo. Ritorna true se lo scroll era agganciato al fondo PRIMA della crescita:
-/// il chiamante lo riaggancia dopo il re-layout.
-fn followPoll(state: *GuiAppState, viewport_h: u32) bool {
-    const path = decoder_mod.stripFragment(state.shared.current_file_path);
+const FollowOutcome = struct {
+    changed: bool = false,
+    pin_bottom: bool = false,
+};
 
-    var f = std.Io.Dir.cwd().openFile(state.io, path, .{}) catch return false;
-    defer f.close(state.io);
-    const st = f.stat(state.io) catch return false;
+fn appendRetiredList(gpa: std.mem.Allocator, dst: *std.ArrayList(decoder_mod.Decoded), src: *std.ArrayList(decoder_mod.Decoded)) void {
+    defer src.deinit(gpa);
+    for (src.items) |d| {
+        dst.append(gpa, d) catch {
+            var copy = d;
+            copy.deinit(gpa);
+        };
+    }
+}
 
-    // Primo poll: quanto già mostrato = il testo decodificato (il decoder testo
-    // restituisce i byte grezzi del file).
-    if (state.shared.follow_off == 0) state.shared.follow_off = state.shared.decoded.text.len;
-    const off = state.shared.follow_off;
-    if (st.size == off) return false;
+fn lineCpCount(s: []const u8) i32 {
+    var n: i32 = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const seq = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        i = @min(i + seq, s.len);
+        n += 1;
+    }
+    return n;
+}
 
-    // Agganciato al fondo? Valutato con l'altezza PRE-crescita (mezzo px di slack).
+/// Mantiene valida la selezione dopo un'aggiunta incrementale in `-f`: se cade
+/// interamente prima di `first_changed_row` non viene toccata; altrimenti viene
+/// clampata ai nuovi limiti senza azzerarla. Con `shared.mutex` acquisito.
+fn clampSelectionAfterAppendLocked(state: *GuiAppState, first_changed_row: usize) void {
+    if (!state.shared.sel_active) return;
+    const n_rows = state.shared.text_lines.items.len;
+    if (n_rows == 0) {
+        state.shared.sel_active = false;
+        state.shared.sel_selecting = false;
+        return;
+    }
+    const fc: i32 = @intCast(@min(first_changed_row, std.math.maxInt(i32)));
+    if (state.shared.sel_a[0] < fc and state.shared.sel_b[0] < fc) return;
+    const max_row: i32 = @intCast(n_rows - 1);
+    for ([2]*[2]i32{ &state.shared.sel_a, &state.shared.sel_b }) |pt| {
+        pt[0] = std.math.clamp(pt[0], 0, max_row);
+        const max_col = lineCpCount(state.shared.text_lines.items[@intCast(pt[0])]);
+        pt[1] = std.math.clamp(pt[1], 0, max_col);
+    }
+}
+
+/// Applica un evento già letto dal thread `follow.Watcher` (#82). Chiamata e
+/// ritorno con `shared.mutex` acquisito; può rilasciarlo temporaneamente SOLO
+/// per allocazione/copia del buffer di crescita geometrica o per il taglio in
+/// testa al tetto di memoria (mai I/O sotto lock). Eventuali vecchi buffer da
+/// liberare finiscono in `retired_to_free` (liberati fuori lock dal chiamante).
+fn applyFollowEvent(
+    state: *GuiAppState,
+    ev: *follow_mod.Event,
+    viewport_h: u32,
+    max_bytes: usize,
+    retired_to_free: *std.ArrayList(decoder_mod.Decoded),
+) FollowOutcome {
+    if (!state.shared.is_text or state.shared.loading or state.shared.decoded != .text or state.shared.source != .file) {
+        return .{};
+    }
+
+    // Agganciato al fondo? Valutato con l'altezza PRE-crescita (2 px di margine).
     const pinned = state.shared.scroll_y + @as(f32, @floatFromInt(viewport_h)) >=
         @as(f32, @floatFromInt(state.shared.static_h)) - 2.0;
 
-    if (st.size < off) {
-        // Troncato/ruotato: alloca e leggi PRIMA di liberare `text_doc` così un
-        // OOM qui lascia intatto il layout corrente; una volta liberato `text_doc`,
-        // ogni uscita bumpa `load_seq` per forzare il re-layout.
-        const fresh = state.gpa.alloc(u8, @intCast(st.size)) catch return false;
-        const n = f.readPositionalAll(state.io, fresh, 0) catch 0;
-        var kept: []u8 = fresh;
-        if (n < fresh.len) {
-            kept = state.gpa.realloc(fresh, n) catch blk: {
-                @memset(fresh[n..], ' ');
-                break :blk fresh;
-            };
-        }
-        gui_state_mod.freeTextDoc(state);
-        freeTextLines(state);
-        state.shared.sel_active = false;
-        state.shared.sel_selecting = false;
-        defer {
+    switch (ev.*) {
+        .none => return .{},
+        .reset => |r| {
+            if (r.seq != state.shared.follow_session) return .{};
+            const fresh = r.data;
+            ev.* = .none; // trasferimento proprietà
+
+            gui_state_mod.freeTextDoc(state);
+            freeTextLines(state);
+            state.shared.sel_active = false;
+            state.shared.sel_selecting = false;
+
+            gui_state_mod.restoreFollowBackingLocked(state);
+            const old_dec = state.shared.decoded;
+            if (state.shared.decoded_pin_count > 0) {
+                gui_state_mod.retireDecodedLocked(state, old_dec);
+            } else {
+                retired_to_free.append(state.gpa, old_dec) catch {
+                    var copy = old_dec;
+                    copy.deinit(state.gpa);
+                };
+            }
+            state.shared.decoded = .{ .text = fresh };
+            gui_state_mod.setTruncationReasonLocked(
+                state,
+                if (r.truncated_head) "log tagliato in testa (limite memoria)" else "",
+            );
             state.shared.load_seq +%= 1;
             state.shared.file_changed = true;
-        }
-        if (state.shared.decoded_pin_count > 0) {
-            gui_state_mod.retireDecodedLocked(state, .{ .text = state.shared.decoded.text });
-        } else {
-            state.gpa.free(@constCast(state.shared.decoded.text));
-        }
-        state.shared.decoded.text = kept;
-        state.shared.follow_off = kept.len;
-        search_bar.onFollowResetLocked(state);
-        return pinned;
+            search_bar.onFollowResetLocked(state);
+            return .{ .changed = true, .pin_bottom = pinned };
+        },
+        .append => |a| {
+            if (a.seq != state.shared.follow_session or a.data.len == 0) return .{};
+            const old_len = state.shared.decoded.text.len;
+            const delta = a.data;
+
+            // 1) Oltre il tetto di memoria: taglia in testa fuori dal lock,
+            //    allineando al '\n' così non si spezzano righe né UTF-8.
+            if (old_len + delta.len > max_bytes) {
+                const sess = state.shared.follow_session;
+                const seq0 = state.shared.load_seq;
+                const old_slice = state.shared.decoded.text;
+                gui_state_mod.pinDecodedLocked(state);
+                state.shared.mutex.unlock(state.io);
+
+                const trimmed = follow_mod.trimHeadForCap(state.gpa, old_slice, delta, max_bytes) catch null;
+
+                state.shared.mutex.lockUncancelable(state.io);
+                var ret = gui_state_mod.unpinDecodedTakeRetiredLocked(state);
+                appendRetiredList(state.gpa, retired_to_free, &ret);
+
+                const kept = trimmed orelse return .{};
+                if (state.shared.follow_session != sess or state.shared.load_seq != seq0 or
+                    state.shared.decoded != .text or state.shared.loading)
+                {
+                    retired_to_free.append(state.gpa, .{ .text = kept }) catch state.gpa.free(kept);
+                    return .{};
+                }
+
+                gui_state_mod.freeTextDoc(state);
+                freeTextLines(state);
+                state.shared.sel_active = false;
+                state.shared.sel_selecting = false;
+                gui_state_mod.restoreFollowBackingLocked(state);
+                const old_dec = state.shared.decoded;
+                if (state.shared.decoded_pin_count > 0) {
+                    gui_state_mod.retireDecodedLocked(state, old_dec);
+                } else {
+                    retired_to_free.append(state.gpa, old_dec) catch {
+                        var copy = old_dec;
+                        copy.deinit(state.gpa);
+                    };
+                }
+                state.shared.decoded = .{ .text = kept };
+                gui_state_mod.setTruncationReasonLocked(state, "log tagliato in testa (limite memoria)");
+                state.shared.load_seq +%= 1;
+                state.shared.file_changed = true;
+                search_bar.onFollowResetLocked(state);
+                return .{ .changed = true, .pin_bottom = pinned };
+            }
+
+            // 2) Percorso veloce: capacità già disponibile in `follow_backing`.
+            //    Scriviamo solo oltre `old_len`: anche con una ricerca pinnata su
+            //    `[0..old_len]` non c'è alcuna corsa sui dati.
+            if (state.shared.follow_backing) |backing| {
+                if (backing.len >= old_len + delta.len) {
+                    @memcpy(backing[old_len .. old_len + delta.len], delta);
+                    state.shared.decoded.text = backing[0 .. old_len + delta.len];
+                } else {
+                    if (!growFollowBacking(state, delta, max_bytes, retired_to_free)) return .{};
+                }
+            } else {
+                if (!growFollowBacking(state, delta, max_bytes, retired_to_free)) return .{};
+            }
+
+            // 3) Aggiornamento incrementale del layout (senza toccare le righe
+            //    precedenti né la selezione). Se il gutter si allarga o si supera
+            //    `max_rich_bytes`, si chiede un rifacimento completo.
+            if (state.shared.text_doc) |*doc| {
+                if (state.shared.text_doc_seq == state.shared.load_seq) {
+                    if (doc.appendText(state.shared.decoded.text, &state.shared.text_lines)) |ar| {
+                        switch (ar) {
+                            .no_change => return .{},
+                            .appended => |first_changed| {
+                                state.shared.static_h = @intCast(doc.height);
+                                clampSelectionAfterAppendLocked(state, first_changed);
+                                state.shared.file_changed = true;
+                                search_bar.onFollowAppendLocked(state, old_len);
+                                return .{ .changed = true, .pin_bottom = pinned };
+                            },
+                            .need_full_rebuild => {},
+                        }
+                    } else |_| {}
+                }
+            }
+
+            // Rifacimento completo (layout assente, gutter allargato o soglia rich→plain).
+            gui_state_mod.freeTextDoc(state);
+            freeTextLines(state);
+            state.shared.sel_active = false;
+            state.shared.sel_selecting = false;
+            state.shared.load_seq +%= 1;
+            state.shared.file_changed = true;
+            search_bar.onFollowAppendLocked(state, old_len);
+            return .{ .changed = true, .pin_bottom = pinned };
+        },
+    }
+}
+
+/// Alloca un nuovo `follow_backing` con crescita geometrica (1,5×, entro
+/// `max_bytes`) e copia il testo + `delta` FUORI da `shared.mutex`, così anche
+/// su un log da 100 MB il lock non viene mai tenuto durante la copia.
+fn growFollowBacking(
+    state: *GuiAppState,
+    delta: []const u8,
+    max_bytes: usize,
+    retired_to_free: *std.ArrayList(decoder_mod.Decoded),
+) bool {
+    const sess = state.shared.follow_session;
+    const seq0 = state.shared.load_seq;
+    const old_slice = state.shared.decoded.text;
+    const needed = old_slice.len + delta.len;
+    const target_cap = @min(max_bytes, @max(needed, old_slice.len + old_slice.len / 2 + 65536));
+
+    gui_state_mod.pinDecodedLocked(state);
+    state.shared.mutex.unlock(state.io);
+
+    const new_backing = state.gpa.alloc(u8, target_cap) catch null;
+    if (new_backing) |nb| {
+        @memcpy(nb[0..old_slice.len], old_slice);
+        @memcpy(nb[old_slice.len .. old_slice.len + delta.len], delta);
     }
 
-    const add: usize = @intCast(st.size - off);
-    const old_len = state.shared.decoded.text.len;
+    state.shared.mutex.lockUncancelable(state.io);
+    var ret = gui_state_mod.unpinDecodedTakeRetiredLocked(state);
+    appendRetiredList(state.gpa, retired_to_free, &ret);
+
+    const nb = new_backing orelse return false;
+    if (state.shared.follow_session != sess or state.shared.load_seq != seq0 or
+        state.shared.decoded != .text or state.shared.decoded.text.len != old_slice.len or
+        state.shared.loading)
+    {
+        retired_to_free.append(state.gpa, .{ .text = nb }) catch state.gpa.free(nb);
+        return false;
+    }
+
+    gui_state_mod.restoreFollowBackingLocked(state);
+    const old_dec = state.shared.decoded;
     if (state.shared.decoded_pin_count > 0) {
-        // Una ricerca asincrona sta leggendo `decoded.text` fuori dal lock:
-        // MAI usare `realloc` sul buffer pinnato. Alloca un buffer nuovo, copia,
-        // leggi la coda e ritira il vecchio slice in `decoded_retired`.
-        const fresh = state.gpa.alloc(u8, old_len + add) catch return false;
-        @memcpy(fresh[0..old_len], state.shared.decoded.text);
-        const n = f.readPositionalAll(state.io, fresh[old_len..], off) catch 0;
-        if (n == 0) {
-            state.gpa.free(fresh);
-            return false;
-        }
-        var kept: []u8 = fresh;
-        if (n < add) {
-            kept = state.gpa.realloc(fresh, old_len + n) catch blk: {
-                @memset(fresh[old_len + n ..], ' ');
-                break :blk fresh;
-            };
-        }
-        gui_state_mod.freeTextDoc(state);
-        freeTextLines(state);
-        state.shared.sel_active = false;
-        state.shared.sel_selecting = false;
-        defer {
-            state.shared.load_seq +%= 1;
-            state.shared.file_changed = true;
-        }
-        gui_state_mod.retireDecodedLocked(state, .{ .text = state.shared.decoded.text });
-        state.shared.decoded.text = kept;
-        state.shared.follow_off = off + n;
-        search_bar.onFollowAppendLocked(state, old_len);
-        return pinned;
-    }
-
-    // Nessun pin attivo: `realloc` in-place consentito. Libera `text_doc` PRIMA
-    // del realloc: un realloc che sposta il buffer renderebbe pendenti i Run del
-    // layout ritenuto se il re-layout fallisse. Da qui in poi ogni uscita deve
-    // rifare l'impaginazione, altrimenti la finestra resterebbe vuota.
-    gui_state_mod.freeTextDoc(state);
-    freeTextLines(state);
-    state.shared.sel_active = false;
-    state.shared.sel_selecting = false;
-    defer {
-        state.shared.load_seq +%= 1;
-        state.shared.file_changed = true;
-    }
-    var buf = state.gpa.realloc(@constCast(state.shared.decoded.text), old_len + add) catch return false;
-    // Dopo il realloc il vecchio slice non è più valido: aggiorna subito lo stato.
-    state.shared.decoded.text = buf;
-    const n = f.readPositionalAll(state.io, buf[old_len..], off) catch 0;
-    if (n < add) {
-        // Race col writer (o lettura corta): tieni solo ciò che è arrivato davvero.
-        state.shared.decoded.text = state.gpa.realloc(buf, old_len + n) catch blk: {
-            @memset(buf[old_len + n ..], ' ');
-            break :blk buf;
+        gui_state_mod.retireDecodedLocked(state, old_dec);
+    } else {
+        retired_to_free.append(state.gpa, old_dec) catch {
+            var copy = old_dec;
+            copy.deinit(state.gpa);
         };
     }
-    if (n == 0) return false;
-    state.shared.follow_off = off + n;
-    search_bar.onFollowAppendLocked(state, old_len);
-    return pinned;
+    state.shared.follow_backing = nb;
+    state.shared.decoded = .{ .text = nb[0..needed] };
+    return true;
 }
 
 /// Schermata di caricamento: sfondo completamente trasparente (si vede il vetro
@@ -1086,10 +1216,16 @@ fn renderWorker(
     // Secondi trascorsi dall'ultimo frame presentato (dal Pacer a fine loop); guida
     // fade/hover/kinetica delle scrollbar. Primo giro: stima a 1/60.
     var frame_dt: f32 = 1.0 / 60.0;
-    // Timer del poll di follow (-f): il file viene sondato ~2 volte al secondo.
-    var follow_accum: f32 = 0;
+    // Modalità follow (-f, #82): limite di RAM e ultima sessione agganciata al watcher.
+    const follow_max_bytes: usize = if (state.follow) decoder_mod.maxFollowSize(state.io, state.gpa) else 0;
+    var follow_synced_session: u32 = 0;
 
     while (!win.closed) {
+        var follow_ev: follow_mod.Event = .none;
+        if (state.follow and state.follow_watcher.hasPending()) {
+            follow_ev = state.follow_watcher.takeEvent(state.io);
+        }
+        defer follow_ev.deinit(state.gpa);
         // Dimensione FISICA del content rect (non `panel_w/h`, che sono logici):
         // su output scalati (HiDPI/frazionario) un frame logico verrebbe centrato
         // da zrame con un bordo vuoto tutt'attorno — presentando a contentPx il
@@ -1463,15 +1599,40 @@ fn renderWorker(
             if (present_pulse > 0) tr[5] += 1;
         }
 
-        // Modalità follow (-f): sonda la crescita del file (~2 volte/s) e accoda i
-        // byte nuovi al testo; il bump di load_seq fa ripartire il layout ritenuto
-        // qui sotto. Se si era in fondo, dopo il re-layout lo scroll si riaggancia.
+        // Modalità follow (-f, #82): applica gli eventi già letti fuori dal lock
+        // dal thread dedicato (`follow_watcher`), aggiornando il layout in modo
+        // incrementale e lasciando ferma la vista se l'utente ha scorso in su.
         var follow_pin = false;
-        if (state.follow and state.shared.is_text and !state.shared.loading and state.shared.decoded == .text) {
-            follow_accum += frame_dt;
-            if (follow_accum >= 0.5) {
-                follow_accum = 0;
-                follow_pin = followPoll(state, cur_h);
+        if (state.follow and follow_ev != .none) {
+            const fo = applyFollowEvent(state, &follow_ev, cur_h, follow_max_bytes, &retired_to_free);
+            if (fo.changed) {
+                need_render = true;
+                non_label_render = true;
+                follow_pin = fo.pin_bottom;
+            }
+        }
+        var follow_sync_buf: [1024]u8 = undefined;
+        var follow_sync_len: usize = 0;
+        var follow_sync_sess: u32 = 0;
+        var follow_sync_off: u64 = 0;
+        var follow_want_clear = false;
+        if (state.follow) {
+            if (!state.shared.loading and state.shared.is_text and state.shared.decoded == .text and
+                state.shared.source == .file and state.shared.current_file_path.len > 0)
+            {
+                if (follow_synced_session != state.shared.follow_session) {
+                    const clean = decoder_mod.stripFragment(state.shared.current_file_path);
+                    if (clean.len > 0 and clean.len <= follow_sync_buf.len) {
+                        @memcpy(follow_sync_buf[0..clean.len], clean);
+                        follow_sync_len = clean.len;
+                        follow_sync_sess = state.shared.follow_session;
+                        follow_sync_off = state.shared.decoded.text.len;
+                        follow_synced_session = state.shared.follow_session;
+                    }
+                }
+            } else if (follow_synced_session != 0) {
+                follow_want_clear = true;
+                follow_synced_session = 0;
             }
         }
 
@@ -1511,7 +1672,8 @@ fn renderWorker(
             if (do_relayout) {
                 const preserve_sel = theme_changed and last_text_w == cur_w and last_text_zoom == tz and last_seq == state.shared.load_seq;
                 last_seq = state.shared.load_seq;
-                retired_to_free = rasterizeText(state, cur_w, tz, preserve_sel);
+                var rast_retired = rasterizeText(state, cur_w, tz, preserve_sel);
+                appendRetiredList(state.gpa, &retired_to_free, &rast_retired);
                 last_text_w = cur_w;
                 last_text_zoom = tz;
                 pending_text_w = cur_w;
@@ -1877,6 +2039,11 @@ fn renderWorker(
         const anim_running = state.shared.anim_active and !state.shared.anim_paused;
         const fx_need_kick = state.shared.fx.need_kick;
         state.shared.mutex.unlock(state.io);
+        if (follow_sync_len > 0) {
+            state.follow_watcher.setTarget(state.io, state.gpa, follow_sync_buf[0..follow_sync_len], follow_sync_sess, follow_sync_off, follow_max_bytes);
+        } else if (follow_want_clear) {
+            state.follow_watcher.clearTarget(state.io, state.gpa);
+        }
         if (hires_free_buf.len > 0) state.gpa.free(hires_free_buf);
         if (hires_launch) |req| spawnHiResWorker(state, req);
         if (fx_need_kick) file_explorer.kickWorkers(state);
@@ -2430,6 +2597,8 @@ pub fn main(init: std.process.Init) !void {
     // Contenuto decodificato: parte come testo vuoto (placeholder, deinit no-op)
     // e viene sostituito da `applyDecoded` — sul thread di decodifica o qui sotto.
     defer gui_state.shared.decoded.deinit(gpa);
+    defer gui_state_mod.restoreFollowBackingLocked(&gui_state);
+    defer gui_state.follow_watcher.deinit(io, gpa);
     defer gui_state_mod.freeRetiredDecoded(gpa, &gui_state.shared.decoded_retired);
     defer search_bar.deinit(&gui_state);
     defer gui_state_mod.deinitLinkState(&gui_state);
@@ -2700,8 +2869,9 @@ pub fn main(init: std.process.Init) !void {
     // quindi niente distruttori.
     // Unica attesa: una copia negli appunti appena chiesta (Ctrl+C e subito Esc).
     clipboard.waitCopies(io);
-    // Ferma il thread di eventuali immagini animate prima di chiudere il processo.
+    // Ferma il thread di eventuali immagini animate e del watcher `-f` prima di chiudere.
     gui_state.anim.stop(io, gpa);
+    gui_state.follow_watcher.deinit(io, gpa);
     // Un decode ancora in corso può avere un processo esterno vivo: non deve
     // sopravvivere alla finestra.
     decoder_mod.proc.killAll();

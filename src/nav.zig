@@ -797,12 +797,17 @@ fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_p
     // Libera le vecchie risorse decodificate. Se il render worker o una ricerca
     // asincrona hanno pinnato `decoded` fuori lock, parcheggialo in
     // `decoded_retired` — lo libererà l'ultimo de-pin fuori dal lock.
+    // Se il file precedente aveva un `follow_backing` sovra-allocato, riallinea
+    // `decoded.text` al blocco completo prima del free/retire (mai parcheggiato).
+    const had_follow_backing = state.shared.follow_backing != null;
+    gui_state_mod.restoreFollowBackingLocked(state);
     if (state.shared.decoded_pin_count > 0) {
         gui_state_mod.retireDecodedLocked(state, state.shared.decoded);
-    } else if (!allow_park or !parkOutgoingLocked(state, new_path)) {
+    } else if (had_follow_backing or !allow_park or !parkOutgoingLocked(state, new_path)) {
         state.shared.decoded.deinit(state.gpa);
     }
     state.shared.decoded = .{ .text = "" };
+    state.shared.follow_session +%= 1;
     state.shared.decoded_is_coarse = false;
     state.shared.anim_active = false;
     state.shared.anim_paused = false;
@@ -1091,7 +1096,6 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
     state.shared.scroll_y = 0.0;
     state.shared.scroll_x = 0.0;
     resetScroll(&state.shared.sc);
-    state.shared.follow_off = 0;
     state.shared.sel_active = false;
     state.shared.sel_selecting = false;
     state.shared.load_seq +%= 1;
@@ -1605,6 +1609,7 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
         else => return false, // mesh: dati CPU già liberati dopo l'upload; err: inutile
     }
     if (layout.winKindFromExt(old_path) == .video or layout.isMidiPath(old_path)) return false; // il player è già fermato
+    if (state.shared.follow_backing != null) return false;
     if (d.* == .text and d.text.len == 0) return false;
     // Di un'animazione resterebbe in cache il fotogramma a metà, non il primo.
     if (state.shared.anim_active) return false;

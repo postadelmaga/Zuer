@@ -777,6 +777,16 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
     {
+        // Sorveglianza asincrona file di log (-f / --follow, #82).
+        const t = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/follow.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+    {
         // Geometria e azioni della schermata iniziale (#88).
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("src/home.zig"),

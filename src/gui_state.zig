@@ -17,6 +17,7 @@ const text_render = @import("text_render.zig");
 // Player video nativo (libav): puntato da `GuiAppState.video`.
 const videomod = @import("video.zig");
 const anim_ctrl = @import("anim_ctrl.zig");
+const follow_mod = @import("follow.zig");
 // Ricerca YouTube (overlay tasto `y`): stato dentro `Shared`, logica nel modulo.
 const yt_search = @import("yt_search.zig");
 // Esploratore file (overlay tasto `e`): stesso schema dell'overlay YouTube.
@@ -317,10 +318,14 @@ pub const GuiAppState = struct {
         // ogni accesso è sotto `mutex`.
         sc: zscroll.Scroll = .{},
 
-        // Modalità follow (-f): byte del file già mostrati (offset di lettura del
-        // poll di crescita). 0 = non ancora inizializzato (primo poll: len del
-        // testo decodificato, che per il decoder testo sono i byte grezzi del file).
-        follow_off: u64 = 0,
+        // Modalità follow (-f, #82): quando non è nullo, `decoded.text` è una
+        // vista prefisso `backing[0..len]` e il vero blocco da liberare con
+        // `gpa.free` è `follow_backing.?` (crescita geometrica senza realloc in
+        // lock, coerente col controllo di lunghezza di `SafeAllocator`).
+        follow_backing: ?[]u8 = null,
+        /// Identificatore della sessione file aperta (incrementato solo al cambio
+        /// file in `commitInstallLocked`, mai sui reset/rebuild di `-f`).
+        follow_session: u32 = 1,
 
         // Layout ritenuto del documento testuale (testo/codice/markdown): righe
         // visive + raster glifi. La pittura avviene per viewport a ogni compose
@@ -513,10 +518,10 @@ pub const GuiAppState = struct {
     // Motore di resa testo: false = CPU (composizione diretta), true = atlante
     // GPU (ZUER_TEXT_ENGINE=gpu). Stessa resa, percorso diverso. Immutabile post-init.
     text_gpu: bool,
-    // Modalità follow (-f, stile tail -f): il worker sorveglia la crescita del
-    // file di testo corrente e tiene lo scroll agganciato al fondo se ci si era.
-    // Immutabile post-init.
+    // Modalità follow (-f, stile tail -f): thread dedicato (`follow.Watcher`) che
+    // sorveglia crescita e rotazione fuori da `shared.mutex`. Immutabile post-init.
     follow: bool = false,
+    follow_watcher: follow_mod.Watcher = .{},
     /// Tema grafico attivo, letto da un solo punto atomico (nessuna globale nuda):
     /// tutti i thread usano `themeMode()` / `uiTheme()`.
     theme_mode: std.atomic.Value(u8) = .init(@backingInt(ui_theme.Mode.dark)),
@@ -847,6 +852,15 @@ pub fn labelName(state: *const GuiAppState) []const u8 {
     const st = state.shared.source.streamTitle();
     if (st.len > 0) return st;
     return std.fs.path.basename(state.shared.current_file_path);
+}
+
+/// Riallinea `decoded.text` al blocco completo `follow_backing` (se presente)
+/// prima di liberarlo o parcheggiarlo in `decoded_retired`. Con `shared.mutex`.
+pub fn restoreFollowBackingLocked(state: *GuiAppState) void {
+    if (state.shared.follow_backing) |b| {
+        if (state.shared.decoded == .text) state.shared.decoded.text = b;
+        state.shared.follow_backing = null;
+    }
 }
 
 /// Incrementa il contatore di pin su `shared.decoded` (da chiamare prima di
