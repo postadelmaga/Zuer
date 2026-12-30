@@ -529,16 +529,40 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run zuer");
     run_step.dependOn(&run_cmd.step);
 
-    // Test unitari puri (nessuna dipendenza nativa): `zig build test`.
+    // Test unitari (`zig build test`): raggruppati in 4 eseguibili per
+    // dipendenze (nucleo, plugin decoder, immagini animate, percorso Android)
+    // invece di un binario per file.
     const test_step = b.step("test", "Esegue i test unitari");
-    for ([_][]const u8{ "src/detect.zig", "src/fragment.zig", "src/capped_allocator.zig", "src/utf8_lossy.zig", "src/text_sanitize.zig", "src/decoder.zig", "src/decoder_abi.zig", "src/formats.zig", "src/layout.zig", "src/ui_theme.zig", "src/recent.zig", "src/diskcache.zig", "src/proc.zig", "src/vtcache.zig", "src/extract_cache.zig", "src/bsdtar_extract.zig", "src/hires.zig", "src/scheduler.zig", "src/thumbs.zig", "src/meshcache.zig", "src/wake.zig", "src/hwdec_caps.zig", "src/ytdlp.zig", "src/yt_queue.zig", "src/yt_vtt.zig", "src/renderer/mesh_math.zig", "src/decoders/exif.zig", "src/decoders/fit.zig", "src/decoders/icc.zig", "src/decoders/pdf_doc_cache.zig", "src/aspect_fit.zig", "src/compose.zig", "src/info_format.zig", "src/vtex.zig", "src/md_link.zig", "src/md_layout.zig", "src/doc_search.zig", "src/highlight.zig", "src/pitch_shift.zig" }) |src_path| {
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path(src_path),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }) });
-        t.root_module.addImport("zicro", dep_zicro.module("zicro")); // via card_grid
+    {
+        // Nucleo Zig + zicro + header stb_truetype (tutti i moduli in `src/tests_core.zig`).
+        const t = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/tests_core.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        t.root_module.addImport("zicro", dep_zicro.module("zicro"));
+        addStbTruetypeHeaders(b, t.root_module);
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+    {
+        // Plugin decoder (`src/decoders/tests_plugins.zig`, con `plugin_sdk_mod` + stb_image per glb).
+        const t = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/decoders/tests_plugins.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{.{ .name = "decoder", .module = plugin_sdk_mod }},
+            }),
+        });
+        t.root_module.addIncludePath(b.path("vendor/stb"));
+        t.root_module.addCSourceFile(.{
+            .file = b.path("vendor/stb/stb_image_impl.c"),
+            .flags = &.{ "-O2", "-fno-sanitize=undefined" },
+        });
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
     {
@@ -572,243 +596,6 @@ pub fn build(b: *std.Build) void {
             .flags = &.{ "-O2", "-fno-sanitize=undefined" },
         });
         addImageCodecs(b, t.root_module);
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    // Decoder senza dipendenze C: ogni allocazione fatta fallire a turno, nessuna
-    // perdita ammessa (decoder.expectNoLeakOnAllocFailure).
-    for ([_][]const u8{ "src/decoders/csv.zig", "src/decoders/text.zig", "src/decoders/markdown.zig", "src/decoders/mesh.zig" }) |src_path| {
-        const t = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(src_path),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-                .imports = &.{.{ .name = "decoder", .module = plugin_sdk_mod }},
-            }),
-        });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Parser XML del plugin office (tag con prefisso di namespace, entity).
-        const t = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/decoders/office.zig"),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true, // getenv
-                .imports = &.{.{ .name = "decoder", .module = plugin_sdk_mod }},
-            }),
-        });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Elenco mtree di bsdtar nel plugin tar (7z, RAR, tar.xz…).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/decoders/tar.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{.{ .name = "decoder", .module = plugin_sdk_mod }},
-        }) });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Normalizzazione rettangoli di ricerca Poppler (`pdf_poppler.zig`).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/decoders/pdf_poppler.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{.{ .name = "decoder", .module = plugin_sdk_mod }},
-        }) });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Decoder glTF/GLB (data-URI, risoluzione URI relativi sicura).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/decoders/glb.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{.{ .name = "decoder", .module = plugin_sdk_mod }},
-        }) });
-        t.root_module.addIncludePath(b.path("vendor/stb"));
-        t.root_module.addCSourceFile(.{
-            .file = b.path("vendor/stb/stb_image_impl.c"),
-            .flags = &.{ "-O2", "-fno-sanitize=undefined" },
-        });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Il file aperto ritrovato nella sua cartella (anche con gli accenti in NFD).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dir_match.zig"),
-            .target = target,
-            .optimize = optimize,
-        }) });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Percorsi con gli accenti in un'altra forma Unicode (NFC/NFD).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/unicode_path.zig"),
-            .target = target,
-            .optimize = optimize,
-        }) });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Lo scroll delle griglie usa il passo e l'easing di zicro.
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/card_grid.zig"),
-            .target = target,
-            .optimize = optimize,
-        }) });
-        t.root_module.addImport("zicro", dep_zicro.module("zicro"));
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Parser markdown (blocchi, enfasi, liste, tabelle, HTML).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/md_parse.zig"),
-            .target = target,
-            .optimize = optimize,
-        }) });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // PDF della stampa: struttura, xref e stream decomprimibili.
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/pdf_writer.zig"),
-            .target = target,
-            .optimize = optimize,
-        }) });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Il PDF di stampa di testi, markdown e immagini (text_render + glyph).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/print_pdf.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }) });
-        t.root_module.addImport("zicro", dep_zicro.module("zicro"));
-        addStbTruetypeHeaders(b, t.root_module);
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Traduzione match → riga/colonna e layout ritenuto (testo, markdown).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/text_render.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }) });
-        t.root_module.addImport("zicro", dep_zicro.module("zicro"));
-        addStbTruetypeHeaders(b, t.root_module);
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Layout e pittura per viewport di tabelle CSV/workbook e barra linguette (#85).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/table_render.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }) });
-        t.root_module.addImport("zicro", dep_zicro.module("zicro"));
-        addStbTruetypeHeaders(b, t.root_module);
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Stato e tipi puri della ricerca YouTube (#85).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/yt_state.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }) });
-        t.root_module.addImport("zicro", dep_zicro.module("zicro"));
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Client D-Bus condiviso (stampa via portale, FileManager1, tema sistema).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dbus.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }) });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Preferenza tema su disco e decodifica risposta D-Bus del portale (#86).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/theme_pref.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }) });
-        t.root_module.addImport("zicro", dep_zicro.module("zicro"));
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Codifica PNG / DIB ruotata per copia immagini negli appunti (#76).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/png_encode.zig"),
-            .target = target,
-            .optimize = optimize,
-        }) });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // «Mostra nella cartella»: URI file://, archivi e comando Windows (#76).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/reveal.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }) });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Indicatori micro-HUD, dissolvenza e salto a pagina PDF (#89).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/hud.zig"),
-            .target = target,
-            .optimize = optimize,
-        }) });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Sorveglianza asincrona file di log (-f / --follow, #82).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/follow.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }) });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Geometria e azioni della schermata iniziale (#88).
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/home.zig"),
-            .target = target,
-            .optimize = optimize,
-        }) });
-        t.root_module.addImport("zicro", dep_zicro.module("zicro"));
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-    {
-        // Lo scrim dei controlli video: solo `paint` di zicro.
-        const t = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/video_scrim.zig"),
-            .target = target,
-            .optimize = optimize,
-        }) });
-        t.root_module.addImport("zicro", dep_zicro.module("zicro"));
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
 

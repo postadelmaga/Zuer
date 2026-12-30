@@ -1174,43 +1174,6 @@ pub fn cursorByteAtX(in_x0: i32, text_shift: i32, char_xs: []const i32, char_byt
     return char_bytes[best_idx];
 }
 
-test "geometria barra ricerca: posizione, spostamento anti-collisione, hit e cursore" {
-    // 1) Finestra normale 1000x700 senza collisione: in alto a destra.
-    const r0 = computeBarRect(1000, 700, null);
-    try testing.expect(r0.valid);
-    try testing.expectEqual(@as(i32, 380), r0.w);
-    try testing.expectEqual(@as(i32, 1000 - 12 - 380), r0.x);
-    try testing.expectEqual(@as(i32, 12), r0.y);
-    try testing.expect(r0.hit(700, 25));
-    try testing.expect(r0.hit(@floatFromInt(r0.x - 1), @floatFromInt(r0.y - 1)));
-    try testing.expect(!r0.hit(500, 25));
-    try testing.expect(!r0.hit(700, 60));
-
-    // 2) Match attivo in alto a destra (y=8..26, x=800..900): la barra scende sotto.
-    const r1 = computeBarRect(1000, 700, .{ .x0 = 800, .y0 = 8, .x1 = 900, .y1 = 26 });
-    try testing.expect(r1.valid);
-    try testing.expectEqual(r0.x, r1.x);
-    try testing.expectEqual(@as(i32, 36), r1.y);
-    // Il vecchio rettangolo in alto (y=20) non fa più hit, quello spostato (y=50) sì.
-    try testing.expect(!r1.hit(700, 20));
-    try testing.expect(r1.hit(700, 50));
-
-    // 3) Finestra stretta 360x560: la barra si restringe con margini 12 px.
-    const r2 = computeBarRect(360, 560, null);
-    try testing.expectEqual(@as(i32, 336), r2.w);
-    try testing.expectEqual(@as(i32, 12), r2.x);
-
-    // 4) Posizionamento cursore su testo UTF-8 ("caffè": c=0, a=1, f=2, f=3, è=4..6).
-    const xs = [_]i32{ 0, 8, 16, 22, 28, 36 };
-    const bs = [_]u16{ 0, 1, 2, 3, 4, 6 };
-    try testing.expectEqual(@as(usize, 0), cursorByteAtX(100, 0, &xs, &bs, 95));
-    try testing.expectEqual(@as(usize, 2), cursorByteAtX(100, 0, &xs, &bs, 117));
-    try testing.expectEqual(@as(usize, 4), cursorByteAtX(100, 0, &xs, &bs, 129));
-    try testing.expectEqual(@as(usize, 6), cursorByteAtX(100, 0, &xs, &bs, 200));
-    // Con text_shift = 10, mx=118 corrisponde a rel=28 → byte 4.
-    try testing.expectEqual(@as(usize, 4), cursorByteAtX(100, 10, &xs, &bs, 118));
-}
-
 // ── Priorità di copia (`Ctrl+C`) a barra aperta (#70) ────────────────────────
 
 pub const CopyTarget = enum { field_sel, doc_sel, query, none };
@@ -1225,15 +1188,6 @@ pub fn copyTarget(field_has_sel: bool, doc_has_sel: bool, query_non_empty: bool)
     if (doc_has_sel) return .doc_sel;
     if (query_non_empty) return .query;
     return .none;
-}
-
-test "copyTarget: priorità selezione campo → selezione documento → query → niente" {
-    try testing.expectEqual(CopyTarget.field_sel, copyTarget(true, true, true));
-    try testing.expectEqual(CopyTarget.field_sel, copyTarget(true, false, true));
-    try testing.expectEqual(CopyTarget.doc_sel, copyTarget(false, true, true));
-    try testing.expectEqual(CopyTarget.doc_sel, copyTarget(false, true, false));
-    try testing.expectEqual(CopyTarget.query, copyTarget(false, false, true));
-    try testing.expectEqual(CopyTarget.none, copyTarget(false, false, false));
 }
 
 test "collectLeadBytes: completo su tutti i codepoint Unicode e sui confini dei blocchi" {

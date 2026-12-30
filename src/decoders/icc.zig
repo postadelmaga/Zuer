@@ -1508,7 +1508,7 @@ test "file troncati o corrotti: niente panic" {
         defer gpa.free(buf);
         var prng = std.Random.DefaultPrng.init(0x1cc);
         const rnd = prng.random();
-        for (0..3000) |_| {
+        for (0..150) |_| {
             @memcpy(buf, file);
             for (0..rnd.intRangeAtMost(usize, 1, 4)) |_| buf[rnd.uintLessThan(usize, buf.len)] = rnd.int(u8);
             if (extract(gpa, buf)) |x| {

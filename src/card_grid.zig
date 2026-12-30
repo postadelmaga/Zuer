@@ -147,50 +147,6 @@ pub const GridScroll = struct {
     }
 };
 
-const test_geom: Geom = .{ .grid_x = 0, .grid_y = 100, .right = 400, .card_h = 90, .gap = 10, .total_rows = 10, .vis_rows = 3 };
-
-test "geom: banda e contenuto" {
-    try std.testing.expectEqual(@as(i32, 290), test_geom.bandH());
-    try std.testing.expectEqual(@as(i32, 990), test_geom.contentH());
-}
-
-test "rowY: le righe a metà restano, quelle fuori banda no" {
-    try std.testing.expectEqual(@as(?i32, 100), test_geom.rowY(0, 0));
-    try std.testing.expectEqual(@as(?i32, 55), test_geom.rowY(45, 0)); // tagliata in alto
-    try std.testing.expectEqual(@as(?i32, null), test_geom.rowY(100, 0)); // uscita del tutto
-    try std.testing.expectEqual(@as(?i32, 355), test_geom.rowY(45, 3)); // spunta dal fondo
-    try std.testing.expectEqual(@as(?i32, null), test_geom.rowY(0, 3));
-}
-
-test "GridScroll: la rotella e il reveal passano dallo Scroll di zicro" {
-    var s: GridScroll = .{};
-    s.sync(test_geom);
-    s.sc.wheel(.vertical, 15);
-    var now: i64 = 1000;
-    while (s.tick(test_geom, now)) now += 16;
-    try std.testing.expectApproxEqAbs(15 * zscroll.wheel_gain, s.pos(), 0.01);
-    s.revealRow(test_geom, 9); // ultima riga: lo scroll arriva in fondo
-    while (s.tick(test_geom, now)) now += 16;
-    try std.testing.expectApproxEqAbs(@as(f32, 990 - 290), s.pos(), 0.01);
-    try std.testing.expectEqual(@as(i32, 7), s.topRow(test_geom));
-}
-
-test "colsForFrame: responsive 2..8 colonne in larghezza logica e invarianza a scala 2" {
-    try std.testing.expectEqual(@as(i32, 2), colsForFrame(420, 1.0));
-    try std.testing.expectEqual(@as(i32, 3), colsForFrame(700, 1.0));
-    try std.testing.expectEqual(@as(i32, 4), colsForFrame(1000, 1.0));
-    try std.testing.expectEqual(@as(i32, 8), colsForFrame(1920, 1.0));
-    try std.testing.expectEqual(@as(i32, 8), colsForFrame(3840, 1.0));
-    // Scala 2: 2000 px fisici = 1000 px logici -> 4 colonne (come 1000 px a scala 1).
-    try std.testing.expectEqual(@as(i32, 4), colsForFrame(2000, 2.0));
-    // 1400 px fisici a scala 2 = 700 px logici -> 3 colonne.
-    try std.testing.expectEqual(@as(i32, 3), colsForFrame(1400, 2.0));
-    // 840 px fisici a scala 2 = 420 px logici -> 2 colonne.
-    try std.testing.expectEqual(@as(i32, 2), colsForFrame(840, 2.0));
-    // 3840 px fisici a scala 2 = 1920 px logici -> 8 colonne.
-    try std.testing.expectEqual(@as(i32, 8), colsForFrame(3840, 2.0));
-}
-
 /// Geometria pura dell'intestazione controlli YouTube (pulsante «Coda» +
 /// controllo segmentato qualità) per una colonna larga `wp` con `n_qual`
 /// segmenti: su una riga sola se c'è spazio, impilata su due righe senza alcuna
@@ -245,30 +201,3 @@ pub const YtControlsGeom = struct {
         return .{ x0 + idx * self.chip_w, y, self.chip_w, self.chip_h };
     }
 };
-
-test "YtControlsGeom: zero sovrapposizioni da 420 px a 3840 px e con scala 2" {
-    const rectsOverlap = struct {
-        fn f(a: [4]i32, b: [4]i32) bool {
-            // Includi il bordo da 3 px dei binari esterni.
-            return (a[0] - 3) < (b[0] + b[2] + 3) and (b[0] - 3) < (a[0] + a[2] + 3) and
-                (a[1] - 3) < (b[1] + b[3] + 3) and (b[1] - 3) < (a[1] + a[3] + 3);
-        }
-    }.f;
-    for ([_]u32{ 420, 480, 600, 700, 1000, 1920, 3840 }) |w| {
-        for ([_]f32{ 1.0, 2.0 }) |sc| {
-            const side = sideMarginPx(w, sc);
-            const wp = @max(@as(i32, @intCast(w)) - 2 * side, 120);
-            const g = YtControlsGeom.compute(wp, 5);
-            const qr = g.queueRect(side, wp, 68);
-            try std.testing.expect(qr[0] - 3 >= side);
-            try std.testing.expect(qr[0] + qr[2] + 3 <= side + wp);
-            var i: i32 = 0;
-            while (i < 5) : (i += 1) {
-                const cr = g.qualRect(side, wp, 68, 5, i);
-                try std.testing.expect(!rectsOverlap(qr, cr));
-                try std.testing.expect(cr[0] - 3 >= side);
-                try std.testing.expect(cr[0] + cr[2] + 3 <= side + wp);
-            }
-        }
-    }
-}

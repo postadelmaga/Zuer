@@ -264,27 +264,3 @@ pub fn initialWindowSize(kind: WinKind, img_w: u32, img_h: u32) struct { w: u32,
         .generic => return .{ .w = 1280, .h = 720 },
     }
 }
-
-test "winKindFromExt classifica audio e MIDI separatamente dai video" {
-    const testing = std.testing;
-    try testing.expectEqual(WinKind.audio, winKindFromExt("/musica/brano.mp3"));
-    try testing.expectEqual(WinKind.audio, winKindFromExt("suono.WAV"));
-    try testing.expectEqual(WinKind.audio, winKindFromExt("traccia.flac"));
-    try testing.expectEqual(WinKind.audio, winKindFromExt("clip.ogg"));
-    try testing.expectEqual(WinKind.audio, winKindFromExt("melodia.mid"));
-    try testing.expectEqual(WinKind.audio, winKindFromExt("melodia.MIDI"));
-    try testing.expectEqual(WinKind.video, winKindFromExt("filmato.mp4"));
-    try testing.expectEqual(WinKind.image, winKindFromExt("foto.png"));
-    try testing.expectEqual(WinKind.document, winKindFromExt("note.txt"));
-    try testing.expect(isMediaKind(.audio));
-    try testing.expect(isMediaKind(.video));
-    try testing.expect(!isMediaKind(.image));
-}
-
-test "initialWindowSize per audio produce la finestra compatta 680x260" {
-    const testing = std.testing;
-    const sz = initialWindowSize(.audio, 0, 0);
-    try testing.expectEqual(audio_win_w, sz.w);
-    try testing.expectEqual(audio_win_h, sz.h);
-    try testing.expectEqual(@as(f32, 1.0), autoZoomForContent(.audio, audio_win_w, audio_win_h));
-}

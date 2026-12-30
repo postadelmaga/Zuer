@@ -117,37 +117,3 @@ test "parseJumpPage: valido, clamp agli estremi, overflow e input vuoto" {
     try std.testing.expectEqual(@as(?u32, 60), parseJumpPage("999", 60));
     try std.testing.expectEqual(@as(?u32, 60), parseJumpPage("999999999999999999999999", 60));
 }
-
-test "formattazione zoom, tonalità e pagina PDF" {
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("100%", formatZoom(&buf, 1.0));
-    try std.testing.expectEqualStrings("125%", formatZoom(&buf, 1.25));
-    try std.testing.expectEqualStrings("Tonalità originale", formatPitch(&buf, 0));
-    try std.testing.expectEqualStrings("Tonalità +2 st", formatPitch(&buf, 2));
-    try std.testing.expectEqualStrings("Tonalità -3 st", formatPitch(&buf, -3));
-    try std.testing.expectEqualStrings("3 / 60", formatPdfPage(&buf, 3, 60));
-    try std.testing.expectEqualStrings("Pag. 40  / 60", formatPdfJump(&buf, "40", 60));
-}
-
-test "dissolvenza HUD: nessun ridisegno fuori dalla finestra di fade" {
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), fadeAlpha(2.0), 1e-6);
-    try std.testing.expect(!isFading(2.0));
-    try std.testing.expect(isFading(0.5));
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5), fadeAlpha(0.25), 1e-6);
-    try std.testing.expect(isFading(0.25));
-    try std.testing.expectApproxEqAbs(@as(f32, 0.0), fadeAlpha(0.0), 1e-6);
-    try std.testing.expect(!isFading(0.0));
-    try std.testing.expect(!isFading(-0.1));
-}
-
-test "RectAtom: pack, hit e clear" {
-    var r: RectAtom = .{};
-    try std.testing.expect(!r.hit(10, 10));
-    r.store(10, 660, 80, 26);
-    try std.testing.expect(r.hit(10, 660));
-    try std.testing.expect(r.hit(89.9, 685.9));
-    try std.testing.expect(!r.hit(90, 660));
-    try std.testing.expect(!r.hit(10, 686));
-    r.clear();
-    try std.testing.expect(!r.hit(20, 670));
-}

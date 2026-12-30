@@ -444,38 +444,7 @@ pub fn get(mode: Mode) *const Theme {
     };
 }
 
-// ── Test contrasto WCAG 2.1 e integrità palette ──────────────────────────────
-
-fn linearizeChannel(u: u8) f64 {
-    const s = @as(f64, @floatFromInt(u)) / 255.0;
-    return if (s <= 0.04045) s / 12.92 else std.math.pow(f64, (s + 0.055) / 1.055, 2.4);
-}
-
-fn relLuminance(rgb: [3]u8) f64 {
-    return 0.2126 * linearizeChannel(rgb[0]) +
-        0.7152 * linearizeChannel(rgb[1]) +
-        0.0722 * linearizeChannel(rgb[2]);
-}
-
-fn contrastRatio(fg: [3]u8, bg: [3]u8) f64 {
-    const l1 = relLuminance(fg);
-    const l2 = relLuminance(bg);
-    const hi = @max(l1, l2);
-    const lo = @min(l1, l2);
-    return (hi + 0.05) / (lo + 0.05);
-}
-
-fn rgb3(c: Rgb) [3]u8 {
-    return .{ c.r, c.g, c.b };
-}
-
-fn expectContrast(fg: [3]u8, bg: [3]u8, min_ratio: f64) !void {
-    const cr = contrastRatio(fg, bg);
-    if (cr < min_ratio) {
-        std.debug.print("Contrasto insufficiente: fg={any} bg={any} -> {d:.2}:1 (atteso >= {d:.1}:1)\n", .{ fg, bg, cr, min_ratio });
-        return error.TestExpectedEqual;
-    }
-}
+// ── Invariante color-key della finestra vetro ────────────────────────────────
 
 test "dark e light: le superfici opache non coincidono mai con la key #080810" {
     const key = Rgb.fromHex("#080810");
@@ -492,71 +461,5 @@ test "dark e light: le superfici opache non coincidono mai con la key #080810" {
         for (opaque_bgs) |c| {
             try std.testing.expect(!(c.r == key.r and c.g == key.g and c.b == key.b));
         }
-    }
-}
-
-test "WCAG: contrasto >= 4.5:1 su testo/codice/Markdown/tabelle/pannelli e >= 3:1 sul secondario in entrambi i temi" {
-    for ([_]*const Theme{ &dark, &light }) |th| {
-        const doc_bg = rgb3(th.doc_aa_bg);
-        const panel_bg = colorToRgb3(th.panel_bg);
-        const backdrop_bg = colorToRgb3(th.backdrop);
-        const surface_bg = colorToRgb3(th.surface);
-        const surface_hi_bg = colorToRgb3(th.surface_hi);
-        const bar_bg = colorToRgb3(th.bar_bg);
-        const field_bg = colorToRgb3(th.field_bg);
-        const warn_bg = colorToRgb3(th.warn_bg);
-
-        // Testo e codice sul fondo vetro.
-        try expectContrast(rgb3(th.doc_fg), doc_bg, 4.5);
-        try expectContrast(rgb3(th.doc_keyword), doc_bg, 4.5);
-        try expectContrast(rgb3(th.doc_string), doc_bg, 4.5);
-        try expectContrast(rgb3(th.doc_md_code), doc_bg, 4.5);
-        try expectContrast(rgb3(th.doc_md_link), doc_bg, 4.5);
-        // Secondario (numeri di riga, commenti) >= 3:1.
-        try expectContrast(rgb3(th.doc_line_no), rgb3(th.doc_gutter_bg), 3.0);
-        try expectContrast(rgb3(th.doc_comment), doc_bg, 3.0);
-
-        // Markdown (prosa, titoli, link, codice inline, blocchi codice, citazioni, tabelle).
-        try expectContrast(rgb3(th.md.text), doc_bg, 4.5);
-        try expectContrast(rgb3(th.md.heading), doc_bg, 4.5);
-        try expectContrast(rgb3(th.md.link), doc_bg, 4.5);
-        try expectContrast(rgb3(th.md.inline_code), rgb3(th.md.inline_code_bg), 4.5);
-        try expectContrast(rgb3(th.md.code), rgb3(th.md.code_bg), 4.5);
-        try expectContrast(rgb3(th.md.keyword), rgb3(th.md.code_bg), 4.5);
-        try expectContrast(rgb3(th.md.string), rgb3(th.md.code_bg), 4.5);
-        try expectContrast(rgb3(th.md.comment), rgb3(th.md.code_bg), 3.0);
-        try expectContrast(rgb3(th.md.quote_text), doc_bg, 4.5);
-        try expectContrast(rgb3(th.md.muted), doc_bg, 3.0);
-        try expectContrast(rgb3(th.md.text), rgb3(th.md.table_head_bg), 4.5);
-        try expectContrast(rgb3(th.md.text), rgb3(th.md.table_zebra), 4.5);
-
-        // Tabelle e barra linguette.
-        try expectContrast(rgb3(th.doc_fg), rgb3(th.table_bg), 4.5);
-        try expectContrast(rgb3(th.doc_fg), rgb3(th.table_zebra), 4.5);
-        try expectContrast(rgb3(th.table_th), rgb3(th.table_header_bg), 4.5);
-        try expectContrast(rgb3(th.table_gutter), rgb3(th.table_bg), 3.0);
-        try expectContrast(rgb3(th.table_gutter), rgb3(th.table_zebra), 3.0);
-        try expectContrast(rgb3(th.tab_text), rgb3(th.tab_bar_bg), 4.5);
-        try expectContrast(rgb3(th.tab_text_active), rgb3(th.tab_active_bg), 4.5);
-
-        // Pannelli, overlay, barra di ricerca e popup.
-        try expectContrast(th.fg, backdrop_bg, 4.5);
-        try expectContrast(th.fg, panel_bg, 4.5);
-        try expectContrast(th.fg, surface_bg, 4.5);
-        try expectContrast(th.fg, surface_hi_bg, 4.5);
-        try expectContrast(th.fg, bar_bg, 4.5);
-        try expectContrast(th.fg, field_bg, 4.5);
-        try expectContrast(th.value_fg, panel_bg, 4.5);
-        try expectContrast(th.link, panel_bg, 4.5);
-        try expectContrast(th.warn, warn_bg, 4.5);
-        try expectContrast(th.warn, backdrop_bg, 4.5);
-        try expectContrast(th.err, backdrop_bg, 4.5);
-        // Testo secondario nei pannelli >= 3:1.
-        try expectContrast(th.dim, backdrop_bg, 3.0);
-        try expectContrast(th.dim, panel_bg, 3.0);
-        try expectContrast(th.dim, surface_bg, 3.0);
-        try expectContrast(th.dim, surface_hi_bg, 3.0);
-        try expectContrast(th.faint, backdrop_bg, 3.0);
-        try expectContrast(th.faint, surface_bg, 3.0);
     }
 }

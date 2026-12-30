@@ -13,8 +13,12 @@ variabili d'ambiente: [docs/sviluppo.md](docs/sviluppo.md). Stato e prossimi pas
   runtime: compila anche in ReleaseSafe (`zig build gui -Doptimize=ReleaseSafe`). I due
   backend sbagliano in modo diverso, e `install.sh` usa solo il secondo.
 - `zig fmt` sui file toccati.
-- Un file nuovo con dei `test` va aggiunto alle radici di `zig build test` in
-  `build.zig`, altrimenti i suoi test non girano.
+- Un file nuovo con dei `test` va importato in `src/tests_core.zig` (o
+  `src/decoders/tests_plugins.zig` per i plugin), altrimenti i suoi test non girano.
+- **Test unitari solo dove servono**: concorrenza, parser/formati/input ostili,
+  persistenza, sicurezza/OOM, invarianti sottili. Niente test unitari su layout/geometria
+  UI, formattatori di stringhe banali, etichette o tabelle statiche; mai estrarre un file
+  a sé solo per isolare un test. Per la UI bastano `scripts/gui-check.sh` e la prova visiva.
 - Una modifica a Zicro di cui Zuer ha bisogno va committata in Zicro, e
   `.github/zicro.ref` aggiornato: la CI compila Zicro a quel commit.
 

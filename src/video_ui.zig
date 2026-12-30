@@ -10,7 +10,6 @@ const aspect_fit = @import("aspect_fit.zig");
 const compose = @import("compose.zig");
 const zicro = @import("zicro");
 const paint = zicro.paint;
-const video_scrim = @import("video_scrim.zig");
 const glyph = @import("glyph.zig");
 const video = @import("video.zig");
 const VideoState = video.VideoState;
@@ -252,6 +251,36 @@ fn drawText(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, x: i32, baseline: 
     }
 }
 
+/// Scrim dei controlli: sfuma da trasparente a scuro verso il basso, una riga alla
+/// volta e senza sovrapposizioni (sul piano dmabuf una riga coperta due volte
+/// diventava una striscia più scura). Su buffer trasparente (`under_clear`) compone
+/// un pixel solo per riga e lo ripete con `@memset`; sopra un frame video clippa
+/// alla singola riga.
+fn drawScrim(canvas: *paint.Canvas, px: []u32, W: u32, H: u32, rows: u32, a: f32, under_clear: bool) void {
+    const y_top = H - rows;
+    if (under_clear) {
+        var one_px = [1]u32{0};
+        var one = paint.Canvas.initRgba8(&one_px, 1, 1);
+        var i: u32 = 0;
+        while (i < rows) : (i += 1) {
+            const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(rows));
+            one_px[0] = 0;
+            one.fillRoundedRect(0, 0, 1, 1, 0, paint.Color.rgba(0, 0, 0, 0.55 * t * t * a));
+            const row = @as(usize, y_top + i) * W;
+            @memset(px[row .. row + W], one_px[0]);
+        }
+        return;
+    }
+    const saved_clip = canvas.clip;
+    var i: u32 = 0;
+    while (i < rows) : (i += 1) {
+        const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(rows));
+        _ = canvas.setClip(0, y_top + i, W, 1);
+        canvas.fillRoundedRect(0, @floatFromInt(y_top + i), @floatFromInt(W), 1, 0, paint.Color.rgba(0, 0, 0, 0.55 * t * t * a));
+    }
+    canvas.clip = saved_clip;
+}
+
 pub fn drawVideoControls(buf: []u8, W: u32, H: u32, vs: *VideoState, raster: ?*glyph.Raster, under_clear: bool) void {
     const a = std.math.clamp(vs.controls, 0.0, 1.0);
     if (a <= 0.01) return;
@@ -259,7 +288,7 @@ pub fn drawVideoControls(buf: []u8, W: u32, H: u32, vs: *VideoState, raster: ?*g
     var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
     const L = ctrlLayout(W, H);
 
-    video_scrim.draw(&canvas, u32px[0 .. @as(usize, W) * H], W, H, @intFromFloat(L.scrim_h), a, under_clear);
+    drawScrim(&canvas, u32px[0 .. @as(usize, W) * H], W, H, @intFromFloat(L.scrim_h), a, under_clear);
 
     const bar_h: f32 = 4.0;
     const tl_y = L.cy - bar_h / 2.0;

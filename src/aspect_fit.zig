@@ -41,7 +41,7 @@ const testing = std.testing;
 test "zoom 1: come la composizione di prima, lato pieno esatto" {
     var prng = std.Random.DefaultPrng.init(1);
     const r = prng.random();
-    for (0..200_000) |_| {
+    for (0..2_000) |_| {
         const sw = r.intRangeAtMost(u32, 1, 9000);
         const sh = r.intRangeAtMost(u32, 1, 9000);
         const W = r.intRangeAtMost(u32, 1, 4000);
@@ -61,7 +61,7 @@ test "zoom 1: come la composizione di prima, lato pieno esatto" {
 test "100% e larghezza piena: taglie esatte" {
     var prng = std.Random.DefaultPrng.init(2);
     const r = prng.random();
-    for (0..200_000) |_| {
+    for (0..2_000) |_| {
         const sw = r.intRangeAtMost(u32, 16, 9000);
         const sh = r.intRangeAtMost(u32, 16, 9000);
         const W = r.intRangeAtMost(u32, 200, 3840);

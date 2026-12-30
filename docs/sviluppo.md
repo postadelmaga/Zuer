@@ -151,6 +151,11 @@ Regole fisse:
 
 - Un ramo per gruppo di issue, commit piccoli con il numero della issue. Ogni correzione
   della finestra aggiunge un caso in `scripts/gui-check.sh`.
+- **Test unitari mirati**: scriverli per concorrenza, parser/formati/input ostili,
+  persistenza, sicurezza/OOM e invarianti non ovvi (registrando eventuali nuovi file in
+  `src/tests_core.zig` o `src/decoders/tests_plugins.zig`). Non scrivere test unitari su
+  geometria/layout UI, formattazione banale di stringhe o tabelle statiche di etichette,
+  e non estrarre un file a sé solo per poterlo testare.
 - Un difetto si riproduce prima di correggerlo, poi si prova la correzione. Se è una corsa
   fra thread, si forza l'intreccio con un ritardo temporaneo, non con centinaia di giri.
 - **Prove della GUI**: solo in sway senza schermo (`WLR_BACKENDS=headless`,

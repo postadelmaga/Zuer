@@ -1,6 +1,5 @@
 //! Formattazione dei valori della scheda informazioni (`info_popup.zig`), all'italiana:
 //! migliaia col punto, decimali con la virgola, nomi lunghi accorciati nel mezzo.
-//! Funzioni pure, senza dipendenze dalla GUI (testate da `zig build test`).
 
 const std = @import("std");
 
@@ -75,17 +74,4 @@ fn cpOffset(s: []const u8, cp: usize) usize {
         i += @min(@as(usize, len), s.len - i);
     }
     return i;
-}
-
-test "grouped e decimal all'italiana" {
-    var b: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("1.234.567", grouped(&b, 1234567));
-    try std.testing.expectEqualStrings("999", grouped(&b, 999));
-    try std.testing.expectEqualStrings("2,4", decimal(&b, 2.4));
-    try std.testing.expectEqualStrings("2,4 MB", humanSize(&b, 2_400_000));
-}
-test "ellipsize tiene inizio e fine" {
-    var b: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("abc…xyz", ellipsize(&b, "abcdefghijklmnopqrstuvwxyz", 7));
-    try std.testing.expectEqualStrings("corto.txt", ellipsize(&b, "corto.txt", 20));
 }
