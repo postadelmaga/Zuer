@@ -66,6 +66,10 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
 La TUI (`main.zig`) è un documento zicro: stato in `state.zig`, vista in `tui.zig`,
 decodifica su un thread in `loader.zig`.
 
+La GUI non segue lo stesso modello, per scelta (#16): il suo stato contiene buffer e
+layout che non si possono clonare a ogni azione, e `on_mouse` deve sapere subito se un
+evento è suo. Resta uno stato condiviso sotto `shared.mutex`, con le regole qui sopra.
+
 **Ricerca.** Testo, Markdown e tabelle si cercano in un colpo solo a priorità
 `interactive`; i PDF una pagina alla volta a priorità `background`, dalla pagina corrente
 in avanti, lasciando il documento libero fra una pagina e l'altra. I risultati sono offset

@@ -11,11 +11,10 @@ verificare sulla macchina Linux di sviluppo.
 
 | Tema | Issue | Prova |
 |---|---|---|
-| **Prestazioni** | #81 composizione parallela | sì |
+| **Prestazioni** | #81 composizione parallela · #92 risveglio immediato del disegno | sì |
 | **Riordino** | #65 `renderWorker` | vuole GPU e audio veri |
 | **Distribuzione** | #90 aggiornamento automatico | in parte: serve provare su Windows e macOS |
 | **Altri sistemi** | #79 scale-on-decode · #23 colori WIC · #24 colori ImageIO · #5 TUI su Windows · #67 Android | no: servono le macchine |
-| **Lungo termine** | #16 GUI sul bus di zicro | da decidere prima di riordinare ancora `renderWorker` |
 
 Di alcune issue di riordino una parte è già nel codice:
 
