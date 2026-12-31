@@ -58,7 +58,6 @@ const native = build_options.gpu;
 const has_video = build_options.video;
 const zrame = @import("zrame");
 const zicro = @import("zicro");
-const paint = zicro.paint;
 
 /// `on_open_file` di zrame (macOS: Finder/Dock, vedi `file_explorer.openFromSystem`).
 /// Un percorso consegnato dal Finder all'avvio si può aprire come l'argomento della
@@ -108,12 +107,14 @@ fn openFileFromSystem(_: *zrame.Window, path: []const u8, user: ?*anyopaque) voi
     state.render_wake.notify();
 }
 
-/// Callback `on_draw` sul thread finestra: applica `win.setStyle` quando il render
-/// worker o il rilevamento del tema di sistema hanno segnato `style_dirty`.
-fn syncStyleOnDraw(_: *paint.Canvas, _: zrame.Rect, user: ?*anyopaque) void {
+/// Callback `on_before_compose` sul thread finestra: applica `win.setStyle`
+/// prima della composizione quando il render worker o il rilevamento del tema
+/// di sistema hanno segnato `style_dirty` (lasciando `on_draw = null` così
+/// zrame può usare il passaggio unico vetro+fotogramma).
+fn syncStyleBeforeCompose(win: *zrame.Window, user: ?*anyopaque) void {
     const state: *GuiAppState = @ptrCast(@alignCast(user orelse return));
     if (!state.style_dirty.swap(false, .acq_rel)) return;
-    if (state.win) |w| gui_state_mod.applyWindowStyle(state, w);
+    gui_state_mod.applyWindowStyle(state, win);
 }
 
 /// Rileva il tema di sistema una volta all'avvio fuori dal thread finestra.
@@ -557,7 +558,7 @@ pub fn main(init: std.process.Init) !void {
         .app_id = "it.zuer.gui",
         .width = win_size.w,
         .height = win_size.h,
-        .on_draw = syncStyleOnDraw,
+        .on_before_compose = syncStyleBeforeCompose,
         .on_key = onKeyWake,
         .on_text = onTextWake,
         .on_mouse = onMouseWake,
