@@ -377,6 +377,24 @@ const ImageGpuPrep = struct {
         self.mutex.unlock(io);
     }
 
+    /// Una texture pronta, in corso o in coda che non è dell'immagine `serial`
+    /// (null = nessuna immagine opaca a schermo).
+    fn hasOther(self: *ImageGpuPrep, io: std.Io, serial: ?u32) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const pending_key = if (self.pending) |p| p.snap.key else image_gpu_mod.TexKey{};
+        const keys = [_]image_gpu_mod.TexKey{ self.ready_key, self.in_flight_key, pending_key };
+        const cur = serial orelse {
+            for (keys) |k| if (k.w > 0) return true;
+            return false;
+        };
+        // Quella corrente è già in arrivo: accodarla ha annullato la precedente e il
+        // suo `commitUpload` ne libera la texture. Rilasciare qui annullerebbe lei.
+        for (keys[1..]) |k| if (k.w > 0 and k.serial == cur) return false;
+        for (keys) |k| if (k.w > 0 and k.serial != cur) return true;
+        return false;
+    }
+
     /// Interroga lo stato del thread di sfondo (chiamabile anche con `shared.mutex`).
     fn queryStatus(self: *ImageGpuPrep, io: std.Io, key: image_gpu_mod.TexKey) enum { ready, busy, too_large, fatal, need_start } {
         self.mutex.lockUncancelable(io);
@@ -775,8 +793,13 @@ pub const ImageGpuWorker = struct {
         return self.busy_retry and self.busy_misses < busy_hidden_after;
     }
 
-    pub fn wantRelease(self: *const ImageGpuWorker, opaque_img_now: bool) bool {
-        return !opaque_img_now and (self.has_tex or (self.has_slots and !self.active));
+    /// Vero se texture o slot vanno liberati: non c'è più un'immagine opaca a schermo
+    /// (`serial` null) oppure è un'altra. Chiede anche al thread di sfondo, che può
+    /// aver finito un caricamento dopo il cambio file.
+    pub fn wantRelease(self: *ImageGpuWorker, io: std.Io, serial: ?u32) bool {
+        if (self.mode == .off) return false;
+        if (self.prep.hasOther(io, serial)) return true;
+        return serial == null and (self.has_tex or (self.has_slots and !self.active));
     }
 
     pub fn invalidateCleanBufs(self: *ImageGpuWorker) void {
@@ -846,7 +869,7 @@ pub const ImageGpuWorker = struct {
             if (!view_changed) return false;
         }
 
-        sh.mips.ensure(state.gpa, sh.static_rgba, sh.static_w, sh.static_h, sh.static_serial, false);
+        gui_state_mod.ensureMipsLocked(state);
         const snap = image_gpu_mod.MipSnapshot.fromMipChain(sh.static_rgba, sh.static_w, sh.static_h, sh.static_serial, &sh.mips);
         if (snap.totalBytes() > image_gpu_mod.max_tex_bytes) {
             self.too_large_serial = sh.static_serial;

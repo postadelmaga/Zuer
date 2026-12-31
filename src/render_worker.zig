@@ -1290,7 +1290,7 @@ const RenderWorker = struct {
         const opaque_img_now = !state.shared.is_mesh and !state.shared.is_text and
             state.shared.decoded == .image and !state.shared.static_has_alpha and !state.shared.anim_active and
             state.shared.static_w > 0 and state.shared.static_h > 0;
-        if (self.img_gpu.wantRelease(opaque_img_now)) {
+        if (self.img_gpu.wantRelease(state.io, if (opaque_img_now) state.shared.static_serial else null)) {
             f.want_release_img_tex = true;
         }
 
@@ -2102,7 +2102,7 @@ const RenderWorker = struct {
             search_bar.scrollToActivePdfLocked(state, cur_w, cur_h, vz);
         }
         // Catena mip nell'orientamento nativo (nessun rebuild su rotazione o cambio sfondo).
-        state.shared.mips.ensure(state.gpa, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.static_serial, state.shared.static_has_alpha);
+        gui_state_mod.ensureMipsLocked(state);
         if (!state.shared.static_has_alpha and !state.shared.anim_active and state.shared.decoded == .image) {
             self.img_gpu.recordCpuFirstFrame(state.shared.static_serial, vz, state.shared.pan_x, state.shared.pan_y, state.shared.rotation, cur_w, cur_h);
         }

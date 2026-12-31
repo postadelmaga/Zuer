@@ -984,6 +984,16 @@ pub fn retireOrReleaseMipsLocked(state: *GuiAppState) void {
     state.shared.static_pin_pool.retireOrReleaseMips(state.gpa, &state.shared.mips);
 }
 
+/// `shared.mips` della sorgente corrente (`MipChain.ensure`). Se appartengono a un
+/// altro buffer (versione hi-res arrivata, contenuto nuovo) `ensure` li libererebbe:
+/// passano prima da `static_pin_pool`, perché l'upload GPU può starli ancora
+/// copiando fuori lock. Unico modo di aggiornarli nel render worker. Con `shared.mutex`.
+pub fn ensureMipsLocked(state: *GuiAppState) void {
+    const sh = &state.shared;
+    if (sh.mips.src_ptr != sh.static_rgba.ptr or sh.mips.src_serial != sh.static_serial) retireOrReleaseMipsLocked(state);
+    sh.mips.ensure(state.gpa, sh.static_rgba, sh.static_w, sh.static_h, sh.static_serial, sh.static_has_alpha);
+}
+
 /// Rilascia un pin su `static_rgba`/`mips`; se scende a 0 trasferisce i buffer
 /// ritirati da liberare FUORI da `shared.mutex` con `freeRetiredStatic`.
 pub fn unpinStaticTakeRetiredLocked(state: *GuiAppState) std.ArrayList(RetiredStatic) {

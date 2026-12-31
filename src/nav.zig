@@ -831,7 +831,7 @@ fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_p
     state.shared.hires_failed = 0;
     state.shared.orig_w = 0;
     state.shared.orig_h = 0;
-    state.gpa.free(state.shared.base_rgba);
+    gui_state_mod.retireOrFreeStaticRgbaLocked(state, state.shared.base_rgba);
     state.shared.base_rgba = &.{};
     state.shared.base_w = 0;
     state.shared.base_h = 0;
