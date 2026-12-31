@@ -403,6 +403,7 @@ pub fn main(init: std.process.Init) !void {
     defer gui_state_mod.restoreFollowBackingLocked(&gui_state);
     defer gui_state.follow_watcher.deinit(io, gpa);
     defer gui_state_mod.freeRetiredDecoded(gpa, &gui_state.shared.decoded_retired);
+    defer gui_state.shared.static_pin_pool.deinit(gpa);
     defer search_bar.deinit(&gui_state);
     defer gui_state_mod.deinitLinkState(&gui_state);
     defer gpa.free(gui_state.shared.tab_bar.rgba);

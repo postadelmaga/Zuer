@@ -120,10 +120,7 @@ pub const Startup = struct {
     win_ready: std.atomic.Value(u32) = .init(0),
 };
 
-pub const RetiredStatic = struct {
-    rgba: []align(4) u8 = &.{},
-    mips: compose.MipChain = .{},
-};
+pub const RetiredStatic = image_gpu_mod.RetiredStatic;
 
 pub const GuiAppState = struct {
     /// Stato condiviso protetto da `shared.mutex` (l'ex `state.mutex`): tutto
@@ -241,10 +238,9 @@ pub const GuiAppState = struct {
         static_w: u32 = 0,
         static_h: u32 = 0,
         /// Pin di `static_rgba` e `mips` per letture fuori da `shared.mutex`
-        /// (upload texture GPU): mentre > 0 chi li sostituisce parcheggia i vecchi
-        /// in `static_retired` invece di liberarli o spostarli nella cache prefetch.
-        static_pin_count: u32 = 0,
-        static_retired: std.ArrayList(RetiredStatic) = .empty,
+        /// (upload texture GPU): riserva i posti al pin così il ritiro non può
+        /// mai fallire su OOM.
+        static_pin_pool: image_gpu_mod.StaticPinPool = .{},
         /// Vero se `static_rgba` proviene da un'immagine con pixel trasparenti
         /// (`ImageData.has_alpha`): abilita la composizione su sfondo e il tasto `v`.
         static_has_alpha: bool = false,
@@ -937,57 +933,38 @@ pub fn freeRetiredDecoded(gpa: std.mem.Allocator, list: *std.ArrayList(decoder_m
 }
 
 /// Pinna `static_rgba` e `mips` prima di rilasciare `shared.mutex` (es. upload
-/// texture GPU fuori lock). Con `shared.mutex`.
-pub fn pinStaticLocked(state: *GuiAppState) void {
-    state.shared.static_pin_count += 1;
+/// texture GPU fuori lock), pre-riservando i posti in `static_pin_pool.retired`
+/// così il parcheggio al cambio file non può fallire su OOM. Con `shared.mutex`.
+pub fn pinStaticLocked(state: *GuiAppState) !void {
+    try state.shared.static_pin_pool.pin(state.gpa, state.shared.static_rgba, &state.shared.mips);
 }
 
-/// Libera `buf` (`static_rgba` sostituito) oppure lo parcheggia in `static_retired`
-/// se un lettore fuori lock tiene un pin attivo. Con `shared.mutex`.
+/// Vero mentre almeno un lettore fuori lock tiene un pin su `static_rgba`/`mips`.
+pub fn hasStaticPinLocked(state: *const GuiAppState) bool {
+    return state.shared.static_pin_pool.count > 0;
+}
+
+/// Libera `buf` (`static_rgba` sostituito) oppure lo parcheggia in `static_pin_pool`
+/// se quel puntatore è pinnato fuori lock. Infallibile. Con `shared.mutex`.
 pub fn retireOrFreeStaticRgbaLocked(state: *GuiAppState, buf: []align(4) u8) void {
-    if (buf.len == 0) return;
-    if (state.shared.static_pin_count > 0) {
-        state.shared.static_retired.append(state.gpa, .{ .rgba = buf }) catch {};
-    } else {
-        state.gpa.free(buf);
-    }
+    state.shared.static_pin_pool.retireOrFreeRgba(state.gpa, buf);
 }
 
-/// Rilascia `shared.mips` oppure lo parcheggia in `static_retired` se un lettore
-/// fuori lock tiene un pin attivo. Con `shared.mutex`.
+/// Rilascia `shared.mips` oppure lo parcheggia in `static_pin_pool` se quel
+/// buffer mip è pinnato fuori lock. Infallibile. Con `shared.mutex`.
 pub fn retireOrReleaseMipsLocked(state: *GuiAppState) void {
-    if (state.shared.mips.n <= 1) {
-        state.shared.mips.release(state.gpa);
-        return;
-    }
-    if (state.shared.static_pin_count > 0) {
-        state.shared.static_retired.append(state.gpa, .{ .mips = state.shared.mips }) catch {};
-        state.shared.mips = .{};
-    } else {
-        state.shared.mips.release(state.gpa);
-    }
+    state.shared.static_pin_pool.retireOrReleaseMips(state.gpa, &state.shared.mips);
 }
 
 /// Rilascia un pin su `static_rgba`/`mips`; se scende a 0 trasferisce i buffer
 /// ritirati da liberare FUORI da `shared.mutex` con `freeRetiredStatic`.
 pub fn unpinStaticTakeRetiredLocked(state: *GuiAppState) std.ArrayList(RetiredStatic) {
-    std.debug.assert(state.shared.static_pin_count > 0);
-    state.shared.static_pin_count -= 1;
-    if (state.shared.static_pin_count == 0 and state.shared.static_retired.items.len > 0) {
-        const taken = state.shared.static_retired;
-        state.shared.static_retired = .empty;
-        return taken;
-    }
-    return .empty;
+    return state.shared.static_pin_pool.unpinTakeRetired();
 }
 
 /// Libera i buffer `static_rgba` e `MipChain` ritirati FUORI da `shared.mutex`.
 pub fn freeRetiredStatic(gpa: std.mem.Allocator, list: *std.ArrayList(RetiredStatic)) void {
-    for (list.items) |*item| {
-        if (item.rgba.len > 0) gpa.free(item.rgba);
-        item.mips.deinit(gpa);
-    }
-    list.deinit(gpa);
+    image_gpu_mod.StaticPinPool.freeRetiredList(gpa, list);
 }
 
 /// Accoda `(path, scroll_y, scroll_x)` nella cronologia Backspace (tetto 50).

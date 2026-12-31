@@ -2336,7 +2336,7 @@ const RenderWorker = struct {
 
         const th = state.windowTheme();
         const need_upload = !self.img_gpu_has_tex or !self.img_gpu_uploaded_key.eql(snap.key);
-        if (need_upload) gui_state_mod.pinStaticLocked(state);
+        if (need_upload) gui_state_mod.pinStaticLocked(state) catch return false;
 
         // Mantieni coerenti gli hit-rect atomici anche nei giri in cui il parent
         // non viene ridipinto (es. transizione `importVerified` o zoom continuo):
@@ -3204,7 +3204,7 @@ fn hiResWorkerMain(state: *GuiAppState, req: HiResReq) void {
                     sh.base_rgba = sh.static_rgba;
                     sh.base_w = sh.static_w;
                     sh.base_h = sh.static_h;
-                } else if (sh.static_pin_count > 0) {
+                } else if (gui_state_mod.hasStaticPinLocked(state)) {
                     gui_state_mod.retireOrFreeStaticRgbaLocked(state, sh.static_rgba);
                 } else {
                     to_free_rgba = sh.static_rgba;

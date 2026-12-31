@@ -54,6 +54,102 @@ pub const TexKey = struct {
     }
 };
 
+/// Buffer `static_rgba` o `MipChain` parcheggiato finché un upload GPU fuori
+/// lock tiene un pin attivo sui pixel dell'immagine.
+pub const RetiredStatic = struct {
+    rgba: []align(4) u8 = &.{},
+    mips: compose.MipChain = .{},
+};
+
+/// Coda di parcheggio per `static_rgba`/`mips` pinnati fuori da `shared.mutex`:
+/// `pin` riserva in anticipo i 2 posti (`rgba` + `mips`) in `retired`, così
+/// `retireOrFreeRgba` e `retireOrReleaseMips` non possono mai fallire su OOM
+/// né perdere buffer. I buffer non pinnati vengono liberati subito.
+pub const StaticPinPool = struct {
+    const Entry = struct {
+        rgba_ptr: usize = 0,
+        mips_ptr: usize = 0,
+    };
+
+    count: u32 = 0,
+    pins: std.ArrayList(Entry) = .empty,
+    retired: std.ArrayList(RetiredStatic) = .empty,
+
+    pub fn deinit(self: *StaticPinPool, gpa: std.mem.Allocator) void {
+        self.pins.deinit(gpa);
+        freeRetiredList(gpa, &self.retired);
+    }
+
+    pub fn pin(self: *StaticPinPool, gpa: std.mem.Allocator, rgba: []const u8, mips: *const compose.MipChain) !void {
+        const rgba_ptr: usize = if (rgba.len > 0) @intFromPtr(rgba.ptr) else 0;
+        const mips_ptr: usize = if (mips.n > 1) @intFromPtr(mips.levels[1].ptr) else 0;
+        // Riserva i posti prima di toccare lo stato: su OOM non lascia pin appesi.
+        try self.retired.ensureUnusedCapacity(gpa, 2);
+        try self.pins.append(gpa, .{ .rgba_ptr = rgba_ptr, .mips_ptr = mips_ptr });
+        self.count += 1;
+    }
+
+    pub fn retireOrFreeRgba(self: *StaticPinPool, gpa: std.mem.Allocator, buf: []align(4) u8) void {
+        if (buf.len == 0) return;
+        const ptr = @intFromPtr(buf.ptr);
+        var pinned = false;
+        for (self.pins.items) |*p| {
+            if (p.rgba_ptr == ptr) {
+                p.rgba_ptr = 0;
+                pinned = true;
+            }
+        }
+        if (pinned) {
+            self.retired.appendAssumeCapacity(.{ .rgba = buf });
+        } else {
+            gpa.free(buf);
+        }
+    }
+
+    pub fn retireOrReleaseMips(self: *StaticPinPool, gpa: std.mem.Allocator, mips: *compose.MipChain) void {
+        if (mips.n <= 1) {
+            mips.release(gpa);
+            return;
+        }
+        const ptr = @intFromPtr(mips.levels[1].ptr);
+        var pinned = false;
+        for (self.pins.items) |*p| {
+            if (p.mips_ptr == ptr) {
+                p.mips_ptr = 0;
+                pinned = true;
+            }
+        }
+        if (pinned) {
+            self.retired.appendAssumeCapacity(.{ .mips = mips.* });
+            mips.* = .{};
+        } else {
+            mips.release(gpa);
+        }
+    }
+
+    pub fn unpinTakeRetired(self: *StaticPinPool) std.ArrayList(RetiredStatic) {
+        std.debug.assert(self.count > 0);
+        self.count -= 1;
+        if (self.count == 0) {
+            self.pins.clearRetainingCapacity();
+            if (self.retired.items.len > 0) {
+                const taken = self.retired;
+                self.retired = .empty;
+                return taken;
+            }
+        }
+        return .empty;
+    }
+
+    pub fn freeRetiredList(gpa: std.mem.Allocator, list: *std.ArrayList(RetiredStatic)) void {
+        for (list.items) |*item| {
+            if (item.rgba.len > 0) gpa.free(item.rgba);
+            item.mips.deinit(gpa);
+        }
+        list.deinit(gpa);
+    }
+};
+
 /// Selezione round-robin pura fra gli slot dmabuf `slot_base .. slot_base + slot_count - 1`:
 /// sceglie solo uno slot libero (mai due scrittori o riscrittura di un buffer tenuto
 /// dal compositor), e consente il rilascio incrementale dei soli slot già liberati.
@@ -831,4 +927,40 @@ test "TexKey: distingue serial, dimensioni e puntatore" {
     try std.testing.expect(!a.eql(.{ .serial = 1, .w = 2000, .h = 3000, .ptr = 0x1000 }));
     try std.testing.expect(!a.eql(.{ .serial = 1, .w = 4000, .h = 1500, .ptr = 0x1000 }));
     try std.testing.expect(!a.eql(.{ .serial = 1, .w = 4000, .h = 3000, .ptr = 0x2000 }));
+}
+
+test "StaticPinPool: riserva al pin, ritiro infallibile anche sotto OOM" {
+    const gpa = std.testing.allocator;
+    var pool: StaticPinPool = .{};
+    defer pool.deinit(gpa);
+
+    const rgba = try gpa.alignedAlloc(u8, .@"4", 512 * 512 * 4);
+    var rgba_owned = true;
+    errdefer if (rgba_owned) gpa.free(rgba);
+    @memset(rgba, 0xaa);
+    var mc: compose.MipChain = .{};
+    errdefer mc.deinit(gpa);
+    mc.ensure(gpa, rgba, 512, 512, 1, false);
+    try std.testing.expect(mc.n > 1);
+
+    // Pin con allocatore normale: pre-riserva i posti in `retired`.
+    try pool.pin(gpa, rgba, &mc);
+
+    // Ora ogni ulteriore allocazione fallisce (OOM totale): il ritiro di rgba e
+    // mips NON deve allocare né perdere memoria.
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    const oom_gpa = failing.allocator();
+    pool.retireOrReleaseMips(oom_gpa, &mc);
+    pool.retireOrFreeRgba(oom_gpa, rgba);
+    rgba_owned = false;
+    try std.testing.expectEqual(@as(usize, 2), pool.retired.items.len);
+
+    // Un secondo buffer NON pinnato durante lo stesso pin viene liberato subito.
+    const unpinned = try gpa.alignedAlloc(u8, .@"4", 16);
+    pool.retireOrFreeRgba(gpa, unpinned);
+    try std.testing.expectEqual(@as(usize, 2), pool.retired.items.len);
+
+    var taken = pool.unpinTakeRetired();
+    try std.testing.expectEqual(@as(usize, 2), taken.items.len);
+    StaticPinPool.freeRetiredList(gpa, &taken);
 }

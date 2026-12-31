@@ -789,7 +789,7 @@ pub fn dropHiresLocked(state: *GuiAppState) []align(4) u8 {
     sh.hires_level = 0;
     // Le mip sono del buffer tolto: chi parcheggia la pagina non deve portarsele via.
     gui_state_mod.retireOrReleaseMipsLocked(state);
-    if (sh.static_pin_count > 0) {
+    if (gui_state_mod.hasStaticPinLocked(state)) {
         gui_state_mod.retireOrFreeStaticRgbaLocked(state, hires);
         return &.{};
     }
@@ -1636,7 +1636,7 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
     state.gpa.free(dropHiresLocked(state));
     // Non parcheggiare in cache un'immagine pinnata per un upload GPU in corso:
     // la cache prefetch potrebbe liberarla o trasferirla mentre la GPU legge.
-    if (state.shared.static_pin_count > 0) return false;
+    if (gui_state_mod.hasStaticPinLocked(state)) return false;
     // `static_rgba` e `mips` restano sempre nell'orientamento nativo (anche se
     // `shared.rotation != 0`), quindi possiamo parcheggiarli nella cache in ogni caso.
     const img_ready = d.* == .image and state.shared.static_w != 0 and state.shared.static_rgba.len != 0;
