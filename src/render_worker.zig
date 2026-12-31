@@ -1573,10 +1573,17 @@ const RenderWorker = struct {
         // recupero prosegue a 120 Hz anche in pausa.
         const busy = vs.playing or vs.scrubbing or vs.settle_seek or ctrl_ch or yt_anim;
         state.shared.mutex.unlock(state.io);
-        // Present FUORI dal lock: `presentRgba` copia subito il buffer (di cui
-        // il worker è unico proprietario) nel mailbox di zrame → i callback
-        // input non aspettano la copia del frame.
-        if (do_present) win.presentRgbaRegion(pres_w, pres_h, self.composited_rgba.*, pres_dirty);
+        // Present FUORI dal lock: sul piano dmabuf (`gpu_video`) resta la copia
+        // (`presentRgbaRegion`) così `band_only` e `label_only_vid` ritrovano il
+        // loro buffer; su video via CPU e oscilloscopio il buffer è ridipinto
+        // tutto e si scambia senza copia (`presentSwap`).
+        if (do_present) {
+            if (gpu_video) {
+                win.presentRgbaRegion(pres_w, pres_h, self.composited_rgba.*, pres_dirty);
+            } else {
+                self.presentSwap(pres_w, pres_h, pres_dirty);
+            }
+        }
         if (self.trace_on) {
             if (do_present) {
                 if (pres_dirty != null) self.ovl_tr.band += 1 else self.ovl_tr.full += 1;
@@ -2361,13 +2368,25 @@ const RenderWorker = struct {
         return out;
     }
 
-    /// Consegna del fotogramma alla finestra FUORI da `shared.mutex`: copia nel
-    /// mailbox di zrame (`presentRgbaRegion`), cadenza delle immagini animate e
-    /// aggiornamento di `full_frame_w/h`, `present_pulse` e `last_label_alpha`.
+    /// Consegna senza copia tramite scambio di buffer col mailbox e azzera i
+    /// tracciatori dei percorsi parziali (spinner e video dmabuf), così al primo
+    /// giro sul buffer restituito ridipingono l'intero fotogramma.
+    fn presentSwap(self: *RenderWorker, w: u32, h: u32, dirty: ?zrame.Rect) void {
+        self.win.presentRgbaSwap(w, h, self.composited_rgba, dirty);
+        self.loader_clean_w = 0;
+        self.loader_clean_h = 0;
+        self.vid_full_w = 0;
+        self.vid_full_h = 0;
+    }
+
+    /// Consegna del fotogramma alla finestra FUORI da `shared.mutex`: scambio
+    /// senza copia nel mailbox di zrame (`presentSwap`), cadenza delle immagini
+    /// animate (o contropressione `waitFrameTaken`) e aggiornamento di
+    /// `full_frame_w/h`, `present_pulse` e `last_label_alpha`.
     fn presentFrame(self: *RenderWorker, f: *const FrameState) void {
         const state = self.state;
         const pres_t0: i96 = if (self.trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
-        self.win.presentRgbaRegion(f.w, f.h, self.composited_rgba.*, f.frame_dirty);
+        self.presentSwap(f.w, f.h, f.frame_dirty);
         if (self.trace_on) self.tr_present_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pres_t0));
         if (f.anim_running) {
             // Il worker prepara il fotogramma seguente solo dopo che questo è
