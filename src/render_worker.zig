@@ -1158,6 +1158,7 @@ const RenderWorker = struct {
     tr_bg_ns: u64 = 0,
     tr_glyph_ns: u64 = 0,
     tr_doc_frames: u32 = 0,
+    tr_last_taken: u32,
     // ZUER_TRACE: ricomposizioni dell'overlay video al secondo (piene / a fascia) e
     // tempo speso a comporle e consegnarle.
     ovl_tr: VideoOvlTrace = .{},
@@ -1183,6 +1184,7 @@ const RenderWorker = struct {
             .sub_raster = if (has_video) glyph.Raster.init(state.gpa, 17.0) catch null else null,
             .trace_on = getenv("ZUER_TRACE") != null,
             .test_state_on = getenv("ZUER_TEST_STATE") != null,
+            .tr_last_taken = win.framesTaken(),
             .follow_max_bytes = if (state.follow) decoder_mod.maxFollowSize(state.io, state.gpa) else 0,
         };
     }
@@ -2381,6 +2383,11 @@ const RenderWorker = struct {
                 }
             }
             state.anim.notePresented(state.io);
+        } else {
+            // Contropressione: non preparare il fotogramma successivo finché il
+            // thread finestra non ha preso questo dal mailbox (scadenza 50 ms
+            // così a finestra nascosta il worker non si blocca).
+            _ = self.win.waitFrameTaken(50);
         }
         if (self.last_mesh_dmabuf) {
             self.full_frame_w = 0;
@@ -2403,6 +2410,9 @@ const RenderWorker = struct {
         self.tr_acc += self.frame_dt;
         if (self.tr_acc < 1.0) return;
 
+        const now_taken = self.win.framesTaken();
+        const shown = now_taken -% self.tr_last_taken;
+        self.tr_last_taken = now_taken;
         const rn: f64 = if (self.tr[1] > 0) @floatFromInt(self.tr[1]) else 1.0;
         const lock_ms = if (self.tr[1] > 0) @as(f64, @floatFromInt(self.tr_lock_ns)) / 1e6 / rn else 0.0;
         const paint_ms = if (self.tr[1] > 0) @as(f64, @floatFromInt(self.tr_paint_ns)) / 1e6 / rn else 0.0;
@@ -2414,7 +2424,7 @@ const RenderWorker = struct {
             const glyph_ms = @as(f64, @floatFromInt(self.tr_glyph_ns)) / 1e6 / dn;
             break :blk std.fmt.bufPrint(&doc_buf, " bg_ms={d:.2} glyph_ms={d:.2}", .{ bg_ms, glyph_ms }) catch "";
         } else "";
-        std.debug.print("[trace] ticks={d} renders={d} lock_ms={d:.2} paint_ms={d:.2} present_ms={d:.2}{s} mesh_gpu={d} size={d} file_changed={d} pulse={d} sc_tick={d} load_seq={d} nav_gen={d} win={d}x{d} static={d}x{d} zoom={d:.2} pan={d:.0},{d:.0} scroll_y={d:.1} file={s}\n", .{ self.tr[0], self.tr[1], lock_ms, paint_ms, present_ms, doc_part, self.tr[7], self.tr[2], self.tr[3], self.tr[5], self.tr[6], state.shared.load_seq, state.nav.gen, f.w, f.h, state.shared.static_w, state.shared.static_h, state.shared.zoom, state.shared.pan_x, state.shared.pan_y, state.shared.sc.offset[1], gui_state_mod.labelName(state) });
+        std.debug.print("[trace] ticks={d} renders={d} shown={d} lock_ms={d:.2} paint_ms={d:.2} present_ms={d:.2}{s} mesh_gpu={d} size={d} file_changed={d} pulse={d} sc_tick={d} load_seq={d} nav_gen={d} win={d}x{d} static={d}x{d} zoom={d:.2} pan={d:.0},{d:.0} scroll_y={d:.1} file={s}\n", .{ self.tr[0], self.tr[1], shown, lock_ms, paint_ms, present_ms, doc_part, self.tr[7], self.tr[2], self.tr[3], self.tr[5], self.tr[6], state.shared.load_seq, state.nav.gen, f.w, f.h, state.shared.static_w, state.shared.static_h, state.shared.zoom, state.shared.pan_x, state.shared.pan_y, state.shared.sc.offset[1], gui_state_mod.labelName(state) });
         self.tr = @splat(0);
         self.tr_lock_ns = 0;
         self.tr_paint_ns = 0;

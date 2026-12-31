@@ -238,6 +238,16 @@ RE_PANIC = re.compile(r"panic:|Segmentation fault|reached unreachable|memory lea
 def parse_kv(s):
     return dict(RE_KV.findall(s))
 
+def read_rss_mb(pid):
+    try:
+        with open(f"/proc/{pid}/status", "r") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return 0.0
+
 def read_proc_threads(pid):
     """Ritorna {tid: (cpu_s, vol_switches, nonvol_switches)} da /proc/<pid>/task."""
     out = {}
@@ -502,6 +512,8 @@ def run_throughput(h, name, fixture, mode):
         t0 = 0.0
         proc0 = None
         total_renders = 0
+        total_shown = 0
+        has_shown = False
         w_lock = 0.0
         w_paint = 0.0
         w_present = 0.0
@@ -543,6 +555,9 @@ def run_throughput(h, name, fixture, mode):
                     continue
                 r = int(kv.get("renders", "0"))
                 total_renders += r
+                if "shown" in kv:
+                    has_shown = True
+                    total_shown += int(kv["shown"])
                 if "lock_ms" in kv and "paint_ms" in kv and "present_ms" in kv:
                     has_timings = True
                     w_lock += r * float(kv["lock_ms"])
@@ -555,6 +570,7 @@ def run_throughput(h, name, fixture, mode):
                 if now_tr - t0 >= 8.0:
                     t1 = now_tr
                     proc1 = read_proc_threads(proc.pid)
+                    rss_mb = read_rss_mb(proc.pid)
                     break
             if proc1 is not None:
                 break
@@ -564,7 +580,11 @@ def run_throughput(h, name, fixture, mode):
 
         elapsed = t1 - t0
         fps = total_renders / elapsed
-        win_cpu = (proc1.get(proc.pid, (0.0, 0, 0))[0] - proc0.get(proc.pid, (0.0, 0, 0))[0]) / elapsed * 100.0
+        shown_fps = (total_shown / elapsed) if has_shown else 0.0
+        win_cpu_s = proc1.get(proc.pid, (0.0, 0, 0))[0] - proc0.get(proc.pid, (0.0, 0, 0))[0]
+        win_cpu = win_cpu_s / elapsed * 100.0
+        win_denom = total_shown if (has_shown and total_shown > 0) else total_renders
+        win_ms_per_f = (win_cpu_s * 1000.0) / win_denom
         rw_cpu_s = proc1.get(render_tid, (0.0, 0, 0))[0] - proc0.get(render_tid, (0.0, 0, 0))[0]
         rw_ms_per_f = (rw_cpu_s * 1000.0) / total_renders
         pool_cpu_s = 0.0
@@ -587,9 +607,11 @@ def run_throughput(h, name, fixture, mode):
                     f"  bg_ms={w_bg / total_renders:.2f}"
                     f"  glyph_ms={w_glyph / total_renders:.2f}"
                 )
+        shown_part = f"  shown={shown_fps:5.1f}" if has_shown else ""
         print(
-            f"  [{name:<8}]  fps={fps:5.1f}  worker_ms/f={rw_ms_per_f:5.2f}  "
-            f"win_cpu={win_cpu:5.1f}%  pool_cpu={pool_cpu:5.1f}%{extra}"
+            f"  [{name:<8}]  fps={fps:5.1f}{shown_part}  worker_ms/f={rw_ms_per_f:5.2f}  "
+            f"win_ms/f={win_ms_per_f:5.2f}  win_cpu={win_cpu:5.1f}%  pool_cpu={pool_cpu:5.1f}%  "
+            f"rss={rss_mb:5.1f}MB{extra}"
         )
     finally:
         close_zuer(proc, h, lr)
