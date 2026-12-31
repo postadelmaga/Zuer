@@ -519,6 +519,8 @@ def run_throughput(h, name, fixture, mode):
         w_present = 0.0
         w_bg = 0.0
         w_glyph = 0.0
+        w_gpu = 0.0
+        total_gpu = 0
         has_timings = False
         has_doc_sub = False
         t1 = 0.0
@@ -567,6 +569,10 @@ def run_throughput(h, name, fixture, mode):
                     has_doc_sub = True
                     w_bg += r * float(kv["bg_ms"])
                     w_glyph += r * float(kv["glyph_ms"])
+                if "gpu_ms" in kv and "img_gpu" in kv:
+                    gn = int(kv["img_gpu"])
+                    total_gpu += gn
+                    w_gpu += gn * float(kv["gpu_ms"])
                 if now_tr - t0 >= 8.0:
                     t1 = now_tr
                     proc1 = read_proc_threads(proc.pid)
@@ -607,6 +613,8 @@ def run_throughput(h, name, fixture, mode):
                     f"  bg_ms={w_bg / total_renders:.2f}"
                     f"  glyph_ms={w_glyph / total_renders:.2f}"
                 )
+            if total_gpu > 0:
+                extra += f"  gpu_ms={w_gpu / total_gpu:.2f}"
         shown_part = f"  shown={shown_fps:5.1f}" if has_shown else ""
         print(
             f"  [{name:<8}]  fps={fps:5.1f}{shown_part}  worker_ms/f={rw_ms_per_f:5.2f}  "
