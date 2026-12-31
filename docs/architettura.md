@@ -13,7 +13,7 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
                                          dispatch,       archive, tar, media, pdf, office
                                          estrazione
 
- rendering GPU:  gpu_renderer.zig (Vulkan) · renderer/ (binding, pipeline) · voxel.zig · vtex.zig
+ rendering GPU:  gpu_renderer.zig (Vulkan) · image_gpu.zig (immagini 2D dmabuf) · renderer/ (binding, pipeline) · voxel.zig · vtex.zig
  rendering CPU:  text_render.zig · table_render.zig · md_layout.zig · highlight.zig · glyph.zig (stb_truetype) · compose.zig
  per sistema:    terminal.zig · clipboard.zig · dynlib.zig · proc.zig · diskcache.zig
                  (finestra, input e audio: zicro/zrame)
@@ -43,7 +43,8 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
 | File | Mestiere |
 |---|---|
 | `gui.zig` | avvio, finestra (stile su `on_before_compose`, `on_draw = null` per il passaggio unico vetro+fotogramma in zrame), callback di input e segnali |
-| `render_worker.zig` | ciclo del render worker diviso per ramo (spinner, media, testo, immagini, mesh, overlay, hires, consegna senza copia via `presentRgbaSwap` con contropressione `waitFrameTaken`, traccia; a riposo su Linux dorme su `Wake` con scadenza 50 ms e si sveglia subito su input/install) |
+| `render_worker.zig` | ciclo del render worker diviso per ramo (spinner, media, testo, immagini CPU e GPU 2D, mesh, overlay, hires, consegna senza copia via `presentRgbaSwap` con contropressione `waitFrameTaken`, traccia; a riposo su Linux dorme su `Wake` con scadenza 50 ms e si sveglia subito su input/install) |
+| `image_gpu.zig` | percorso GPU 2D su Linux/Wayland per zoom/pan/rotazione di immagini opache e pagine PDF: carica texture e mip `R8G8B8A8_UNORM` fuori da `shared.mutex` (tramite pin `static_pin_count`, tetto 128 MiB), rende su 3 slot dmabuf liberi (1..3) con gli stessi margini vetro e angoli arrotondati (su KDE/KWin lo sfondo dietro il piano resta sfocato), etichetta e micro-HUD restano sul parent con aggiornamenti a dirty-rect; ripiego silenzioso su `composeFrame` senza spegnere il 3D |
 | `gui_state.zig` | stato condiviso, raggruppato per lock (`shared`, `nav`, `pf`); la sorgente aperta è la union `Shared.source` |
 | `nav.zig` | file della cartella, caricamento, prefetch dei vicini, installazione |
 | `input.zig` | tastiera, rotella, mouse, selezione, comandi di vista |

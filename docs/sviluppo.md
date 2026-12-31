@@ -90,6 +90,7 @@ usa. Il commit è quello degli header in `vendor/ffmpeg`, quindi la stessa ABI;
 | `ZUER_NO_MPV=1` | video col solo motore FFmpeg |
 | `ZUER_MPV_OPTS=k=v,…` | opzioni per mpv (`ao=null` per provare senza suono) |
 | `ZUER_VIDEO_PLANE=0` | niente piano dmabuf |
+| `ZUER_IMAGE_GPU=0` | disattiva il percorso GPU 2D per immagini opache e pagine PDF su Linux/Wayland (`=1` lo forza anche sotto soglia) |
 | `ZUER_VULKAN_LOADER=<file>` | loader Vulkan da usare; `none` simula che manchi |
 | `ZUER_OPAQUE=1` | finestra opaca: utile sotto Wine |
 | `ZUER_TRACE=1` | diagnostica su stderr: motore video, contesto GL, ricomposizioni, frame persi, A/V |
