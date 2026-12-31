@@ -1131,7 +1131,7 @@ const RenderWorker = struct {
     }
 
     fn deinit(self: *RenderWorker) void {
-        self.img_gpu.deinit();
+        self.img_gpu.deinit(self.state);
         if (self.sub_raster) |*r| r.deinit();
         if (self.ui_small) |*r| r.deinit();
         if (self.ui_body) |*r| r.deinit();

@@ -518,6 +518,17 @@ pub const GuiAppState = struct {
     image_gpu: image_gpu_mod.ImageGpu = .{},
     image_gpu_disabled: bool = false,
     image_gpu_losses: u8 = 0,
+    /// Generazione del device Vulkan corrente (incrementa a ogni creazione/perdita,
+    /// sotto `renderer_mutex`): impedisce al thread di preparazione immagini di
+    /// pubblicare una texture preparata su un device ormai distrutto.
+    renderer_gen: u64 = 0,
+    /// Numero di operazioni fuori `renderer_mutex` che usano `renderer.device`
+    /// (`image_gpu.prepareUpload`): `destroyRendererOnLossLocked` attende che
+    /// scenda a 0 (rilasciando temporaneamente `renderer_mutex`) prima di `deinit`.
+    renderer_device_users: std.atomic.Value(u32) = .init(0),
+    /// Contatore di annullamento per il thread di preparazione GPU immagini:
+    /// incrementato su perdita device, cambio file o chiusura finestra.
+    renderer_prep_cancel: std.atomic.Value(u64) = .init(0),
     renderer_mutex: std.Io.Mutex = .init,
     /// Serializza la lettura/scrittura del file coda YouTube (`ytqueue.tsv` +
     /// `.tmp`). Ordine di lock fisso: `yt_queue_io_mutex` → `shared.mutex`
@@ -720,11 +731,35 @@ pub fn ensureRendererLocked(state: *GuiAppState) bool {
         return false;
     };
     state.renderer_ready = true;
+    state.renderer_gen +%= 1;
     return true;
 }
 
 pub const max_renderer_losses = 2;
 pub const max_image_gpu_losses = 2;
+
+/// Sposta fuori `state.renderer`/`image_gpu`, annulla eventuali staging in corso
+/// e attende (senza tenere `renderer_mutex`, evitando deadlock) che nessun thread
+/// usi più `old_r.device` prima di chiamare `deinit`. Chiamata e restituita con
+/// `renderer_mutex` acquisito.
+fn destroyRendererOnLossLocked(state: *GuiAppState) bool {
+    if (comptime !@import("build_options").gpu) return false;
+    if (!state.renderer_ready) return false;
+    var old_ig = state.image_gpu;
+    state.image_gpu = .{};
+    var old_r = state.renderer;
+    state.renderer_ready = false;
+    state.renderer_gen +%= 1;
+    _ = state.renderer_prep_cancel.fetchAdd(1, .release);
+    state.renderer_mutex.unlock(state.io);
+    while (state.renderer_device_users.load(.acquire) != 0) {
+        state.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+    if (old_ig.ready) old_ig.deinit(&old_r);
+    old_r.deinit();
+    state.renderer_mutex.lockUncancelable(state.io);
+    return true;
+}
 
 /// Device Vulkan perso (`error.VulkanDeviceLost` da un render): distrugge il
 /// renderer, che non è più utilizzabile. Ritorna true se si può ricostruirlo
@@ -733,10 +768,7 @@ pub const max_image_gpu_losses = 2;
 /// GUI prosegue senza GPU. Da chiamare con `renderer_mutex` acquisito.
 pub fn rendererLostLocked(state: *GuiAppState) bool {
     if (comptime !@import("build_options").gpu) return false;
-    if (!state.renderer_ready) return false;
-    if (state.image_gpu.ready) state.image_gpu.deinit(&state.renderer);
-    state.renderer.deinit();
-    state.renderer_ready = false;
+    if (!destroyRendererOnLossLocked(state)) return false;
     state.renderer_error = error.VulkanDeviceLost;
     state.renderer_losses += 1;
     if (state.renderer_losses > max_renderer_losses) {
@@ -754,11 +786,7 @@ pub fn rendererLostLocked(state: *GuiAppState) bool {
 /// Oltre `max_image_gpu_losses` spegne solo il percorso immagini GPU. Con `renderer_mutex`.
 pub fn imageGpuLostLocked(state: *GuiAppState) void {
     if (comptime !@import("build_options").gpu) return;
-    if (state.renderer_ready) {
-        if (state.image_gpu.ready) state.image_gpu.deinit(&state.renderer);
-        state.renderer.deinit();
-        state.renderer_ready = false;
-    }
+    _ = destroyRendererOnLossLocked(state);
     state.image_gpu_losses += 1;
     if (state.image_gpu_losses > max_image_gpu_losses) {
         state.image_gpu_disabled = true;

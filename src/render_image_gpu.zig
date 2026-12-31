@@ -27,6 +27,8 @@ const md_link = @import("md_link.zig");
 const decoder_mod = @import("decoder.zig");
 const text_render = @import("text_render.zig");
 const image_gpu_mod = @import("image_gpu.zig");
+const gpu = @import("gpu_renderer.zig");
+const wake_mod = @import("wake.zig");
 const vk = @import("renderer/vk.zig");
 const vk_loader = @import("renderer/vk_loader.zig");
 const render_worker = @import("render_worker.zig");
@@ -285,9 +287,7 @@ const CleanOverlayBuf = struct {
 pub const Job = struct {
     active: bool = false,
     need_draw: bool = false,
-    need_upload: bool = false,
-    pinned: bool = false,
-    snap: image_gpu_mod.MipSnapshot = .{ .key = .{} },
+    snap_key: image_gpu_mod.TexKey = .{},
     params: image_gpu_mod.RenderParams = .{
         .win_w = 0,
         .win_h = 0,
@@ -306,6 +306,371 @@ pub const Job = struct {
     },
     need_parent_present: bool = false,
     parent_dirty: ?zrame.Rect = null,
+};
+
+/// Thread di sfondo per init Vulkan (`Renderer.init` senza `renderer_mutex`),
+/// creazione pipeline (`ImageGpu.init`) e upload texture (`prepareUpload` senza
+/// `renderer_mutex`, `commitUpload` breve sotto `renderer_mutex`).
+///
+/// Ordine di lock aciclico:
+/// - `shared.mutex` → `prep.mutex` (solo dal render worker in `trySampleLocked`);
+/// - il thread di sfondo NON tiene mai `prep.mutex` mentre prende `shared.mutex`
+///   o `renderer_mutex`, né tiene `renderer_mutex` durante `Renderer.init` o
+///   `prepareUpload`;
+/// - `r.cmd_pool` e `r.queue` vengono toccati ESCLUSIVAMENTE sotto `renderer_mutex`
+///   (`ImageGpu.init`, `commitUpload`, `ImageGpu.render` e `Renderer.*` per le mesh).
+const ImageGpuPrep = struct {
+    const Req = struct {
+        snap: image_gpu_mod.MipSnapshot,
+        cancel_snap: u64,
+    };
+
+    mutex: std.Io.Mutex = .init,
+    wake: wake_mod.Wake = .{},
+    thread: ?std.Thread = null,
+    stop: bool = false,
+    trace_on: bool = false,
+    pending: ?Req = null,
+    stale_unpins: u32 = 0,
+    in_flight_key: image_gpu_mod.TexKey = .{},
+    ready_key: image_gpu_mod.TexKey = .{},
+    too_large_serial: u32 = 0,
+    failed_fatal: bool = false,
+
+    fn deinit(self: *ImageGpuPrep, state: *GuiAppState) void {
+        _ = state.renderer_prep_cancel.fetchAdd(1, .release);
+        self.mutex.lockUncancelable(state.io);
+        self.stop = true;
+        self.mutex.unlock(state.io);
+        self.wake.notify();
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+        // Drena eventuali pin residui (es. se il thread non era mai partito).
+        var unpins: u32 = 0;
+        self.mutex.lockUncancelable(state.io);
+        if (self.pending != null) {
+            self.pending = null;
+            unpins += 1;
+        }
+        unpins += self.stale_unpins;
+        self.stale_unpins = 0;
+        self.mutex.unlock(state.io);
+        unpinCount(state, unpins);
+    }
+
+    fn cancel(self: *ImageGpuPrep, state: *GuiAppState, clear_ready: bool) void {
+        _ = state.renderer_prep_cancel.fetchAdd(1, .release);
+        self.mutex.lockUncancelable(state.io);
+        if (self.pending != null) {
+            self.pending = null;
+            self.stale_unpins += 1;
+            self.wake.notify();
+        }
+        if (clear_ready) self.ready_key = .{};
+        self.mutex.unlock(state.io);
+    }
+
+    fn clearReady(self: *ImageGpuPrep, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        self.ready_key = .{};
+        self.mutex.unlock(io);
+    }
+
+    /// Interroga lo stato del thread di sfondo (chiamabile anche con `shared.mutex`).
+    fn queryStatus(self: *ImageGpuPrep, io: std.Io, key: image_gpu_mod.TexKey) enum { ready, busy, too_large, fatal, need_start } {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.failed_fatal) return .fatal;
+        if (self.too_large_serial == key.serial and key.serial != 0) return .too_large;
+        if (self.ready_key.eql(key) and key.w > 0) return .ready;
+        if (self.in_flight_key.eql(key) and key.w > 0) return .busy;
+        if (self.pending) |p| {
+            if (p.snap.key.eql(key)) return .busy;
+        }
+        return .need_start;
+    }
+
+    /// Accoda un job di preparazione in sfondo per `snap`. Chiamato con `shared.mutex`.
+    fn enqueueLocked(self: *ImageGpuPrep, state: *GuiAppState, snap: image_gpu_mod.MipSnapshot) void {
+        gui_state_mod.pinStaticLocked(state) catch return;
+
+        // Avvio pigro del thread alla prima necessità.
+        if (self.thread == null) {
+            self.thread = std.Thread.spawn(.{}, threadMain, .{ self, state }) catch {
+                var ret = gui_state_mod.unpinStaticTakeRetiredLocked(state);
+                if (ret.items.len > 0) gui_state_mod.freeRetiredStatic(state.gpa, &ret);
+                self.mutex.lockUncancelable(state.io);
+                self.failed_fatal = true;
+                self.mutex.unlock(state.io);
+                return;
+            };
+        }
+
+        const csnap = state.renderer_prep_cancel.fetchAdd(1, .acq_rel) +% 1;
+        self.mutex.lockUncancelable(state.io);
+        if (self.pending != null) self.stale_unpins += 1;
+        self.pending = .{ .snap = snap, .cancel_snap = csnap };
+        self.mutex.unlock(state.io);
+        self.wake.notify();
+    }
+
+    fn unpinCount(state: *GuiAppState, n: u32) void {
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            state.shared.mutex.lockUncancelable(state.io);
+            var ret = gui_state_mod.unpinStaticTakeRetiredLocked(state);
+            state.shared.mutex.unlock(state.io);
+            if (ret.items.len > 0) gui_state_mod.freeRetiredStatic(state.gpa, &ret);
+        }
+    }
+
+    fn isStopped(self: *ImageGpuPrep, io: std.Io) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.stop;
+    }
+
+    fn threadMain(self: *ImageGpuPrep, state: *GuiAppState) void {
+        while (true) {
+            const wake_snap = self.wake.prepare();
+            self.mutex.lockUncancelable(state.io);
+            const stale = self.stale_unpins;
+            self.stale_unpins = 0;
+            const stopping = self.stop;
+            const req_opt = self.pending;
+            self.pending = null;
+            if (!stopping) {
+                if (req_opt) |rq| self.in_flight_key = rq.snap.key;
+            }
+            self.mutex.unlock(state.io);
+
+            if (stale > 0) unpinCount(state, stale);
+            if (stopping) {
+                if (req_opt != null) unpinCount(state, 1);
+                return;
+            }
+            if (req_opt) |rq| {
+                self.runOne(state, rq);
+                unpinCount(state, 1);
+                self.mutex.lockUncancelable(state.io);
+                self.in_flight_key = .{};
+                self.mutex.unlock(state.io);
+                continue;
+            }
+            self.wake.wait(wake_snap, 500 * std.time.ns_per_ms);
+        }
+    }
+
+    fn runOne(self: *ImageGpuPrep, state: *GuiAppState, rq: Req) void {
+        if (state.renderer_prep_cancel.load(.acquire) != rq.cancel_snap or self.isStopped(state.io)) return;
+
+        // 1) Init Vulkan FUORI da `renderer_mutex` (400-500 ms a freddo): non blocca
+        //    né il render worker (che intanto disegna in CPU) né `nav.commitInstall`.
+        state.renderer_mutex.lockUncancelable(state.io);
+        const need_renderer = !state.renderer_ready and !state.renderer_failed and !state.image_gpu_disabled;
+        const already_disabled = state.renderer_failed or state.image_gpu_disabled;
+        state.renderer_mutex.unlock(state.io);
+        if (already_disabled) {
+            self.mutex.lockUncancelable(state.io);
+            self.failed_fatal = true;
+            self.mutex.unlock(state.io);
+            return;
+        }
+        if (need_renderer) {
+            const init_t0 = std.Io.Clock.awake.now(state.io).nanoseconds;
+            var new_r = gpu.Renderer.init(state.gpa, .{}) catch |e| {
+                if (self.trace_on) std.debug.print("[img-gpu] vulkan_init fallita: {s}\n", .{@errorName(e)});
+                state.renderer_mutex.lockUncancelable(state.io);
+                state.image_gpu_disabled = true;
+                state.renderer_mutex.unlock(state.io);
+                self.mutex.lockUncancelable(state.io);
+                self.failed_fatal = true;
+                self.mutex.unlock(state.io);
+                return;
+            };
+            var discard = false;
+            state.renderer_mutex.lockUncancelable(state.io);
+            if (state.renderer_ready or state.renderer_failed or state.image_gpu_disabled or self.isStopped(state.io)) {
+                // Una mesh ha creato il renderer intanto, oppure siamo in chiusura:
+                // butta il nostro fuori dal lock.
+                discard = true;
+            } else {
+                state.renderer = new_r;
+                state.renderer_ready = true;
+                state.renderer_gen +%= 1;
+            }
+            state.renderer_mutex.unlock(state.io);
+            if (discard) {
+                new_r.deinit();
+            } else if (self.trace_on) {
+                const ms = @as(f64, @floatFromInt(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - init_t0))) / 1e6;
+                std.debug.print("[img-gpu] vulkan_init_ms={d:.2}\n", .{ms});
+            }
+        }
+
+        if (state.renderer_prep_cancel.load(.acquire) != rq.cancel_snap or self.isStopped(state.io)) return;
+
+        // 2) Init pipeline 2D (breve, usa `r.cmd_pool` sotto `renderer_mutex`) e
+        //    acquisizione pin su `r.device` (`renderer_device_users += 1`) per lo
+        //    staging fuori lock.
+        var dev: vk.VkDevice = null;
+        var mem_props: vk.VkPhysicalDeviceMemoryProperties = undefined;
+        var max_dim: u32 = 0;
+        var gen: u64 = 0;
+        var already_has = false;
+
+        state.renderer_mutex.lockUncancelable(state.io);
+        prep_blk: {
+            if (!state.renderer_ready or state.renderer_failed or state.image_gpu_disabled) {
+                break :prep_blk;
+            }
+            if (!state.renderer.dmabuf_capable) {
+                state.image_gpu_disabled = true;
+                break :prep_blk;
+            }
+            if (!state.image_gpu.ready) {
+                const pipe_t0 = std.Io.Clock.awake.now(state.io).nanoseconds;
+                state.image_gpu = image_gpu_mod.ImageGpu.init(&state.renderer) catch |e| {
+                    if (self.trace_on) std.debug.print("[img-gpu] init fallita: {s}\n", .{@errorName(e)});
+                    state.image_gpu_disabled = true;
+                    break :prep_blk;
+                };
+                if (self.trace_on) {
+                    const ms = @as(f64, @floatFromInt(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pipe_t0))) / 1e6;
+                    std.debug.print("[img-gpu] pipeline_init_ms={d:.2}\n", .{ms});
+                }
+            }
+            if (state.image_gpu.hasTexture(rq.snap.key)) {
+                already_has = true;
+                break :prep_blk;
+            }
+            dev = state.renderer.device;
+            mem_props = state.renderer.mem_props;
+            max_dim = state.renderer.max_image_dim_2d;
+            gen = state.renderer_gen;
+            _ = state.renderer_device_users.fetchAdd(1, .acq_rel);
+        }
+        const disabled_now = state.image_gpu_disabled or state.renderer_failed;
+        state.renderer_mutex.unlock(state.io);
+
+        if (disabled_now) {
+            self.mutex.lockUncancelable(state.io);
+            self.failed_fatal = true;
+            self.mutex.unlock(state.io);
+            return;
+        }
+        if (already_has) {
+            self.notifyReady(state, rq.snap.key);
+            return;
+        }
+        if (dev == null) return;
+
+        // 3) Staging + `@memcpy` mip FUORI da `renderer_mutex` (controlla cancel ogni 2 MiB).
+        var lost_device = false;
+        var uploaded_ok = false;
+        var up_ns: u64 = 0;
+        var mip_n: u8 = 0;
+        var tex_bytes: u64 = 0;
+        var slots_bytes: u64 = 0;
+        {
+            defer _ = state.renderer_device_users.fetchSub(1, .release);
+
+            var staged = image_gpu_mod.prepareUpload(
+                state.io,
+                dev,
+                &mem_props,
+                max_dim,
+                &rq.snap,
+                &state.renderer_prep_cancel,
+                rq.cancel_snap,
+            ) catch |e| {
+                if (e == error.Canceled) return;
+                if (e == error.TooLarge) {
+                    self.mutex.lockUncancelable(state.io);
+                    self.too_large_serial = rq.snap.key.serial;
+                    self.mutex.unlock(state.io);
+                    return;
+                }
+                if (e == error.VulkanDeviceLost) {
+                    lost_device = true;
+                } else {
+                    state.renderer_mutex.lockUncancelable(state.io);
+                    state.image_gpu_disabled = true;
+                    state.renderer_mutex.unlock(state.io);
+                    self.mutex.lockUncancelable(state.io);
+                    self.failed_fatal = true;
+                    self.mutex.unlock(state.io);
+                }
+                if (self.trace_on) std.debug.print("[img-gpu] prepareUpload fallito: {s}\n", .{@errorName(e)});
+                return;
+            };
+
+            // 4) Commit GPU breve (`r.cmd_pool` + `r.queue`) sotto `renderer_mutex`.
+            state.renderer_mutex.lockUncancelable(state.io);
+            const still_valid = state.renderer_ready and state.renderer_gen == gen and
+                state.image_gpu.ready and !state.image_gpu_disabled and
+                state.renderer_prep_cancel.load(.acquire) == rq.cancel_snap and !self.isStopped(state.io);
+            if (still_valid) {
+                state.image_gpu.commitUpload(state.io, &state.renderer, &staged) catch |e| {
+                    if (e == error.VulkanDeviceLost) {
+                        lost_device = true;
+                    } else {
+                        state.image_gpu_disabled = true;
+                        self.mutex.lockUncancelable(state.io);
+                        self.failed_fatal = true;
+                        self.mutex.unlock(state.io);
+                    }
+                    if (self.trace_on) std.debug.print("[img-gpu] commitUpload fallito: {s}\n", .{@errorName(e)});
+                };
+                if (!lost_device and !state.image_gpu_disabled) {
+                    uploaded_ok = true;
+                    up_ns = state.image_gpu.last_upload_ns;
+                    mip_n = state.image_gpu.tex_mip_n;
+                    tex_bytes = state.image_gpu.tex_alloc_bytes;
+                    slots_bytes = state.image_gpu.slotsAllocBytes();
+                }
+            } else {
+                // Annullato o device perso durante lo staging: `dev` è ancora vivo
+                // finché teniamo `renderer_device_users > 0`.
+                staged.destroy(dev);
+            }
+            state.renderer_mutex.unlock(state.io);
+        }
+
+        // Gestione device perso DOPO aver rilasciato `renderer_device_users`, così
+        // `destroyRendererOnLossLocked` non attende se stesso.
+        if (lost_device) {
+            state.renderer_mutex.lockUncancelable(state.io);
+            if (state.renderer_ready and state.renderer_gen == gen) {
+                gui_state_mod.imageGpuLostLocked(state);
+            }
+            state.renderer_mutex.unlock(state.io);
+            self.clearReady(state.io);
+            return;
+        }
+
+        if (uploaded_ok) {
+            if (self.trace_on) {
+                const up_ms = @as(f64, @floatFromInt(up_ns)) / 1e6;
+                const tex_mb = @as(f64, @floatFromInt(tex_bytes)) / (1024.0 * 1024.0);
+                const slots_mb = @as(f64, @floatFromInt(slots_bytes)) / (1024.0 * 1024.0);
+                std.debug.print("[img-gpu] upload_ms={d:.2} size={d}x{d} mips={d} tex_mb={d:.2} slots_mb={d:.2}\n", .{ up_ms, rq.snap.key.w, rq.snap.key.h, mip_n, tex_mb, slots_mb });
+            }
+            self.notifyReady(state, rq.snap.key);
+        }
+    }
+
+    fn notifyReady(self: *ImageGpuPrep, state: *GuiAppState, key: image_gpu_mod.TexKey) void {
+        self.mutex.lockUncancelable(state.io);
+        self.ready_key = key;
+        self.mutex.unlock(state.io);
+        state.shared.mutex.lockUncancelable(state.io);
+        state.shared.file_changed = true;
+        state.shared.mutex.unlock(state.io);
+        state.render_wake.notify();
+    }
 };
 
 pub const ImageGpuWorker = struct {
@@ -339,15 +704,16 @@ pub const ImageGpuWorker = struct {
     /// mai azzerare né copiare i 33 MB a 4K durante zoom e pan.
     clean_bufs: [3]CleanOverlayBuf = @splat(.{}),
     clean_next: usize = 0,
-    uploaded_key: image_gpu_mod.TexKey = .{},
     too_large_serial: u32 = 0,
     has_tex: bool = false,
     has_slots: bool = false,
     last_slots_bytes: u64 = 0,
+    prep: ImageGpuPrep = .{},
 
     pub fn init(trace_on: bool) ImageGpuWorker {
         return .{
             .trace_on = trace_on,
+            .prep = .{ .trace_on = trace_on },
             .mode = blk: {
                 if (comptime !native or builtin.os.tag != .linux or builtin.abi == .android) break :blk .off;
                 if (getenv("ZUER_IMAGE_GPU")) |raw| {
@@ -360,7 +726,9 @@ pub const ImageGpuWorker = struct {
         };
     }
 
-    pub fn deinit(_: *ImageGpuWorker) void {}
+    pub fn deinit(self: *ImageGpuWorker, state: *GuiAppState) void {
+        self.prep.deinit(state);
+    }
 
     pub fn recordCpuFirstFrame(self: *ImageGpuWorker, serial: u32, vz: f32, pan_x: f32, pan_y: f32, rot: u2, w: u32, h: u32) void {
         if (self.seen_serial != serial) {
@@ -462,12 +830,12 @@ pub const ImageGpuWorker = struct {
             search_bar.scrollToActivePdfLocked(state, cur_w, cur_h, vz);
         }
 
-        // Apertura non più lenta: il primo fotogramma di un'immagine nuova va sempre
-        // in CPU. La GPU parte solo quando l'utente interagisce (zoom/pan/rotazione
-        // o resize) sopra soglia (`min_win_px` / `min_src_px`), oppure se il piano
-        // GPU era già attivo.
+        // Apertura non più lenta e cambio immagine senza lampi (#81): il primo
+        // fotogramma di ogni immagine nuova va sempre in CPU (così al passaggio
+        // immagine→immagine il piano precedente si nasconde solo dopo il nuovo
+        // frame CPU e non si carica nessuna texture se l'utente sfoglia soltanto).
+        if (self.seen_serial != sh.static_serial) return false;
         if (!self.active) {
-            if (self.seen_serial != sh.static_serial) return false;
             if (self.mode == .auto and !image_gpu_mod.meetsThreshold(cur_w, cur_h, sh.static_w, sh.static_h)) return false;
             const view_changed = vz != self.open_zoom or
                 sh.pan_x != self.open_pan[0] or sh.pan_y != self.open_pan[1] or
@@ -482,9 +850,26 @@ pub const ImageGpuWorker = struct {
             return false;
         }
 
+        // Preparazione asincrona in sfondo (#81): finché Vulkan e la texture
+        // non sono pronti, torniamo false così il render worker continua a
+        // dipingere in CPU senza bloccarsi al primo zoom.
+        switch (self.prep.queryStatus(state.io, snap.key)) {
+            .ready => {
+                self.has_tex = true;
+            },
+            .busy => return false,
+            .too_large => {
+                self.too_large_serial = sh.static_serial;
+                return false;
+            },
+            .fatal => return false,
+            .need_start => {
+                self.prep.enqueueLocked(state, snap);
+                return false;
+            },
+        }
+
         const th = state.windowTheme();
-        const need_upload = !self.has_tex or !self.uploaded_key.eql(snap.key);
-        if (need_upload) gui_state_mod.pinStaticLocked(state) catch return false;
 
         // Mantieni coerenti gli hit-rect atomici anche nei giri in cui il parent
         // non viene ridipinto.
@@ -620,9 +1005,7 @@ pub const ImageGpuWorker = struct {
         out_job.* = .{
             .active = true,
             .need_draw = need_draw,
-            .need_upload = need_upload,
-            .pinned = need_upload,
-            .snap = snap,
+            .snap_key = snap.key,
             .params = .{
                 .win_w = cur_w,
                 .win_h = cur_h,
@@ -648,6 +1031,7 @@ pub const ImageGpuWorker = struct {
     /// Libera la texture sorgente e gli slot dmabuf già rilasciati dal compositor
     /// quando si lascia l'immagine. Fuori da `shared.mutex`.
     pub fn releaseTexture(self: *ImageGpuWorker, state: *GuiAppState, win: *zrame.Window) void {
+        self.prep.cancel(state, true);
         var slots_live = false;
         state.renderer_mutex.lockUncancelable(state.io);
         if (state.renderer_ready and state.image_gpu.ready) {
@@ -661,7 +1045,6 @@ pub const ImageGpuWorker = struct {
         state.renderer_mutex.unlock(state.io);
         self.has_tex = false;
         self.has_slots = slots_live;
-        self.uploaded_key = .{};
     }
 
     /// Nasconde il piano GPU dopo che un frame CPU pieno è stato presentato.
@@ -705,9 +1088,10 @@ pub const ImageGpuWorker = struct {
         }
     }
 
-    /// Esegue init pigra, upload texture, render GPU su slot libero 1..3 e
-    /// `presentDmabuf` FUORI da `shared.mutex`. Su errore ripiega silenziosamente
-    /// sulla CPU senza spegnere il 3D. Ritorna true se è stato presentato un frame GPU.
+    /// Esegue il render GPU su slot libero 1..3 e `presentDmabuf` FUORI da
+    /// `shared.mutex` (init Vulkan e upload texture girano già in `ImageGpuPrep`).
+    /// Su errore ripiega silenziosamente sulla CPU senza spegnere il 3D.
+    /// Ritorna true se è stato presentato un frame GPU.
     pub fn renderAndPresent(
         self: *ImageGpuWorker,
         state: *GuiAppState,
@@ -727,82 +1111,24 @@ pub const ImageGpuWorker = struct {
         tr_gpu_ns: *u64,
         tr_gpu_frames: *u32,
     ) bool {
-        var retired_static: std.ArrayList(gui_state_mod.RetiredStatic) = .empty;
-        defer {
-            if (job.pinned) {
-                state.shared.mutex.lockUncancelable(state.io);
-                retired_static = gui_state_mod.unpinStaticTakeRetiredLocked(state);
-                state.shared.mutex.unlock(state.io);
-                if (retired_static.items.len > 0) gui_state_mod.freeRetiredStatic(state.gpa, &retired_static);
-            }
-        }
-
         var fallback_cpu = false;
         var was_busy = false;
         var res_ready: ?@FieldType(image_gpu_mod.RenderResult, "ready") = null;
 
         state.renderer_mutex.lockUncancelable(state.io);
         gpu_blk: {
-            if (!state.renderer_ready) {
-                const init_t0 = std.Io.Clock.awake.now(state.io).nanoseconds;
-                if (!gui_state_mod.ensureRendererLocked(state)) {
-                    state.image_gpu_disabled = true;
-                    fallback_cpu = true;
-                    break :gpu_blk;
-                }
-                if (self.trace_on) {
-                    const ms = @as(f64, @floatFromInt(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - init_t0))) / 1e6;
-                    std.debug.print("[img-gpu] vulkan_init_ms={d:.2}\n", .{ms});
-                }
-            }
-            if (!state.renderer.dmabuf_capable) {
-                state.image_gpu_disabled = true;
+            if (!state.renderer_ready or !state.image_gpu.ready or !state.image_gpu.hasTexture(job.snap_key)) {
+                self.prep.clearReady(state.io);
+                self.has_tex = false;
                 fallback_cpu = true;
                 break :gpu_blk;
-            }
-            if (!state.image_gpu.ready) {
-                const pipe_t0 = std.Io.Clock.awake.now(state.io).nanoseconds;
-                state.image_gpu = image_gpu_mod.ImageGpu.init(&state.renderer) catch |e| {
-                    if (self.trace_on) std.debug.print("[img-gpu] init fallita: {s}\n", .{@errorName(e)});
-                    state.image_gpu_disabled = true;
-                    fallback_cpu = true;
-                    break :gpu_blk;
-                };
-                if (self.trace_on) {
-                    const ms = @as(f64, @floatFromInt(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pipe_t0))) / 1e6;
-                    std.debug.print("[img-gpu] pipeline_init_ms={d:.2}\n", .{ms});
-                }
-            }
-            if (job.need_upload or !state.image_gpu.hasTexture(job.snap.key)) {
-                state.image_gpu.uploadTexture(state.io, &state.renderer, &job.snap) catch |e| {
-                    if (e == error.TooLarge) {
-                        self.too_large_serial = job.snap.key.serial;
-                    } else if (e == error.VulkanDeviceLost) {
-                        gui_state_mod.imageGpuLostLocked(state);
-                        self.has_tex = false;
-                        self.uploaded_key = .{};
-                    } else {
-                        state.image_gpu_disabled = true;
-                    }
-                    if (self.trace_on) std.debug.print("[img-gpu] upload fallito: {s}\n", .{@errorName(e)});
-                    fallback_cpu = true;
-                    break :gpu_blk;
-                };
-                self.has_tex = true;
-                self.uploaded_key = job.snap.key;
-                if (self.trace_on) {
-                    const up_ms = @as(f64, @floatFromInt(state.image_gpu.last_upload_ns)) / 1e6;
-                    const tex_mb = @as(f64, @floatFromInt(state.image_gpu.tex_alloc_bytes)) / (1024.0 * 1024.0);
-                    const slots_mb = @as(f64, @floatFromInt(state.image_gpu.slotsAllocBytes())) / (1024.0 * 1024.0);
-                    std.debug.print("[img-gpu] upload_ms={d:.2} size={d}x{d} mips={d} tex_mb={d:.2} slots_mb={d:.2}\n", .{ up_ms, job.snap.key.w, job.snap.key.h, state.image_gpu.tex_mip_n, tex_mb, slots_mb });
-                }
             }
             if (job.need_draw) {
                 const rr = state.image_gpu.render(state.io, &state.renderer, win, job.params) catch |e| {
                     if (e == error.VulkanDeviceLost) {
                         gui_state_mod.imageGpuLostLocked(state);
+                        self.prep.clearReady(state.io);
                         self.has_tex = false;
-                        self.uploaded_key = .{};
                     } else {
                         state.image_gpu_disabled = true;
                     }

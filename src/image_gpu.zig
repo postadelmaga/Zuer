@@ -7,9 +7,16 @@
 //! grande quanto l'area contenuto: KWin sfoca lo sfondo anche dietro il piano
 //! dmabuf, quindi i margini restano coerenti col vetro senza ridipingere il parent.
 //!
-//! Ogni chiamata che tocca Vulkan avviene con `state.renderer_mutex` acquisito
-//! e SENZA `state.shared.mutex`. Un guasto qui non spegne mai il 3D: il chiamante
-//! ripiega silenziosamente su `composeFrame`.
+//! Sincronizzazione Vulkan (`r.cmd_pool` e `r.queue`):
+//! - `r.cmd_pool` e `r.queue` NON sono thread-safe in Vulkan: ogni chiamata che
+//!   li tocca (`ImageGpu.init`, `commitUpload`, `render`, `deinit`, così come
+//!   `Renderer.setMesh`/`render`/`renderVoxel` per le mesh) gira ESCLUSIVAMENTE
+//!   sotto `state.renderer_mutex` (e MAI con `state.shared.mutex`).
+//! - `prepareUpload` esegue allocazioni `VkDevice` e `@memcpy` sullo staging
+//!   buffer FUORI da `renderer_mutex`, protetto da `state.renderer_device_users`
+//!   così `r.device` non viene mai distrutto durante lo staging; non tocca mai
+//!   `r.cmd_pool` né `r.queue`.
+//! Un guasto qui non spegne mai il 3D: il chiamante ripiega silenziosamente su `composeFrame`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -261,6 +268,149 @@ pub const RenderResult = union(enum) {
     },
 };
 
+/// Risorse Vulkan preparate fuori da `renderer_mutex` da `prepareUpload` e
+/// pronte per la sola copia su coda GPU in `commitUpload` (sotto `renderer_mutex`).
+pub const StagedUpload = struct {
+    key: TexKey = .{},
+    ws: [compose.MipChain.max_levels]u32 = @splat(0),
+    hs: [compose.MipChain.max_levels]u32 = @splat(0),
+    offsets: [compose.MipChain.max_levels]u64 = @splat(0),
+    valid_n: u8 = 0,
+    stg_buf: vk.VkBuffer = vk.VK_NULL,
+    stg_mem: vk.VkDeviceMemory = vk.VK_NULL,
+    img: vk.VkImage = vk.VK_NULL,
+    img_mem: vk.VkDeviceMemory = vk.VK_NULL,
+    img_view: vk.VkImageView = vk.VK_NULL,
+    img_alloc_bytes: u64 = 0,
+    t0_ns: i96 = 0,
+
+    pub fn destroy(self: *StagedUpload, device: vk.VkDevice) void {
+        if (self.stg_buf != vk.VK_NULL) vk.vkDestroyBuffer(device, self.stg_buf, null);
+        if (self.stg_mem != vk.VK_NULL) vk.vkFreeMemory(device, self.stg_mem, null);
+        if (self.img_view != vk.VK_NULL) vk.vkDestroyImageView(device, self.img_view, null);
+        if (self.img != vk.VK_NULL) vk.vkDestroyImage(device, self.img, null);
+        if (self.img_mem != vk.VK_NULL) vk.vkFreeMemory(device, self.img_mem, null);
+        self.* = .{};
+    }
+};
+
+fn findMemoryTypeProps(mem_props: *const vk.VkPhysicalDeviceMemoryProperties, type_bits: u32, required: u32) ?u32 {
+    for (mem_props.memoryTypes[0..mem_props.memoryTypeCount], 0..) |mt, i| {
+        const bit = @as(u32, 1) << @intCast(i);
+        if (type_bits & bit != 0 and mt.propertyFlags & required == required) {
+            return @intCast(i);
+        }
+    }
+    return null;
+}
+
+/// Fase 1 dell'upload texture (FUORI da `renderer_mutex`): crea staging buffer e
+/// `VkImage`/`VkImageView` e copia i mip in blocchi da 2 MiB controllando
+/// `cancel_counter` fra un blocco e l'altro (< 2 ms su cambio file o chiusura).
+/// Usa SOLO chiamate `VkDevice` thread-safe; NON tocca `r.cmd_pool` né `r.queue`.
+/// Il chiamante deve tenere `renderer_device_users > 0` finché `StagedUpload`
+/// non viene consegnato a `commitUpload` o distrutto con `StagedUpload.destroy`.
+pub fn prepareUpload(
+    io: std.Io,
+    device: vk.VkDevice,
+    mem_props: *const vk.VkPhysicalDeviceMemoryProperties,
+    max_image_dim_2d: u32,
+    snap: *const MipSnapshot,
+    cancel_counter: *const std.atomic.Value(u64),
+    cancel_snap: u64,
+) !StagedUpload {
+    const w = snap.key.w;
+    const h = snap.key.h;
+    if (w == 0 or h == 0 or snap.n == 0) return error.InvalidSize;
+    if (w > max_image_dim_2d or h > max_image_dim_2d) return error.TooLarge;
+
+    var valid_n: u8 = 1;
+    while (valid_n < snap.n) : (valid_n += 1) {
+        const ew = @max(@as(u32, 1), w >> @intCast(valid_n));
+        const eh = @max(@as(u32, 1), h >> @intCast(valid_n));
+        if (snap.ws[valid_n] != ew or snap.hs[valid_n] != eh) break;
+        if (snap.levels[valid_n].len < @as(usize, ew) * eh * 4) break;
+    }
+    if (snap.levels[0].len < @as(usize, w) * h * 4) return error.InvalidSize;
+
+    var total_bytes: u64 = 0;
+    var offsets: [compose.MipChain.max_levels]u64 = @splat(0);
+    for (0..valid_n) |i| {
+        offsets[i] = total_bytes;
+        total_bytes += @as(u64, snap.ws[i]) * snap.hs[i] * 4;
+    }
+    if (total_bytes > max_tex_bytes) return error.TooLarge;
+    if (cancel_counter.load(.acquire) != cancel_snap) return error.Canceled;
+
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    var out = StagedUpload{
+        .key = snap.key,
+        .ws = snap.ws,
+        .hs = snap.hs,
+        .offsets = offsets,
+        .valid_n = valid_n,
+        .t0_ns = t0,
+    };
+    errdefer out.destroy(device);
+
+    try vk.check(vk.vkCreateBuffer(device, &.{
+        .size = total_bytes,
+        .usage = vk.BUFFER_USAGE_TRANSFER_SRC,
+    }, null, &out.stg_buf));
+
+    var stg_req: vk.VkMemoryRequirements = undefined;
+    vk.vkGetBufferMemoryRequirements(device, out.stg_buf, &stg_req);
+    const stg_type = findMemoryTypeProps(mem_props, stg_req.memoryTypeBits, vk.MEM_HOST_VISIBLE | vk.MEM_HOST_COHERENT) orelse return error.NoMemoryType;
+    try vk.check(vk.vkAllocateMemory(device, &.{
+        .allocationSize = stg_req.size,
+        .memoryTypeIndex = stg_type,
+    }, null, &out.stg_mem));
+    try vk.check(vk.vkBindBufferMemory(device, out.stg_buf, out.stg_mem, 0));
+
+    var raw_ptr: *anyopaque = undefined;
+    try vk.check(vk.vkMapMemory(device, out.stg_mem, 0, total_bytes, 0, &raw_ptr));
+    const stg_dst: [*]u8 = @ptrCast(raw_ptr);
+    const chunk_bytes: usize = 2 * 1024 * 1024;
+    for (0..valid_n) |i| {
+        const sz: usize = @as(usize, snap.ws[i]) * snap.hs[i] * 4;
+        const base: usize = @intCast(offsets[i]);
+        var pos: usize = 0;
+        while (pos < sz) {
+            if (cancel_counter.load(.acquire) != cancel_snap) return error.Canceled;
+            const n = @min(chunk_bytes, sz - pos);
+            @memcpy(stg_dst[base + pos ..][0..n], snap.levels[i][pos .. pos + n]);
+            pos += n;
+        }
+    }
+    if (cancel_counter.load(.acquire) != cancel_snap) return error.Canceled;
+
+    try vk.check(vk.vkCreateImage(device, &.{
+        .format = vk.FORMAT_R8G8B8A8_UNORM,
+        .extent = .{ .width = w, .height = h, .depth = 1 },
+        .mipLevels = valid_n,
+        .usage = vk.IMAGE_USAGE_TRANSFER_DST | vk.IMAGE_USAGE_SAMPLED,
+    }, null, &out.img));
+
+    var img_req: vk.VkMemoryRequirements = undefined;
+    vk.vkGetImageMemoryRequirements(device, out.img, &img_req);
+    if (img_req.size > max_tex_bytes + max_tex_bytes / 4) return error.TooLarge;
+    const img_type = findMemoryTypeProps(mem_props, img_req.memoryTypeBits, vk.MEM_DEVICE_LOCAL) orelse
+        findMemoryTypeProps(mem_props, img_req.memoryTypeBits, 0) orelse return error.NoMemoryType;
+    try vk.check(vk.vkAllocateMemory(device, &.{
+        .allocationSize = img_req.size,
+        .memoryTypeIndex = img_type,
+    }, null, &out.img_mem));
+    try vk.check(vk.vkBindImageMemory(device, out.img, out.img_mem, 0));
+
+    try vk.check(vk.vkCreateImageView(device, &.{
+        .image = out.img,
+        .format = vk.FORMAT_R8G8B8A8_UNORM,
+        .subresourceRange = .{ .aspectMask = vk.ASPECT_COLOR, .baseMipLevel = 0, .levelCount = valid_n },
+    }, null, &out.img_view));
+    out.img_alloc_bytes = img_req.size;
+    return out;
+}
+
 const Slot = struct {
     bundle: gpu.Renderer.ImageBundle = .{ .image = vk.VK_NULL, .mem = vk.VK_NULL, .view = vk.VK_NULL },
     fb: vk.VkFramebuffer = vk.VK_NULL,
@@ -470,95 +620,16 @@ pub const ImageGpu = struct {
         return tot;
     }
 
-    /// Carica la texture sorgente + i suoi mip (da `MipSnapshot`) in VRAM.
-    /// Ritorna `error.TooLarge` se supera `maxImageDimension2D` o `max_tex_bytes`.
-    pub fn uploadTexture(self: *ImageGpu, io: std.Io, r: *gpu.Renderer, snap: *const MipSnapshot) !void {
+    /// Fase 2 dell'upload texture (SOTTO `state.renderer_mutex`): registra
+    /// `self.upload_cmd` (dal pool `r.cmd_pool`), invia su `r.queue`, attende
+    /// `self.upload_fence` e aggiorna i descriptor set. Consuma e distrugge
+    /// sempre `staged` (staging buffer liberato prima di tornare; su errore
+    /// libera anche `img`/`img_mem`/`img_view`).
+    pub fn commitUpload(self: *ImageGpu, io: std.Io, r: *gpu.Renderer, staged: *StagedUpload) !void {
+        defer staged.destroy(r.device);
         if (!self.ready) return error.NotReady;
-        if (self.hasTexture(snap.key)) return;
-        const w = snap.key.w;
-        const h = snap.key.h;
-        if (w == 0 or h == 0 or snap.n == 0) return error.InvalidSize;
-        if (w > r.max_image_dim_2d or h > r.max_image_dim_2d) return error.TooLarge;
+        const valid_n = staged.valid_n;
 
-        // Verifica coerenza delle dimensioni dei mip con floor(w / 2^k).
-        var valid_n: u8 = 1;
-        while (valid_n < snap.n) : (valid_n += 1) {
-            const ew = @max(@as(u32, 1), w >> @intCast(valid_n));
-            const eh = @max(@as(u32, 1), h >> @intCast(valid_n));
-            if (snap.ws[valid_n] != ew or snap.hs[valid_n] != eh) break;
-            if (snap.levels[valid_n].len < @as(usize, ew) * eh * 4) break;
-        }
-        if (snap.levels[0].len < @as(usize, w) * h * 4) return error.InvalidSize;
-
-        var total_bytes: u64 = 0;
-        var offsets: [compose.MipChain.max_levels]u64 = @splat(0);
-        for (0..valid_n) |i| {
-            offsets[i] = total_bytes;
-            total_bytes += @as(u64, snap.ws[i]) * snap.hs[i] * 4;
-        }
-        if (total_bytes > max_tex_bytes) return error.TooLarge;
-
-        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
-
-        // Staging buffer temporaneo (distrutto subito dopo l'upload).
-        var stg_buf: vk.VkBuffer = vk.VK_NULL;
-        try vk.check(vk.vkCreateBuffer(r.device, &.{
-            .size = total_bytes,
-            .usage = vk.BUFFER_USAGE_TRANSFER_SRC,
-        }, null, &stg_buf));
-        defer vk.vkDestroyBuffer(r.device, stg_buf, null);
-
-        var stg_req: vk.VkMemoryRequirements = undefined;
-        vk.vkGetBufferMemoryRequirements(r.device, stg_buf, &stg_req);
-        const stg_type = r.findMemoryType(stg_req.memoryTypeBits, vk.MEM_HOST_VISIBLE | vk.MEM_HOST_COHERENT) orelse return error.NoMemoryType;
-        var stg_mem: vk.VkDeviceMemory = vk.VK_NULL;
-        try vk.check(vk.vkAllocateMemory(r.device, &.{
-            .allocationSize = stg_req.size,
-            .memoryTypeIndex = stg_type,
-        }, null, &stg_mem));
-        defer vk.vkFreeMemory(r.device, stg_mem, null);
-        try vk.check(vk.vkBindBufferMemory(r.device, stg_buf, stg_mem, 0));
-
-        var raw_ptr: *anyopaque = undefined;
-        try vk.check(vk.vkMapMemory(r.device, stg_mem, 0, total_bytes, 0, &raw_ptr));
-        const stg_dst: [*]u8 = @ptrCast(raw_ptr);
-        for (0..valid_n) |i| {
-            const sz: usize = @as(usize, snap.ws[i]) * snap.hs[i] * 4;
-            @memcpy(stg_dst[@intCast(offsets[i])..][0..sz], snap.levels[i][0..sz]);
-        }
-
-        // Crea la nuova VkImage con `valid_n` livelli mip in R8G8B8A8_UNORM.
-        var img: vk.VkImage = vk.VK_NULL;
-        try vk.check(vk.vkCreateImage(r.device, &.{
-            .format = vk.FORMAT_R8G8B8A8_UNORM,
-            .extent = .{ .width = w, .height = h, .depth = 1 },
-            .mipLevels = valid_n,
-            .usage = vk.IMAGE_USAGE_TRANSFER_DST | vk.IMAGE_USAGE_SAMPLED,
-        }, null, &img));
-        errdefer vk.vkDestroyImage(r.device, img, null);
-
-        var img_req: vk.VkMemoryRequirements = undefined;
-        vk.vkGetImageMemoryRequirements(r.device, img, &img_req);
-        if (img_req.size > max_tex_bytes + max_tex_bytes / 4) return error.TooLarge;
-        const img_type = r.findMemoryType(img_req.memoryTypeBits, vk.MEM_DEVICE_LOCAL) orelse
-            r.findMemoryType(img_req.memoryTypeBits, 0) orelse return error.NoMemoryType;
-        var img_mem: vk.VkDeviceMemory = vk.VK_NULL;
-        try vk.check(vk.vkAllocateMemory(r.device, &.{
-            .allocationSize = img_req.size,
-            .memoryTypeIndex = img_type,
-        }, null, &img_mem));
-        errdefer vk.vkFreeMemory(r.device, img_mem, null);
-        try vk.check(vk.vkBindImageMemory(r.device, img, img_mem, 0));
-
-        var img_view: vk.VkImageView = vk.VK_NULL;
-        try vk.check(vk.vkCreateImageView(r.device, &.{
-            .image = img,
-            .format = vk.FORMAT_R8G8B8A8_UNORM,
-            .subresourceRange = .{ .aspectMask = vk.ASPECT_COLOR, .baseMipLevel = 0, .levelCount = valid_n },
-        }, null, &img_view));
-        errdefer vk.vkDestroyImageView(r.device, img_view, null);
-
-        // Registra e invia la copia di tutti i livelli mip.
         try vk.check(vk.vkResetFences(r.device, 1, @ptrCast(&self.upload_fence)));
         try vk.check(vk.vkBeginCommandBuffer(self.upload_cmd, &.{}));
         const to_dst = vk.VkImageMemoryBarrier{
@@ -566,7 +637,7 @@ pub const ImageGpu = struct {
             .dstAccessMask = vk.ACCESS_TRANSFER_WRITE,
             .oldLayout = vk.IMAGE_LAYOUT_UNDEFINED,
             .newLayout = vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .image = img,
+            .image = staged.img,
             .subresourceRange = .{ .aspectMask = vk.ASPECT_COLOR, .baseMipLevel = 0, .levelCount = valid_n },
         };
         vk.vkCmdPipelineBarrier(self.upload_cmd, vk.STAGE_TOP, vk.STAGE_TRANSFER, 0, 0, null, 0, null, 1, @ptrCast(&to_dst));
@@ -574,19 +645,19 @@ pub const ImageGpu = struct {
         var copies: [compose.MipChain.max_levels]vk.VkBufferImageCopy = undefined;
         for (0..valid_n) |i| {
             copies[i] = .{
-                .bufferOffset = offsets[i],
+                .bufferOffset = staged.offsets[i],
                 .imageSubresource = .{ .aspectMask = vk.ASPECT_COLOR, .mipLevel = @intCast(i) },
-                .imageExtent = .{ .width = snap.ws[i], .height = snap.hs[i], .depth = 1 },
+                .imageExtent = .{ .width = staged.ws[i], .height = staged.hs[i], .depth = 1 },
             };
         }
-        vk.vkCmdCopyBufferToImage(self.upload_cmd, stg_buf, img, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, valid_n, &copies);
+        vk.vkCmdCopyBufferToImage(self.upload_cmd, staged.stg_buf, staged.img, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, valid_n, &copies);
 
         const to_read = vk.VkImageMemoryBarrier{
             .srcAccessMask = vk.ACCESS_TRANSFER_WRITE,
             .dstAccessMask = vk.ACCESS_SHADER_READ,
             .oldLayout = vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             .newLayout = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .image = img,
+            .image = staged.img,
             .subresourceRange = .{ .aspectMask = vk.ASPECT_COLOR, .baseMipLevel = 0, .levelCount = valid_n },
         };
         vk.vkCmdPipelineBarrier(self.upload_cmd, vk.STAGE_TRANSFER, vk.STAGE_FRAGMENT_SHADER, 0, 0, null, 0, null, 1, @ptrCast(&to_read));
@@ -596,14 +667,22 @@ pub const ImageGpu = struct {
         try vk.check(vk.vkQueueSubmit(r.queue, 1, @ptrCast(&sub), self.upload_fence));
         try vk.waitFence(r.device, &self.upload_fence);
 
-        // Sostituisce la vecchia texture (nessun draw GPU in volo: ogni render aspetta la sua fence).
+        // Trasferisce la proprietà di `img`/`img_mem`/`img_view` a `self`:
+        // il defer `staged.destroy` distruggerà solo `stg_buf`/`stg_mem`.
+        const img = staged.img;
+        const img_mem = staged.img_mem;
+        const img_view = staged.img_view;
+        staged.img = vk.VK_NULL;
+        staged.img_mem = vk.VK_NULL;
+        staged.img_view = vk.VK_NULL;
+
         self.releaseTexture(r);
         self.tex_bundle = .{ .image = img, .mem = img_mem, .view = img_view };
-        self.tex_key = snap.key;
-        self.tex_mip_ws = snap.ws;
-        self.tex_mip_hs = snap.hs;
+        self.tex_key = staged.key;
+        self.tex_mip_ws = staged.ws;
+        self.tex_mip_hs = staged.hs;
         self.tex_mip_n = valid_n;
-        self.tex_alloc_bytes = img_req.size;
+        self.tex_alloc_bytes = staged.img_alloc_bytes;
 
         const img_lin = vk.VkDescriptorImageInfo{
             .sampler = self.sampler_linear,
@@ -630,7 +709,7 @@ pub const ImageGpu = struct {
             },
         };
         vk.vkUpdateDescriptorSets(r.device, writes.len, &writes, 0, null);
-        self.last_upload_ns = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds - t0));
+        self.last_upload_ns = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds - staged.t0_ns));
     }
 
     fn windowSlotFree(win: *zrame.Window, slot: u8) bool {
