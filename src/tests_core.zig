@@ -26,6 +26,7 @@ test {
     _ = @import("hires.zig");
     _ = @import("hud.zig");
     _ = @import("hwdec_caps.zig");
+    _ = @import("image_gpu.zig");
     _ = @import("md_layout.zig");
     _ = @import("md_link.zig");
     _ = @import("md_parse.zig");

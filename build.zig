@@ -122,6 +122,8 @@ pub fn build(b: *std.Build) void {
         shadow_frag: std.Build.LazyPath,
         voxel_vert: std.Build.LazyPath,
         voxel_frag: std.Build.LazyPath,
+        image2d_vert: std.Build.LazyPath,
+        image2d_frag: std.Build.LazyPath,
 
         fn addTo(self: @This(), m: *std.Build.Module) void {
             m.addAnonymousImport("mesh_vert_spv", .{ .root_source_file = self.mesh_vert });
@@ -130,6 +132,8 @@ pub fn build(b: *std.Build) void {
             m.addAnonymousImport("shadow_frag_spv", .{ .root_source_file = self.shadow_frag });
             m.addAnonymousImport("voxel_vert_spv", .{ .root_source_file = self.voxel_vert });
             m.addAnonymousImport("voxel_frag_spv", .{ .root_source_file = self.voxel_frag });
+            m.addAnonymousImport("image2d_vert_spv", .{ .root_source_file = self.image2d_vert });
+            m.addAnonymousImport("image2d_frag_spv", .{ .root_source_file = self.image2d_frag });
         }
     };
 
@@ -166,6 +170,16 @@ pub fn build(b: *std.Build) void {
     vfrag_cmd.addArg("-o");
     const voxel_frag_spv = vfrag_cmd.addOutputFileArg("voxel.frag.spv");
 
+    const i2d_vert_cmd = b.addSystemCommand(&.{"glslc"});
+    i2d_vert_cmd.addFileArg(b.path("src/shaders/image2d.vert"));
+    i2d_vert_cmd.addArg("-o");
+    const image2d_vert_spv = i2d_vert_cmd.addOutputFileArg("image2d.vert.spv");
+
+    const i2d_frag_cmd = b.addSystemCommand(&.{"glslc"});
+    i2d_frag_cmd.addFileArg(b.path("src/shaders/image2d.frag"));
+    i2d_frag_cmd.addArg("-o");
+    const image2d_frag_spv = i2d_frag_cmd.addOutputFileArg("image2d.frag.spv");
+
     const shaders = ShaderSpv{
         .mesh_vert = vert_spv,
         .mesh_frag = frag_spv,
@@ -173,6 +187,8 @@ pub fn build(b: *std.Build) void {
         .shadow_frag = shadow_frag_spv,
         .voxel_vert = voxel_vert_spv,
         .voxel_frag = voxel_frag_spv,
+        .image2d_vert = image2d_vert_spv,
+        .image2d_frag = image2d_frag_spv,
     };
 
     const exe = b.addExecutable(.{
