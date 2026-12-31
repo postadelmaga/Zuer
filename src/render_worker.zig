@@ -1793,7 +1793,8 @@ const RenderWorker = struct {
             state.shared.source == .file and path.len > 0 and path.len <= f.follow_sync.buf.len and
             decoder_mod.stripFragment(path).len == path.len;
         if (followable) {
-            if (self.follow_synced_session == state.shared.follow_session and state.follow_watcher.hasPending()) {
+            const session = state.shared.follow_session;
+            if (self.follow_synced_session == session and state.follow_watcher.hasPending()) {
                 follow_ev.* = state.follow_watcher.takeEvent(state.io);
                 const fo = applyFollowEvent(state, follow_ev, f.h, self.follow_max_bytes, retired_to_free);
                 if (fo.changed) {
@@ -1805,6 +1806,9 @@ const RenderWorker = struct {
                     f.follow_sync.reload = true;
                     self.follow_synced_session = 0;
                 }
+                // `applyFollowEvent` può rilasciare il lock: se intanto è cambiato file,
+                // `path` è già stato liberato. Il giro dopo riparte dal file nuovo.
+                if (state.shared.follow_session != session) return;
             }
             if (self.follow_synced_session != state.shared.follow_session and state.shared.decoded == .text) {
                 @memcpy(f.follow_sync.buf[0..path.len], path);
