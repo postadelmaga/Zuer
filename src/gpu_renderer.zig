@@ -340,6 +340,7 @@ pub const Renderer = struct {
     // Export dmabuf della color image (issue #11, opt-in — vedi ZUER_MESH_DMABUF
     // in gui.zig e gpu_selftest.zig): rilevato una tantum in init, mai ritentato.
     dmabuf_capable: bool,
+    max_image_dim_2d: u32 = 4096,
     get_memory_fd: ?vk.PfnGetMemoryFd,
     get_drm_modifier_props: ?vk.PfnGetImageDrmFormatModifierProperties,
 
@@ -554,10 +555,12 @@ pub const Renderer = struct {
         }
         // Device presenti ma nessuno con una coda grafica.
         if (physical == null) return error.NoSuitableGpu;
+        var max_image_dim_2d: u32 = 4096;
         {
             var props: vk.VkPhysicalDeviceProperties = undefined;
             vkGetPhysicalDeviceProperties(physical, &props);
-            std.log.info("zuer gpu: using {s}", .{std.mem.sliceTo(&props.deviceName, 0)});
+            max_image_dim_2d = props.maxImageDimension2D;
+            std.log.info("zuer gpu: using {s} (max2D={d})", .{ std.mem.sliceTo(&props.deviceName, 0), max_image_dim_2d });
         }
 
         var mem_props: VkPhysicalDeviceMemoryProperties = undefined;
@@ -569,6 +572,7 @@ pub const Renderer = struct {
         // DRM). Verificato solo qui sul device VINCITORE, non nel loop di
         // scoring sopra: non deve influenzare la scelta della GPU.
         const has_dmabuf_export = builtin.os.tag == .linux and
+            deviceHasExtension(gpa, physical, "VK_KHR_image_format_list") and
             deviceHasExtension(gpa, physical, "VK_EXT_image_drm_format_modifier") and
             deviceHasExtension(gpa, physical, "VK_EXT_external_memory_dma_buf") and
             deviceHasExtension(gpa, physical, "VK_KHR_external_memory_fd");
@@ -578,6 +582,7 @@ pub const Renderer = struct {
         defer dev_exts.deinit(gpa);
         if (has_host_import) try dev_exts.append(gpa, "VK_EXT_external_memory_host");
         if (has_dmabuf_export) {
+            try dev_exts.append(gpa, "VK_KHR_image_format_list");
             try dev_exts.append(gpa, "VK_EXT_image_drm_format_modifier");
             try dev_exts.append(gpa, "VK_EXT_external_memory_dma_buf");
             try dev_exts.append(gpa, "VK_KHR_external_memory_fd");
@@ -710,6 +715,7 @@ pub const Renderer = struct {
             .mem_props = mem_props,
             .get_host_ptr_props = get_host_ptr_props,
             .dmabuf_capable = dmabuf_capable,
+            .max_image_dim_2d = max_image_dim_2d,
             .get_memory_fd = get_memory_fd,
             .get_drm_modifier_props = get_drm_modifier_props,
             // Sperimentale/opt-in (issue #11): mesh via presentDmabuf zero-copy
@@ -1707,7 +1713,7 @@ pub const Renderer = struct {
         self.readback_ptr = self.readback_ptrs[0];
     }
 
-    const ImageBundle = struct { image: VkImage, mem: VkDeviceMemory, view: VkImageView };
+    pub const ImageBundle = struct { image: VkImage, mem: VkDeviceMemory, view: VkImageView };
 
     /// Sotto-mesh sul lato GPU: intervallo dell'index buffer + materiale +
     /// descriptor set con la propria texture baseColor.
@@ -1765,7 +1771,7 @@ pub const Renderer = struct {
         return .{ .image = image, .mem = mem, .view = view };
     }
 
-    fn destroyImage(self: *Renderer, bundle: ImageBundle) void {
+    pub fn destroyImage(self: *Renderer, bundle: ImageBundle) void {
         if (bundle.view != VK_NULL) vkDestroyImageView(self.device, bundle.view, null);
         vkDestroyImage(self.device, bundle.image, null);
         vkFreeMemory(self.device, bundle.mem, null);
@@ -1787,7 +1793,7 @@ pub const Renderer = struct {
     /// modifier LINEAR esplicito (niente negoziazione col compositor — vedi il
     /// commento su DRM_FORMAT_MOD_LINEAR in vk.zig). Richiede
     /// `self.dmabuf_capable`; il chiamante lo verifica prima di invocarla.
-    fn createImageDmabuf(self: *Renderer, width: u32, height: u32, format: u32, usage: u32, aspect: u32) !struct { bundle: ImageBundle, dmabuf: DmabufExport } {
+    pub fn createImageDmabuf(self: *Renderer, width: u32, height: u32, format: u32, usage: u32, aspect: u32) !struct { bundle: ImageBundle, dmabuf: DmabufExport } {
         std.debug.assert(self.dmabuf_capable);
         const modifiers = [_]u64{vk.DRM_FORMAT_MOD_LINEAR};
         const mod_list = vk.VkImageDrmFormatModifierListCreateInfoEXT{
@@ -1913,7 +1919,7 @@ pub const Renderer = struct {
         self.frame_index = 0;
     }
 
-    fn findMemoryType(self: *const Renderer, type_bits: u32, required: u32) ?u32 {
+    pub fn findMemoryType(self: *const Renderer, type_bits: u32, required: u32) ?u32 {
         for (self.mem_props.memoryTypes[0..self.mem_props.memoryTypeCount], 0..) |mt, i| {
             const bit = @as(u32, 1) << @intCast(i);
             if (type_bits & bit != 0 and mt.propertyFlags & required == required) {

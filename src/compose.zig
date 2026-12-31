@@ -334,7 +334,7 @@ pub const AlphaBg = enum {
 /// Quando `has_alpha` è vero i livelli sono ridotti pesando i colori per l'alpha
 /// (`downsample2xAlpha`) così ai bordi opaco/trasparente non compaiono aloni.
 pub const MipChain = struct {
-    const max_levels = 8;
+    pub const max_levels = 8;
     levels: [max_levels][]const u8 = @splat(&[_]u8{}),
     ws: [max_levels]u32 = @splat(0),
     hs: [max_levels]u32 = @splat(0),
@@ -907,6 +907,49 @@ fn composeAlphaFrameBg(
     }
 }
 
+/// Selezione del livello mip e del filtro (`bilinear` vs `nearest`) condivisa tra
+/// il compositore CPU (`composeFrame`) e il percorso GPU 2D (`image_gpu.zig`).
+/// Sceglie il livello più piccolo la cui taglia ruotata sia ancora ≥ della taglia
+/// di presentazione (bilineare tra 0,5× e 1×); `nearest` a 1:1 esatto e da 4× in su.
+pub const MipChoice = struct {
+    level: usize,
+    w: u32,
+    h: u32,
+    rw: u32,
+    rh: u32,
+    inv_w: u64,
+    inv_h: u64,
+    bilinear: bool,
+};
+
+pub fn chooseMipAndFilter(ws: []const u32, hs: []const u32, rotation: u2, fit_w_zoomed: u32, fit_h_zoomed: u32) MipChoice {
+    std.debug.assert(ws.len > 0 and ws.len == hs.len and fit_w_zoomed > 0 and fit_h_zoomed > 0);
+    var li: usize = 0;
+    while (li + 1 < ws.len) : (li += 1) {
+        const nl = rotatedDims(ws[li + 1], hs[li + 1], rotation);
+        if (nl[0] < fit_w_zoomed or nl[1] < fit_h_zoomed) break;
+    }
+    const sw = ws[li];
+    const sh = hs[li];
+    const rdims = rotatedDims(sw, sh, rotation);
+    const rw = rdims[0];
+    const rh = rdims[1];
+    const inv_w = (@as(u64, rw) << 32) / fit_w_zoomed;
+    const inv_h = (@as(u64, rh) << 32) / fit_h_zoomed;
+    const exact = inv_w == (@as(u64, 1) << 32) and inv_h == (@as(u64, 1) << 32);
+    const scale = @as(f32, @floatFromInt(fit_w_zoomed)) / @as(f32, @floatFromInt(rw));
+    return .{
+        .level = li,
+        .w = sw,
+        .h = sh,
+        .rw = rw,
+        .rh = rh,
+        .inv_w = inv_w,
+        .inv_h = inv_h,
+        .bilinear = !exact and scale < 4.0,
+    };
+}
+
 /// Compositing di un'immagine (o frame mesh/video) in aspect-fit a tutto schermo con
 /// rotazione O(1) (`rotation`: quarti di giro orari), zoom e pan. Copre SEMPRE
 /// l'intero buffer W×H (margini azzerati riga per riga): il chiamante non deve
@@ -973,33 +1016,20 @@ pub fn composeFrame(
         return;
     }
 
-    // Livello mip: il più piccolo la cui taglia ruotata sia ancora ≥ della
-    // taglia di presentazione (così il bilineare lavora tra scala 0.5 e 1).
-    var src = src_rgba;
-    var sw = src_w;
-    var sh = src_h;
-    if (mips) |mc| {
-        if (mc.n > 0 and mc.src_ptr == src_rgba.ptr) {
-            var li: usize = 0;
-            while (li + 1 < mc.n) : (li += 1) {
-                const nl = rotatedDims(mc.ws[li + 1], mc.hs[li + 1], rotation);
-                if (nl[0] < fit_w_zoomed or nl[1] < fit_h_zoomed) break;
-            }
-            src = mc.levels[li];
-            sw = mc.ws[li];
-            sh = mc.hs[li];
-        }
-    }
-
-    const rdims = rotatedDims(sw, sh, rotation);
-    const rw = rdims[0];
-    const rh = rdims[1];
-
-    const inv_w = (@as(u64, rw) << 32) / fit_w_zoomed;
-    const inv_h = (@as(u64, rh) << 32) / fit_h_zoomed;
-    const exact = inv_w == (@as(u64, 1) << 32) and inv_h == (@as(u64, 1) << 32);
-    const scale = @as(f32, @floatFromInt(fit_w_zoomed)) / @as(f32, @floatFromInt(rw));
-    const bilinear = !exact and scale < 4.0;
+    // Livello mip e filtro condivisi con il percorso GPU 2D (`chooseMipAndFilter`).
+    const has_mips = if (mips) |mc| mc.n > 0 and mc.src_ptr == src_rgba.ptr else false;
+    const choice = if (has_mips)
+        chooseMipAndFilter(mips.?.ws[0..mips.?.n], mips.?.hs[0..mips.?.n], rotation, fit_w_zoomed, fit_h_zoomed)
+    else
+        chooseMipAndFilter(&.{src_w}, &.{src_h}, rotation, fit_w_zoomed, fit_h_zoomed);
+    const src = if (has_mips) mips.?.levels[choice.level] else src_rgba;
+    const sw = choice.w;
+    const sh = choice.h;
+    const rw = choice.rw;
+    const rh = choice.rh;
+    const inv_w = choice.inv_w;
+    const inv_h = choice.inv_h;
+    const bilinear = choice.bilinear;
 
     if (has_alpha) {
         composeAlphaFrame(composited_rgba, W, start_x, end_x, start_y, end_y, fit_x, fit_y, src, sw, sh, rw, rh, rotation, inv_w, inv_h, bilinear, alpha_bg);
@@ -1302,6 +1332,48 @@ fn composeBilinearOpaqueRows(
             },
         }
     }
+}
+
+test "chooseMipAndFilter: 1:1, >=4x, downscale e rotazioni" {
+    const ws = [_]u32{ 4000, 2000, 1000, 500 };
+    const hs = [_]u32{ 3000, 1500, 750, 375 };
+
+    // 1:1 esatto -> livello 0, nearest.
+    const c1 = chooseMipAndFilter(&ws, &hs, 0, 4000, 3000);
+    try std.testing.expectEqual(@as(usize, 0), c1.level);
+    try std.testing.expect(!c1.bilinear);
+
+    // 4x esatto -> livello 0, nearest (pixel-art).
+    const c4 = chooseMipAndFilter(&ws, &hs, 0, 16000, 12000);
+    try std.testing.expectEqual(@as(usize, 0), c4.level);
+    try std.testing.expect(!c4.bilinear);
+
+    // 3.9x -> livello 0, bilineare.
+    const c39 = chooseMipAndFilter(&ws, &hs, 0, 15600, 11700);
+    try std.testing.expectEqual(@as(usize, 0), c39.level);
+    try std.testing.expect(c39.bilinear);
+
+    // Riduzione a 1200x900 -> livello 1 (2000x1500 >= 1200x900, ma 1000x750 < 1200x900), bilineare.
+    const cd = chooseMipAndFilter(&ws, &hs, 0, 1200, 900);
+    try std.testing.expectEqual(@as(usize, 1), cd.level);
+    try std.testing.expect(cd.bilinear);
+
+    // Riduzione a 500x375 -> livello 3 esatto (1:1 sul mip 3 -> nearest).
+    const cm3 = chooseMipAndFilter(&ws, &hs, 0, 500, 375);
+    try std.testing.expectEqual(@as(usize, 3), cm3.level);
+    try std.testing.expect(!cm3.bilinear);
+
+    // Rotazione 90°: dimensioni logiche scambiate (3000x4000 -> 1500x2000 -> 750x1000 -> 375x500).
+    const cr = chooseMipAndFilter(&ws, &hs, 1, 900, 1200);
+    try std.testing.expectEqual(@as(usize, 1), cr.level);
+    try std.testing.expectEqual(@as(u32, 1500), cr.rw);
+    try std.testing.expectEqual(@as(u32, 2000), cr.rh);
+    try std.testing.expect(cr.bilinear);
+
+    // Rotazione 270° a 1:1 -> nearest.
+    const cr1 = chooseMipAndFilter(&ws, &hs, 3, 3000, 4000);
+    try std.testing.expectEqual(@as(usize, 0), cr1.level);
+    try std.testing.expect(!cr1.bilinear);
 }
 
 test "zoom al 100%: copia esatta della sorgente, senza ricampionare" {

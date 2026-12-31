@@ -74,6 +74,7 @@ pub const FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
 pub const FORMAT_D32_SFLOAT: u32 = 126;
 
 pub const IMAGE_LAYOUT_UNDEFINED: u32 = 0;
+pub const IMAGE_LAYOUT_GENERAL: u32 = 1;
 pub const IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
 pub const IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: u32 = 3;
 pub const IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL: u32 = 4;
@@ -157,7 +158,13 @@ pub const VkPhysicalDeviceProperties = extern struct {
     deviceType: u32,
     deviceName: [256]u8,
     pipelineCacheUUID: [16]u8,
-    tail: [1024]u8, // limits + sparseProperties (unused here)
+    // VkPhysicalDeviceLimits è allineato a 8 byte (contiene VkDeviceSize/u64):
+    // dopo pipelineCacheUUID (offset 292) ci sono 4 byte di padding C, poi
+    // maxImageDimension1D (offset 296) e maxImageDimension2D (offset 300).
+    _limits_pad: u32,
+    maxImageDimension1D: u32,
+    maxImageDimension2D: u32,
+    tail: [1012]u8, // resto di limits + sparseProperties
 };
 
 pub const VkMemoryType = extern struct { propertyFlags: u32, heapIndex: u32 };
@@ -599,12 +606,16 @@ pub const STAGE_COLOR_ATTACHMENT_OUTPUT: u32 = 0x400;
 pub const STAGE_EARLY_FRAGMENT_TESTS: u32 = 0x100;
 pub const STAGE_LATE_FRAGMENT_TESTS: u32 = 0x200;
 pub const STAGE_TRANSFER: u32 = 0x1000;
+pub const STAGE_BOTTOM: u32 = 0x2000;
 pub const STAGE_HOST: u32 = 0x4000;
 pub const ACCESS_COLOR_WRITE: u32 = 0x100;
 pub const ACCESS_DEPTH_WRITE: u32 = 0x400;
 pub const ACCESS_TRANSFER_READ: u32 = 0x800;
 pub const ACCESS_TRANSFER_WRITE: u32 = 0x1000;
 pub const ACCESS_HOST_READ: u32 = 0x2000;
+pub const ACCESS_MEMORY_READ: u32 = 0x8000;
+pub const FILTER_NEAREST: u32 = 0;
+pub const FILTER_LINEAR: u32 = 1;
 pub const SUBPASS_EXTERNAL: u32 = 0xFFFFFFFF;
 
 pub inline fn vkCreateInstance(a0: *const VkInstanceCreateInfo, a1: ?*const anyopaque, a2: *VkInstance) VkResult {
