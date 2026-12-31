@@ -27,6 +27,10 @@ const frag_spv = @embedFile("image2d_frag_spv");
 /// Primo slot zrame dedicato alle immagini GPU (0 = mesh, 4..7 = mpv).
 pub const slot_base: u8 = 1;
 pub const slot_count: usize = 3;
+/// Maschera bit degli slot dedicati alle immagini GPU (bit 1..3 = 0b0000_1110),
+/// passata a `zrame.Window.releaseVideoSlots` per distruggere solo i `wl_buffer`
+/// delle immagini nel compositor senza toccare mesh (0) né mpv (4..7).
+pub const slot_mask: u8 = ((@as(u8, 1) << slot_count) - 1) << slot_base;
 
 /// Tetto di memoria per la texture sorgente + mip (128 MiB): oltre si resta su CPU.
 pub const max_tex_bytes: u64 = 128 * 1024 * 1024;

@@ -635,9 +635,12 @@ pub const ImageGpuWorker = struct {
     }
 
     /// Nasconde il piano GPU dopo che un frame CPU pieno è stato presentato.
+    /// Chiede anche a Zicro di distruggere i `wl_buffer` degli slot 1..3 sul
+    /// thread finestra, così il compositor rilascia subito i dmabuf (Shmem).
     pub fn hideAfterCpuPresent(self: *ImageGpuWorker, state: *GuiAppState, win: *zrame.Window, release_tex: bool) void {
         if (!self.active) return;
         win.hideVideo();
+        win.releaseVideoSlots(image_gpu_mod.slot_mask);
         self.active = false;
         self.verified = false;
         self.parent_clean = false;
@@ -647,19 +650,24 @@ pub const ImageGpuWorker = struct {
     }
 
     /// Nasconde il piano GPU dai rami loader/video (solo se `hide_plane` è vero;
-    /// su `gpu_video` mpv sta già usando il piano sui suoi slot 4..7).
+    /// su `gpu_video` mpv sta già usando il piano sui suoi slot 4..7, mentre
+    /// `releaseVideoSlots(slot_mask)` distrugge solo i `wl_buffer` degli slot 1..3).
     pub fn hideFromOtherBranch(self: *ImageGpuWorker, state: *GuiAppState, win: *zrame.Window, hide_plane: bool, wait_taken: bool) void {
         if (self.active) {
             if (hide_plane) {
                 if (wait_taken) _ = win.waitFrameTaken(50);
                 win.hideVideo();
             }
+            win.releaseVideoSlots(image_gpu_mod.slot_mask);
             self.active = false;
             self.verified = false;
             self.parent_clean = false;
         }
         if (comptime native) {
-            if (self.has_tex or self.has_slots) self.releaseTexture(state, win);
+            if (self.has_tex or self.has_slots) {
+                if (self.has_slots) win.releaseVideoSlots(image_gpu_mod.slot_mask);
+                self.releaseTexture(state, win);
+            }
         }
     }
 
