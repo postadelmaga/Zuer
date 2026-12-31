@@ -309,6 +309,10 @@ pub const Job = struct {
 };
 
 pub const ImageGpuWorker = struct {
+    /// Numero di tentativi `.busy` consecutivi a 60 Hz (~66 ms) prima di
+    /// considerare la finestra nascosta/occlusa e scendere al riposo a 20 Hz.
+    const busy_hidden_after: u32 = 4;
+
     mode: enum { off, auto, force } = .off,
     trace_on: bool = false,
     seen_serial: u32 = 0,
@@ -320,6 +324,8 @@ pub const ImageGpuWorker = struct {
     active: bool = false,
     verified: bool = false,
     base_commits: u32 = 0,
+    busy_retry: bool = false,
+    busy_misses: u32 = 0,
     parent_clean: bool = false,
     parent_w: u32 = 0,
     parent_h: u32 = 0,
@@ -376,6 +382,30 @@ pub const ImageGpuWorker = struct {
             return true;
         }
         return false;
+    }
+
+    fn anySlotFree(win: *zrame.Window) bool {
+        var i: usize = 0;
+        while (i < image_gpu_mod.slot_count) : (i += 1) {
+            if (win.videoSlotFree(@intCast(image_gpu_mod.slot_base + i))) return true;
+        }
+        return false;
+    }
+
+    /// Vero quando l'ultimo frame GPU ha trovato tutti gli slot occupati (`.busy`)
+    /// e va ritentato per non perdere l'ultima vista. Se uno slot si è liberato
+    /// ritenta subito; se tutti restano occupati oltre `busy_hidden_after` giri
+    /// (finestra nascosta) smette di ridisegnare finché non torna libero uno slot.
+    pub fn shouldRetryBusy(self: *const ImageGpuWorker, win: *zrame.Window) bool {
+        if (!self.busy_retry) return false;
+        if (anySlotFree(win)) return true;
+        return self.busy_misses < busy_hidden_after;
+    }
+
+    /// Tiene il loop a 60 Hz solo durante i primi tentativi `.busy` su finestra
+    /// visibile; a finestra nascosta torna al riposo da 50 ms (20 risvegli/s).
+    pub fn wantActive60(self: *const ImageGpuWorker) bool {
+        return self.busy_retry and self.busy_misses < busy_hidden_after;
     }
 
     pub fn wantRelease(self: *const ImageGpuWorker, opaque_img_now: bool) bool {
@@ -644,6 +674,8 @@ pub const ImageGpuWorker = struct {
         self.active = false;
         self.verified = false;
         self.parent_clean = false;
+        self.busy_retry = false;
+        self.busy_misses = 0;
         if (comptime native) {
             if (release_tex) self.releaseTexture(state, win);
         }
@@ -662,6 +694,8 @@ pub const ImageGpuWorker = struct {
             self.active = false;
             self.verified = false;
             self.parent_clean = false;
+            self.busy_retry = false;
+            self.busy_misses = 0;
         }
         if (comptime native) {
             if (self.has_tex or self.has_slots) {
@@ -704,6 +738,7 @@ pub const ImageGpuWorker = struct {
         }
 
         var fallback_cpu = false;
+        var was_busy = false;
         var res_ready: ?@FieldType(image_gpu_mod.RenderResult, "ready") = null;
 
         state.renderer_mutex.lockUncancelable(state.io);
@@ -776,7 +811,9 @@ pub const ImageGpuWorker = struct {
                     break :gpu_blk;
                 };
                 switch (rr) {
-                    .busy => {},
+                    .busy => {
+                        was_busy = true;
+                    },
                     .ready => |rd| {
                         res_ready = rd;
                         self.has_slots = true;
@@ -799,14 +836,23 @@ pub const ImageGpuWorker = struct {
         state.renderer_mutex.unlock(state.io);
 
         if (fallback_cpu) {
+            self.busy_retry = false;
+            self.busy_misses = 0;
             state.shared.mutex.lockUncancelable(state.io);
             state.shared.file_changed = true;
             state.shared.mutex.unlock(state.io);
             return false;
         }
 
+        if (was_busy) {
+            self.busy_retry = true;
+            if (self.busy_misses < busy_hidden_after) self.busy_misses += 1;
+        }
+
         var did_present = false;
         if (res_ready) |rd| {
+            self.busy_retry = false;
+            self.busy_misses = 0;
             const first_present = !self.active;
             if (first_present) {
                 self.base_commits = win.videoFramesShown();
@@ -843,7 +889,7 @@ pub const ImageGpuWorker = struct {
             vid_full_h.* = 0;
             full_frame_w.* = 0;
         }
-        if (present_pulse.* > 0) present_pulse.* -= 1;
+        if (!was_busy and present_pulse.* > 0) present_pulse.* -= 1;
         last_label_alpha.* = f_label_alpha;
         return did_present;
     }

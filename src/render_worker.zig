@@ -1278,6 +1278,10 @@ const RenderWorker = struct {
             f.need_render = true;
             f.non_label_render = true;
         }
+        if (self.img_gpu.shouldRetryBusy(self.win)) {
+            f.need_render = true;
+            f.non_label_render = true;
+        }
         self.pollFollowLocked(&f, &follow_ev, &retired_to_free);
         self.updateTextLocked(&f, &retired_to_free);
 
@@ -1390,7 +1394,7 @@ const RenderWorker = struct {
         }
         if (self.trace_on) self.recordAndPrintTrace(&f);
 
-        const active_60 = f.mesh_moved or f.text_animating or self.present_pulse > 0 or f.now_loading or f.anim_running or f.hires.debouncing;
+        const active_60 = f.mesh_moved or f.text_animating or self.present_pulse > 0 or f.now_loading or f.anim_running or f.hires.debouncing or self.img_gpu.wantActive60();
         self.waitEndOfIter(wake_snap, active_60);
     }
 
