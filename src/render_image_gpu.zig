@@ -25,7 +25,6 @@ const search_bar = @import("search_bar.zig");
 const hud_mod = @import("hud.zig");
 const md_link = @import("md_link.zig");
 const decoder_mod = @import("decoder.zig");
-const text_render = @import("text_render.zig");
 const image_gpu_mod = @import("image_gpu.zig");
 const gpu = @import("gpu_renderer.zig");
 const wake_mod = @import("wake.zig");
@@ -817,6 +816,10 @@ pub const ImageGpuWorker = struct {
         if (sh.static_w == 0 or sh.static_h == 0 or sh.static_rgba.len < @as(usize, sh.static_w) * sh.static_h * 4) return false;
         if (self.too_large_serial == sh.static_serial) return false;
         if (sh.fx.isActive() or sh.yt.isActive() or sh.home.isActive()) return false;
+        // Ricerca aperta (es. PDF con match evidenziati): ridipingere l'intero
+        // overlay parent a ogni passo di zoom a 4K porta i mostrati sotto la CPU
+        // (25,1 vs 26,2 fps misurati); finché la ricerca è aperta si resta su CPU.
+        if (sh.search.open) return false;
         if (!win.dmabufAvailable() or !win.dmabufSupported(vk.DRM_FORMAT_ABGR8888, vk.DRM_FORMAT_MOD_LINEAR)) return false;
 
         // Calcolo vista identico a `paintImageLocked`.
@@ -882,8 +885,7 @@ pub const ImageGpuWorker = struct {
             gui_state_mod.trunc_badge_rect.clear();
         }
 
-        const has_pdf_matches = sh.search.open and sh.search.results == .pdf and sh.search.results.pdf.matches.len > 0;
-        const simple_overlays = !has_pdf_matches and !sh.search.open and !sh.help and !sh.info and sh.print.phase == .none;
+        const simple_overlays = !sh.help and !sh.info and sh.print.phase == .none;
         const size_same = self.parent_w == cur_w and self.parent_h == cur_h;
 
         var need_parent_present = false;
@@ -967,23 +969,12 @@ pub const ImageGpuWorker = struct {
                     self.parent_hud = hud_spec;
                 }
             } else {
-                // Popup, barra ricerca, match PDF o stampa: ridisegna sempre
-                // l'overlay intero e invalida i buffer puliti (nessun hash a mano).
+                // Popup (aiuto, info, stampa): ridisegna sempre l'overlay intero
+                // e invalida i buffer puliti (nessun hash a mano).
                 self.invalidateCleanBufs();
                 @memset(composited_rgba.*[0 .. @as(usize, cur_w) * cur_h * 4], 0);
-                if (has_pdf_matches) {
-                    const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(sh.current_file_path).pageNumber());
-                    const act_idx: ?usize = if (sh.search.active_valid) sh.search.active else null;
-                    text_render.drawPdfMatches(composited_rgba.*, cur_w, cur_h, sh.static_w, sh.static_h, sh.rotation, vz, sh.pan_x, sh.pan_y, cur_page, sh.search.results.pdf, act_idx, state.uiTheme());
-                }
-                if (!sh.search.open) {
-                    if (name_raster.*) |*r| {
-                        LabelOverlaySpec.captureLocked(state, cur_w, cur_h, label_alpha).draw(composited_rgba.*, r);
-                    } else {
-                        print_mod.button.store(0, .monotonic);
-                        gui_state_mod.label_rect.store(0, .monotonic);
-                        gui_state_mod.trunc_badge_rect.clear();
-                    }
+                if (name_raster.*) |*r| {
+                    LabelOverlaySpec.captureLocked(state, cur_w, cur_h, label_alpha).draw(composited_rgba.*, r);
                 } else {
                     print_mod.button.store(0, .monotonic);
                     gui_state_mod.label_rect.store(0, .monotonic);
