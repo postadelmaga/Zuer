@@ -788,7 +788,11 @@ pub fn dropHiresLocked(state: *GuiAppState) []align(4) u8 {
     sh.hires_active = false;
     sh.hires_level = 0;
     // Le mip sono del buffer tolto: chi parcheggia la pagina non deve portarsele via.
-    sh.mips.release(state.gpa);
+    gui_state_mod.retireOrReleaseMipsLocked(state);
+    if (sh.static_pin_count > 0) {
+        gui_state_mod.retireOrFreeStaticRgbaLocked(state, hires);
+        return &.{};
+    }
     return hires;
 }
 
@@ -841,7 +845,7 @@ fn clearOutgoingContentLocked(state: *GuiAppState, new_path: []const u8, allow_p
         s.buffer.deinit(state.gpa);
         state.shared.stage_opt = null;
     }
-    state.shared.mips.release(state.gpa);
+    gui_state_mod.retireOrReleaseMipsLocked(state);
     freeTextLines(state);
     gui_state_mod.freeTextDoc(state);
     state.shared.md_hover_link = null;
@@ -880,7 +884,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
             vs.detached_audio_src = null;
             vs.pos_s = dec.positionSeconds();
             vs.settle_seek = dec.isSettling();
-            state.gpa.free(state.shared.static_rgba);
+            gui_state_mod.retireOrFreeStaticRgbaLocked(state, state.shared.static_rgba);
             state.shared.static_serial +%= 1;
             state.shared.static_rgba = r.rgba;
             r.rgba = &.{};
@@ -948,7 +952,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
             }
 
             if (state.shared.is_mesh) {
-                state.gpa.free(state.shared.static_rgba);
+                gui_state_mod.retireOrFreeStaticRgbaLocked(state, state.shared.static_rgba);
                 state.shared.static_serial +%= 1;
                 state.shared.static_rgba = &.{};
                 state.shared.static_w = 0;
@@ -999,7 +1003,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                 state.shared.voxel_dim = 0;
             } else if (state.shared.decoded == .image) {
                 const img = state.shared.decoded.image;
-                state.gpa.free(state.shared.static_rgba);
+                gui_state_mod.retireOrFreeStaticRgbaLocked(state, state.shared.static_rgba);
                 state.shared.static_serial +%= 1;
                 state.shared.static_has_alpha = img.has_alpha;
                 state.shared.orig_w = if (img.orig_width > 0) img.orig_width else @intCast(img.width);
@@ -1024,7 +1028,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                     state.shared.decoded.image.pixels = &.{};
                 }
             } else {
-                state.gpa.free(state.shared.static_rgba);
+                gui_state_mod.retireOrFreeStaticRgbaLocked(state, state.shared.static_rgba);
                 state.shared.static_serial +%= 1;
                 state.shared.static_rgba = &.{};
                 state.shared.static_w = 0;
@@ -1038,7 +1042,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
                     state.video = pv.vs;
                     gui_state_mod.setAvSrcOwned(state, c.av_src, null, pv.has_video);
                     c.av_src = null;
-                    state.gpa.free(state.shared.static_rgba);
+                    gui_state_mod.retireOrFreeStaticRgbaLocked(state, state.shared.static_rgba);
                     state.shared.static_serial +%= 1;
                     state.shared.static_rgba = pv.first.rgba;
                     state.shared.static_w = pv.first.w;
@@ -1061,7 +1065,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
             s.av_src = null;
             s.av_src_audio = null;
 
-            state.gpa.free(state.shared.static_rgba);
+            gui_state_mod.retireOrFreeStaticRgbaLocked(state, state.shared.static_rgba);
             state.shared.static_serial +%= 1;
             state.shared.static_rgba = s.first_rgba;
             s.first_rgba = &.{};
@@ -1630,6 +1634,9 @@ fn parkOutgoingLocked(state: *GuiAppState, new_path: []const u8) bool {
     // In cache va il buffer base: quello ad alta risoluzione ha altre misure, e la
     // pagina tornerebbe deformata.
     state.gpa.free(dropHiresLocked(state));
+    // Non parcheggiare in cache un'immagine pinnata per un upload GPU in corso:
+    // la cache prefetch potrebbe liberarla o trasferirla mentre la GPU legge.
+    if (state.shared.static_pin_count > 0) return false;
     // `static_rgba` e `mips` restano sempre nell'orientamento nativo (anche se
     // `shared.rotation != 0`), quindi possiamo parcheggiarli nella cache in ogni caso.
     const img_ready = d.* == .image and state.shared.static_w != 0 and state.shared.static_rgba.len != 0;

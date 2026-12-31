@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const gpu = @import("gpu_renderer.zig");
+const image_gpu_mod = @import("image_gpu.zig");
 const voxel = @import("voxel.zig");
 const decoder_mod = @import("decoder.zig");
 const loader_mod = @import("loader.zig");
@@ -117,6 +118,11 @@ pub const Startup = struct {
     zoom_bits: std.atomic.Value(u32) = .init(@bitCast(@as(f32, 1.0))),
     /// 1 = la finestra esiste e `win` è impostato: il decode può installare.
     win_ready: std.atomic.Value(u32) = .init(0),
+};
+
+pub const RetiredStatic = struct {
+    rgba: []align(4) u8 = &.{},
+    mips: compose.MipChain = .{},
 };
 
 pub const GuiAppState = struct {
@@ -234,6 +240,11 @@ pub const GuiAppState = struct {
         static_rgba: []align(4) u8 = &.{},
         static_w: u32 = 0,
         static_h: u32 = 0,
+        /// Pin di `static_rgba` e `mips` per letture fuori da `shared.mutex`
+        /// (upload texture GPU): mentre > 0 chi li sostituisce parcheggia i vecchi
+        /// in `static_retired` invece di liberarli o spostarli nella cache prefetch.
+        static_pin_count: u32 = 0,
+        static_retired: std.ArrayList(RetiredStatic) = .empty,
         /// Vero se `static_rgba` proviene da un'immagine con pixel trasparenti
         /// (`ImageData.has_alpha`): abilita la composizione su sfondo e il tasto `v`.
         static_has_alpha: bool = false,
@@ -505,6 +516,12 @@ pub const GuiAppState = struct {
     renderer_error: ?anyerror = null,
     /// Device persi finora: oltre `max_renderer_losses` il renderer resta spento.
     renderer_losses: u8 = 0,
+    /// Percorso GPU 2D per immagini opache e pagine PDF (#81): sotto `renderer_mutex`.
+    /// Perdite ed errori contati a parte da `renderer_losses`/`renderer_failed`
+    /// così un guasto qui non spegne mai il 3D.
+    image_gpu: image_gpu_mod.ImageGpu = .{},
+    image_gpu_disabled: bool = false,
+    image_gpu_losses: u8 = 0,
     renderer_mutex: std.Io.Mutex = .init,
     /// Serializza la lettura/scrittura del file coda YouTube (`ytqueue.tsv` +
     /// `.tmp`). Ordine di lock fisso: `yt_queue_io_mutex` → `shared.mutex`
@@ -711,6 +728,7 @@ pub fn ensureRendererLocked(state: *GuiAppState) bool {
 }
 
 pub const max_renderer_losses = 2;
+pub const max_image_gpu_losses = 2;
 
 /// Device Vulkan perso (`error.VulkanDeviceLost` da un render): distrugge il
 /// renderer, che non è più utilizzabile. Ritorna true se si può ricostruirlo
@@ -720,6 +738,7 @@ pub const max_renderer_losses = 2;
 pub fn rendererLostLocked(state: *GuiAppState) bool {
     if (comptime !@import("build_options").gpu) return false;
     if (!state.renderer_ready) return false;
+    if (state.image_gpu.ready) state.image_gpu.deinit(&state.renderer);
     state.renderer.deinit();
     state.renderer_ready = false;
     state.renderer_error = error.VulkanDeviceLost;
@@ -731,6 +750,23 @@ pub fn rendererLostLocked(state: *GuiAppState) bool {
     }
     std.debug.print("zuer: device Vulkan perso, ricostruisco il renderer ({d}/{d})\n", .{ state.renderer_losses, max_renderer_losses });
     return true;
+}
+
+/// Device Vulkan perso durante il rendering GPU 2D delle immagini (#81): distrugge
+/// `image_gpu` e `renderer` (il device non è più valido), ma conta le perdite in
+/// `image_gpu_losses` senza intaccare `renderer_losses` né `renderer_failed` del 3D.
+/// Oltre `max_image_gpu_losses` spegne solo il percorso immagini GPU. Con `renderer_mutex`.
+pub fn imageGpuLostLocked(state: *GuiAppState) void {
+    if (comptime !@import("build_options").gpu) return;
+    if (state.renderer_ready) {
+        if (state.image_gpu.ready) state.image_gpu.deinit(&state.renderer);
+        state.renderer.deinit();
+        state.renderer_ready = false;
+    }
+    state.image_gpu_losses += 1;
+    if (state.image_gpu_losses > max_image_gpu_losses) {
+        state.image_gpu_disabled = true;
+    }
 }
 
 /// Riporta la scrollbar all'origine azzerando offset, kinetica e coda di smoothing.
@@ -897,6 +933,60 @@ pub fn unpinDecodedTakeRetiredLocked(state: *GuiAppState) std.ArrayList(decoder_
 /// Libera una lista di `Decoded` ritirati (da chiamare FUORI da `shared.mutex`).
 pub fn freeRetiredDecoded(gpa: std.mem.Allocator, list: *std.ArrayList(decoder_mod.Decoded)) void {
     for (list.items) |*d| d.deinit(gpa);
+    list.deinit(gpa);
+}
+
+/// Pinna `static_rgba` e `mips` prima di rilasciare `shared.mutex` (es. upload
+/// texture GPU fuori lock). Con `shared.mutex`.
+pub fn pinStaticLocked(state: *GuiAppState) void {
+    state.shared.static_pin_count += 1;
+}
+
+/// Libera `buf` (`static_rgba` sostituito) oppure lo parcheggia in `static_retired`
+/// se un lettore fuori lock tiene un pin attivo. Con `shared.mutex`.
+pub fn retireOrFreeStaticRgbaLocked(state: *GuiAppState, buf: []align(4) u8) void {
+    if (buf.len == 0) return;
+    if (state.shared.static_pin_count > 0) {
+        state.shared.static_retired.append(state.gpa, .{ .rgba = buf }) catch {};
+    } else {
+        state.gpa.free(buf);
+    }
+}
+
+/// Rilascia `shared.mips` oppure lo parcheggia in `static_retired` se un lettore
+/// fuori lock tiene un pin attivo. Con `shared.mutex`.
+pub fn retireOrReleaseMipsLocked(state: *GuiAppState) void {
+    if (state.shared.mips.n <= 1) {
+        state.shared.mips.release(state.gpa);
+        return;
+    }
+    if (state.shared.static_pin_count > 0) {
+        state.shared.static_retired.append(state.gpa, .{ .mips = state.shared.mips }) catch {};
+        state.shared.mips = .{};
+    } else {
+        state.shared.mips.release(state.gpa);
+    }
+}
+
+/// Rilascia un pin su `static_rgba`/`mips`; se scende a 0 trasferisce i buffer
+/// ritirati da liberare FUORI da `shared.mutex` con `freeRetiredStatic`.
+pub fn unpinStaticTakeRetiredLocked(state: *GuiAppState) std.ArrayList(RetiredStatic) {
+    std.debug.assert(state.shared.static_pin_count > 0);
+    state.shared.static_pin_count -= 1;
+    if (state.shared.static_pin_count == 0 and state.shared.static_retired.items.len > 0) {
+        const taken = state.shared.static_retired;
+        state.shared.static_retired = .empty;
+        return taken;
+    }
+    return .empty;
+}
+
+/// Libera i buffer `static_rgba` e `MipChain` ritirati FUORI da `shared.mutex`.
+pub fn freeRetiredStatic(gpa: std.mem.Allocator, list: *std.ArrayList(RetiredStatic)) void {
+    for (list.items) |*item| {
+        if (item.rgba.len > 0) gpa.free(item.rgba);
+        item.mips.deinit(gpa);
+    }
     list.deinit(gpa);
 }
 

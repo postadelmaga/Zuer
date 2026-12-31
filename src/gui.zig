@@ -411,7 +411,10 @@ pub fn main(init: std.process.Init) !void {
     // Renderer Vulkan Offscreen (nessuna estensione swapchain WSI richiesta): init
     // LAZY alla prima mesh/voxel/testo-GPU (`ensureRendererLocked`) — instance,
     // device e pipeline non pesano più sull'avvio di testo/immagini CPU.
-    defer if (native and gui_state.renderer_ready) gui_state.renderer.deinit();
+    defer if (native and gui_state.renderer_ready) {
+        if (gui_state.image_gpu.ready) gui_state.image_gpu.deinit(&gui_state.renderer);
+        gui_state.renderer.deinit();
+    };
 
     defer gpa.free(gui_state.shared.static_rgba);
     defer gui_state.shared.mips.deinit(gpa);
