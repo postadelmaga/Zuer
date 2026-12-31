@@ -7,9 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const gpu = @import("gpu_renderer.zig");
-const image_gpu_mod = @import("image_gpu.zig");
-const vk = @import("renderer/vk.zig");
-const vk_loader = @import("renderer/vk_loader.zig");
+const render_image_gpu = @import("render_image_gpu.zig");
 const decoder_mod = @import("decoder.zig");
 const scheduler = @import("scheduler.zig");
 const text_render = @import("text_render.zig");
@@ -476,7 +474,7 @@ fn labelAlpha(idle_s: f32) f32 {
 /// Rettangolo (in pixel del buffer `W×H`, con 2 px di margine per AA) occupato
 /// dall'etichetta nome file, dall'eventuale badge «incompleto» e dal pulsante di
 /// stampa. Usato per il solo dirty-rect durante la dissolvenza dell'etichetta.
-fn filenameLabelRect(W: u32, H: u32, raster: *glyph.Raster, name: []const u8, has_print_btn: bool, truncated_badge: bool) ?zrame.Rect {
+pub fn filenameLabelRect(W: u32, H: u32, raster: *glyph.Raster, name: []const u8, has_print_btn: bool, truncated_badge: bool) ?zrame.Rect {
     if (name.len == 0 or W == 0 or H == 0) return null;
     var view = std.unicode.Utf8View.init(name) catch return null;
     const cell = raster.advance;
@@ -526,7 +524,7 @@ fn filenameLabelRect(W: u32, H: u32, raster: *glyph.Raster, name: []const u8, ha
 
 /// Azzera un rettangolo del framebuffer RGBA (per il solo dirty-rect sul piano
 /// dmabuf trasparente durante la dissolvenza dell'etichetta).
-fn clearRectRgba(buf: []u8, W: u32, r: zrame.Rect) void {
+pub fn clearRectRgba(buf: []u8, W: u32, r: zrame.Rect) void {
     const stride: usize = @as(usize, W) * 4;
     const span: usize = @as(usize, r.w) * 4;
     var y: usize = r.y;
@@ -576,7 +574,7 @@ fn drawMonoLabelText(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, txt: []co
 /// `clickable`: file reale su disco → clic sull'etichetta apre la cartella
 /// («Mostra nella cartella»); `truncated_badge`: mostra un badge discreto
 /// «incompleto» in colore `warn` subito a sinistra del nome file (#89).
-fn drawFilenameLabel(
+pub fn drawFilenameLabel(
     buf: []u8,
     W: u32,
     H: u32,
@@ -733,99 +731,11 @@ fn recomputeMdHoverLocked(state: *GuiAppState, W: u32, H: u32) bool {
 /// o sottotitoli; altrove in basso a sinistra (sopra le linguette dei workbook).
 /// Con `shared.mutex` acquisito.
 fn drawLinkPillLocked(state: *GuiAppState, buf: []u8, W: u32, H: u32, small: *glyph.Raster, in_video: bool) ?zrame.Rect {
-    gui_state_mod.pdf_hud_rect.clear();
-    if (W < 120 or H < 60) return null;
-    const sh = &state.shared;
-    const on_media = in_video or !sh.is_text;
-    // Sopra video/foto/PDF/3D la pillola resta chiara su velo scuro in entrambi i temi.
-    const th = if (on_media) &ui_theme.dark else state.uiTheme();
-    var disp_buf: [512]u8 = undefined;
-    var msg_txt: []const u8 = "";
-    var fg_rgb = th.fg;
-    var alpha: f32 = 1.0;
-    var is_pdf_clickable = false;
-    var is_jump_input = false;
-    var caret_after_prefix: ?[]const u8 = null;
-
-    if (sh.page_jump_open and sh.decoded == .image and sh.decoded.image.total_pages > 1 and gui_state_mod.isPdfPath(sh.current_file_path)) {
-        const digits = sh.page_jump_buf[0..sh.page_jump_len];
-        msg_txt = hud_mod.formatPdfJump(&disp_buf, digits, sh.decoded.image.total_pages);
-        // Caret subito dopo `"Pag. " ++ digits`
-        caret_after_prefix = disp_buf[0 .. "Pag. ".len + digits.len];
-        is_pdf_clickable = true;
-        is_jump_input = true;
-        alpha = 1.0;
-    } else if (sh.hud_kind == .status and sh.link_msg_s > 0) {
-        if (sh.link_msg) |m| {
-            msg_txt = md_link.sanitizeDisplayUrl(&disp_buf, m);
-            fg_rgb = if (sh.link_msg_warn) th.warn else th.fg;
-            alpha = hud_mod.fadeAlpha(sh.link_msg_s);
-        }
-    } else if (sh.hud_kind == .pdf_page and sh.link_msg_s > 0 and
-        sh.decoded == .image and sh.decoded.image.total_pages > 1 and gui_state_mod.isPdfPath(sh.current_file_path))
-    {
-        const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(sh.current_file_path).pageNumber());
-        msg_txt = hud_mod.formatPdfPage(&disp_buf, cur_page, sh.decoded.image.total_pages);
-        alpha = hud_mod.fadeAlpha(sh.link_msg_s);
-        is_pdf_clickable = alpha > 0.05;
-    } else if (sh.trunc_hover and sh.truncation_reason.len > 0) {
-        msg_txt = md_link.sanitizeDisplayUrl(&disp_buf, sh.truncation_reason);
-        fg_rgb = th.warn;
-    }
-    if (msg_txt.len == 0) {
-        const hover = sh.md_hover_link orelse return null;
-        const doc = if (sh.text_doc) |*d| d else return null;
-        const mdv = if (doc.md) |*m| m else return null;
-        if (hover >= mdv.doc.links.len) return null;
-        msg_txt = md_link.sanitizeDisplayUrl(&disp_buf, mdv.doc.links[hover].url);
-    }
-    if (msg_txt.len == 0 or alpha <= 0.01) return null;
-
-    const margin: i32 = 10;
-    const pad_x: i32 = 10;
-    const pad_y: i32 = 5;
-    const lh = overlay_ui.Fonts.lineH(small);
-    const pill_h = lh + pad_y * 2;
-    const max_pill_w = @min(@as(i32, @intCast(W)) - margin * 2, 680);
-    if (max_pill_w <= pad_x * 2 + 12) return null;
-    const max_text_w = max_pill_w - pad_x * 2;
-    const tw = @min(overlay_ui.measure(small, .regular, msg_txt), max_text_w);
-    const pill_w = @min(max_pill_w, tw + pad_x * 2 + (if (is_jump_input) @as(i32, 4) else 0));
-    const px: i32 = if (in_video) 12 else margin;
-    const tab_h: i32 = if (!in_video and sh.is_text and sh.tab_bar.count > 0) @intCast(sh.tab_bar.h) else 0;
-    const py: i32 = if (in_video) 12 else @as(i32, @intCast(H)) - margin - pill_h - tab_h;
-    if (py < 0) return null;
-
-    if (is_pdf_clickable) {
-        gui_state_mod.pdf_hud_rect.store(px, py, pill_w, pill_h);
-    }
-
-    const u32px: [*]u32 = @ptrCast(@alignCast(buf.ptr));
-    var canvas = paint.Canvas.initRgba8(u32px[0 .. @as(usize, W) * H], W, H);
-    const hi_border = is_jump_input or (is_pdf_clickable and sh.pdf_hud_hover);
-    const border_base = if (hi_border) th.bar_border_hi else th.bar_border;
-    const bg_base = if (hi_border) th.bar_bg_hi else th.bar_bg;
-    const border_col = zicro.theme.alpha(border_base, border_base.a * alpha);
-    const bg_col = zicro.theme.alpha(bg_base, bg_base.a * alpha);
-    canvas.fillRoundedRect(@floatFromInt(px - 1), @floatFromInt(py - 1), @floatFromInt(pill_w + 2), @floatFromInt(pill_h + 2), 8.0, border_col);
-    canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pill_w), @floatFromInt(pill_h), 7.0, bg_col);
-    const base = py + pad_y + small.ascent;
-    _ = overlay_ui.text(buf, W, H, small, px + pad_x, base, msg_txt, fg_rgb, .{ .max_w = max_text_w, .alpha = alpha });
-    if (caret_after_prefix) |pref| {
-        const cx = px + pad_x + overlay_ui.measure(small, .regular, pref) + 1;
-        canvas.fillRoundedRect(@floatFromInt(cx), @floatFromInt(py + pad_y + 1), 1.5, @floatFromInt(@max(lh - 2, 8)), 0.5, zicro.theme.alpha(th.accent, 0.95));
-    }
-    const wi: i32 = @intCast(W);
-    const hi: i32 = @intCast(H);
-    const rx0: u32 = @intCast(@max(0, px - 2));
-    const ry0: u32 = @intCast(@max(0, py - 2));
-    const rx1: u32 = @intCast(@min(wi, px + pill_w + 2));
-    const ry1: u32 = @intCast(@min(hi, py + pill_h + 2));
-    if (rx1 <= rx0 or ry1 <= ry0) return null;
-    return .{ .x = rx0, .y = ry0, .w = rx1 - rx0, .h = ry1 - ry0 };
+    const spec = render_image_gpu.HudOverlaySpec.captureLocked(state, W, H, in_video);
+    return spec.draw(buf, small);
 }
 
-fn unionRectOpt(a: ?zrame.Rect, b: ?zrame.Rect) ?zrame.Rect {
+pub fn unionRectOpt(a: ?zrame.Rect, b: ?zrame.Rect) ?zrame.Rect {
     if (a == null) return b;
     if (b == null) return a;
     const ra = a.?;
@@ -839,7 +749,7 @@ fn unionRectOpt(a: ?zrame.Rect, b: ?zrame.Rect) ?zrame.Rect {
 
 /// Disegna gli overlay comuni (esploratore file, ricerca YouTube e popup) sopra
 /// il frame `W × H`. Con `shared.mutex` acquisito.
-fn drawOverlaysLocked(
+pub fn drawOverlaysLocked(
     state: *GuiAppState,
     buf: []u8,
     W: u32,
@@ -1064,16 +974,6 @@ const RenderWorker = struct {
         acc: f32 = 0,
     };
 
-    const CleanOverlayBuf = struct {
-        ptr: usize = 0,
-        w: u32 = 0,
-        h: u32 = 0,
-        lbl_key: u64 = 0,
-        hud_key: u64 = 0,
-        lbl_rect: ?zrame.Rect = null,
-        hud_rect: ?zrame.Rect = null,
-    };
-
     win: *zrame.Window,
     state: *GuiAppState,
     composited_rgba: *[]align(4) u8,
@@ -1199,36 +1099,8 @@ const RenderWorker = struct {
     // tempo speso a comporle e consegnarle.
     ovl_tr: VideoOvlTrace = .{},
 
-    // --- Percorso GPU 2D immagini (#81, Linux/Wayland; ZUER_IMAGE_GPU=0 lo spegne) ---
-    img_gpu_mode: enum { off, auto, force } = .off,
-    img_gpu_seen_serial: u32 = 0,
-    img_gpu_open_zoom: f32 = 0,
-    img_gpu_open_pan: [2]f32 = .{ 0, 0 },
-    img_gpu_open_rot: u2 = 0,
-    img_gpu_open_w: u32 = 0,
-    img_gpu_open_h: u32 = 0,
-    img_gpu_active: bool = false,
-    img_gpu_verified: bool = false,
-    img_gpu_base_commits: u32 = 0,
-    img_gpu_parent_clean: bool = false,
-    img_gpu_parent_w: u32 = 0,
-    img_gpu_parent_h: u32 = 0,
-    img_gpu_parent_key: u64 = 0,
-    img_gpu_parent_lbl_key: u64 = 0,
-    img_gpu_parent_hud_key: u64 = 0,
-    img_gpu_parent_lbl_rect: ?zrame.Rect = null,
-    img_gpu_parent_hud_rect: ?zrame.Rect = null,
-    /// Stato per puntatore dei 3 buffer nel giro di `presentRgbaSwap` (`composited_rgba`,
-    /// `staged`, `front`): consente di aggiornare etichetta e pillola HUD con
-    /// `clearRectRgba` + `presentSwap` sul solo dirty-rect, senza mai azzerare né
-    /// copiare i 33 MB a 4K durante zoom e pan.
-    img_gpu_clean_bufs: [3]CleanOverlayBuf = @splat(.{}),
-    img_gpu_clean_next: usize = 0,
-    img_gpu_uploaded_key: image_gpu_mod.TexKey = .{},
-    img_gpu_too_large_serial: u32 = 0,
-    img_gpu_has_tex: bool = false,
-    img_gpu_has_slots: bool = false,
-    img_gpu_last_slots_bytes: u64 = 0,
+    // --- Percorso GPU 2D immagini (#81, modulo `render_image_gpu.zig`) ---
+    img_gpu: render_image_gpu.ImageGpuWorker = .{},
 
     // --- Follow (-f, #82) ---
     // Limite di RAM e ultima sessione agganciata al watcher.
@@ -1253,20 +1125,13 @@ const RenderWorker = struct {
             .test_state_on = getenv("ZUER_TEST_STATE") != null,
             .tr_last_taken = win.framesTaken(),
             .tr_last_video_shown = win.videoFramesShown(),
-            .img_gpu_mode = blk: {
-                if (comptime !native or builtin.os.tag != .linux or builtin.abi == .android) break :blk .off;
-                if (getenv("ZUER_IMAGE_GPU")) |raw| {
-                    const s = std.mem.sliceTo(raw, 0);
-                    if (std.mem.eql(u8, s, "0")) break :blk .off;
-                    if (std.mem.eql(u8, s, "1")) break :blk .force;
-                }
-                break :blk .auto;
-            },
+            .img_gpu = render_image_gpu.ImageGpuWorker.init(getenv("ZUER_TRACE") != null),
             .follow_max_bytes = if (state.follow) decoder_mod.maxFollowSize(state.io, state.gpa) else 0,
         };
     }
 
     fn deinit(self: *RenderWorker) void {
+        self.img_gpu.deinit();
         if (self.sub_raster) |*r| r.deinit();
         if (self.ui_small) |*r| r.deinit();
         if (self.ui_body) |*r| r.deinit();
@@ -1306,32 +1171,6 @@ const RenderWorker = struct {
         debouncing: bool = false,
     };
 
-    const ImageGpuJob = struct {
-        active: bool = false,
-        need_draw: bool = false,
-        need_upload: bool = false,
-        pinned: bool = false,
-        snap: image_gpu_mod.MipSnapshot = .{ .key = .{} },
-        params: image_gpu_mod.RenderParams = .{
-            .win_w = 0,
-            .win_h = 0,
-            .src_w = 0,
-            .src_h = 0,
-            .rotation = 0,
-            .view_zoom = 1,
-            .pan_x = 0,
-            .pan_y = 0,
-            .corner_radius = 0,
-            .glass_r = 0,
-            .glass_g = 0,
-            .glass_b = 0,
-            .glass_a = 1,
-            .sheen = 0,
-        },
-        need_parent_present: bool = false,
-        parent_dirty: ?zrame.Rect = null,
-    };
-
     const FrameState = struct {
         w: u32,
         h: u32,
@@ -1353,7 +1192,7 @@ const RenderWorker = struct {
         follow_sync: FollowSync = .{},
         hires: HiResWork = .{},
         mesh: MeshJob = .{},
-        img_gpu: ImageGpuJob = .{},
+        img_gpu: render_image_gpu.Job = .{},
         want_hide_img_gpu: bool = false,
         want_release_img_tex: bool = false,
     };
@@ -1435,9 +1274,7 @@ const RenderWorker = struct {
         var f = self.beginFrameLocked(cur_w, cur_h, label_alpha, label_ch, now_loading);
         // Se il piano GPU era in attesa della verifica `importVerified`, appena il
         // primo commit è passato serve un giro per svuotare il buffer finestra.
-        if (self.img_gpu_active and !self.img_gpu_verified and self.win.videoFramesShown() != self.img_gpu_base_commits) {
-            self.img_gpu_verified = true;
-            self.img_gpu_parent_clean = false;
+        if (self.img_gpu.checkImportVerified(self.win)) {
             f.need_render = true;
             f.non_label_render = true;
         }
@@ -1449,7 +1286,7 @@ const RenderWorker = struct {
         const opaque_img_now = !state.shared.is_mesh and !state.shared.is_text and
             state.shared.decoded == .image and !state.shared.static_has_alpha and !state.shared.anim_active and
             state.shared.static_w > 0 and state.shared.static_h > 0;
-        if (!opaque_img_now and (self.img_gpu_has_tex or (self.img_gpu_has_slots and !self.img_gpu_active))) {
+        if (self.img_gpu.wantRelease(opaque_img_now)) {
             f.want_release_img_tex = true;
         }
 
@@ -1468,7 +1305,7 @@ const RenderWorker = struct {
             }
 
             if (!f.non_label_render and f.label_ch and self.full_frame_w == cur_w and self.full_frame_h == cur_h and
-                !self.last_mesh_dmabuf and !self.img_gpu_active and !state.shared.fx.isActive() and !state.shared.yt.isActive() and !state.shared.home.isActive() and
+                !self.last_mesh_dmabuf and !self.img_gpu.active and !state.shared.fx.isActive() and !state.shared.yt.isActive() and !state.shared.home.isActive() and
                 !state.shared.search.open and !state.shared.help and !state.shared.info and state.shared.print.phase == .none)
             {
                 if (self.name_raster) |*r| {
@@ -1477,15 +1314,15 @@ const RenderWorker = struct {
             }
 
             if (native and state.shared.is_mesh) {
-                if (self.img_gpu_active) f.want_hide_img_gpu = true;
+                if (self.img_gpu.active) f.want_hide_img_gpu = true;
                 self.sampleMeshLocked(&f);
             } else if (state.shared.is_text) {
-                if (self.img_gpu_active) f.want_hide_img_gpu = true;
+                if (self.img_gpu.active) f.want_hide_img_gpu = true;
                 self.paintTextLocked(cur_w, cur_h);
-            } else if (self.trySampleImageGpuLocked(&f, cur_w, cur_h, label_alpha)) {
+            } else if (self.img_gpu.trySampleLocked(state, self.win, self.composited_rgba, &self.name_raster, &self.ui_body, &self.ui_small, &self.spin_frame, &self.prev_pdf_fs, cur_w, cur_h, label_alpha, f.non_label_render, &f.img_gpu)) {
                 // Gestito dal percorso GPU 2D fuori dal lock.
             } else {
-                if (self.img_gpu_active) f.want_hide_img_gpu = true;
+                if (self.img_gpu.active) f.want_hide_img_gpu = true;
                 self.paintImageLocked(cur_w, cur_h);
             }
 
@@ -1521,22 +1358,35 @@ const RenderWorker = struct {
         }
 
         if (comptime native) {
-            if (f.want_release_img_tex) self.releaseImageGpuTexture();
+            if (f.want_release_img_tex) self.img_gpu.releaseTexture(state, self.win);
             if (f.mesh.active()) self.renderAndComposeMesh(&f);
-            if (f.img_gpu.active) self.renderAndPresentImageGpu(&f);
+            if (f.img_gpu.active) {
+                f.did_gpu_present = self.img_gpu.renderAndPresent(
+                    state,
+                    self.win,
+                    self.composited_rgba,
+                    &f.img_gpu,
+                    f.w,
+                    f.h,
+                    f.label_alpha,
+                    &self.present_pulse,
+                    &self.last_label_alpha,
+                    &self.full_frame_w,
+                    &self.loader_clean_w,
+                    &self.loader_clean_h,
+                    &self.vid_full_w,
+                    &self.vid_full_h,
+                    &self.tr_gpu_ns,
+                    &self.tr_gpu_frames,
+                );
+            }
         }
 
         if (f.did_compose) self.presentFrame(&f);
-        if (f.want_hide_img_gpu and self.img_gpu_active) {
+        if (f.want_hide_img_gpu) {
             // Il fotogramma CPU pieno è già stato consegnato (e preso dal thread
             // finestra): ora si può nascondere il piano dmabuf senza lampi.
-            self.win.hideVideo();
-            self.img_gpu_active = false;
-            self.img_gpu_verified = false;
-            self.img_gpu_parent_clean = false;
-            if (comptime native) {
-                if (f.want_release_img_tex) self.releaseImageGpuTexture();
-            }
+            self.img_gpu.hideAfterCpuPresent(state, self.win, f.want_release_img_tex);
         }
         if (self.trace_on) self.recordAndPrintTrace(&f);
 
@@ -1594,13 +1444,7 @@ const RenderWorker = struct {
             self.full_frame_w = 0;
         }
         self.win.presentRgba(cur_w, cur_h, self.composited_rgba.*);
-        if (self.img_gpu_active) {
-            _ = self.win.waitFrameTaken(50);
-            self.win.hideVideo();
-            self.img_gpu_active = false;
-            self.img_gpu_verified = false;
-            self.img_gpu_parent_clean = false;
-        }
+        self.img_gpu.hideFromOtherBranch(state, self.win, true, true);
         self.spin_frame +%= 1;
         _ = self.pacer_60.tick();
         self.last_tick_ns = std.Io.Clock.awake.now(state.io).nanoseconds;
@@ -1733,18 +1577,7 @@ const RenderWorker = struct {
                 self.presentSwap(pres_w, pres_h, pres_dirty);
             }
         }
-        if (self.img_gpu_active) {
-            if (!gpu_video) {
-                _ = win.waitFrameTaken(50);
-                win.hideVideo();
-            }
-            self.img_gpu_active = false;
-            self.img_gpu_verified = false;
-            self.img_gpu_parent_clean = false;
-        }
-        if (comptime native) {
-            if (self.img_gpu_has_tex or self.img_gpu_has_slots) self.releaseImageGpuTexture();
-        }
+        self.img_gpu.hideFromOtherBranch(state, win, !gpu_video, true);
         if (self.trace_on) {
             if (do_present) {
                 if (pres_dirty != null) self.ovl_tr.band += 1 else self.ovl_tr.full += 1;
@@ -2267,14 +2100,7 @@ const RenderWorker = struct {
         // Catena mip nell'orientamento nativo (nessun rebuild su rotazione o cambio sfondo).
         state.shared.mips.ensure(state.gpa, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.static_serial, state.shared.static_has_alpha);
         if (!state.shared.static_has_alpha and !state.shared.anim_active and state.shared.decoded == .image) {
-            if (self.img_gpu_seen_serial != state.shared.static_serial) {
-                self.img_gpu_seen_serial = state.shared.static_serial;
-                self.img_gpu_open_zoom = vz;
-                self.img_gpu_open_pan = .{ state.shared.pan_x, state.shared.pan_y };
-                self.img_gpu_open_rot = state.shared.rotation;
-                self.img_gpu_open_w = cur_w;
-                self.img_gpu_open_h = cur_h;
-            }
+            self.img_gpu.recordCpuFirstFrame(state.shared.static_serial, vz, state.shared.pan_x, state.shared.pan_y, state.shared.rotation, cur_w, cur_h);
         }
         const pt0: i96 = if (self.trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
         compose.composeFrame(composited_rgba.*, cur_w, cur_h, state.shared.static_rgba, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, &state.shared.mips, state.shared.static_has_alpha, state.shared.alpha_bg);
@@ -2284,490 +2110,6 @@ const RenderWorker = struct {
             const act_idx: ?usize = if (state.shared.search.active_valid) state.shared.search.active else null;
             text_render.drawPdfMatches(composited_rgba.*, cur_w, cur_h, state.shared.static_w, state.shared.static_h, state.shared.rotation, vz, state.shared.pan_x, state.shared.pan_y, cur_page, state.shared.search.results.pdf, act_idx, state.uiTheme());
         }
-    }
-
-    /// Tenta di preparare il frame immagine sul percorso GPU 2D (#81).
-    /// Ritorna false quando deve girare il percorso CPU (primo fotogramma di
-    /// un'immagine nuova, alpha/animazione, overlay pieno, formato non supportato,
-    /// immagine oltre i limiti, o `ZUER_IMAGE_GPU` spento). Con `shared.mutex`.
-    fn trySampleImageGpuLocked(self: *RenderWorker, f: *FrameState, cur_w: u32, cur_h: u32, label_alpha: f32) bool {
-        if (comptime !native or builtin.os.tag != .linux or builtin.abi == .android) return false;
-        if (self.img_gpu_mode == .off) return false;
-        const state = self.state;
-        const sh = &state.shared;
-        if (state.image_gpu_disabled or state.renderer_failed) return false;
-        if (sh.decoded != .image or sh.static_has_alpha or sh.anim_active) return false;
-        if (sh.static_w == 0 or sh.static_h == 0 or sh.static_rgba.len < @as(usize, sh.static_w) * sh.static_h * 4) return false;
-        if (self.img_gpu_too_large_serial == sh.static_serial) return false;
-        // Overlay a pieno schermo: meglio tornare su CPU così il backdrop opaco copre tutto pulito.
-        if (sh.fx.isActive() or sh.yt.isActive() or sh.home.isActive()) return false;
-        if (!self.win.dmabufAvailable() or !self.win.dmabufSupported(vk.DRM_FORMAT_ABGR8888, vk.DRM_FORMAT_MOD_LINEAR)) return false;
-
-        // Calcolo vista identico a `paintImageLocked`.
-        const pdf_fs = self.win.fullscreen and gui_state_mod.isPdfPath(sh.current_file_path);
-        if (pdf_fs and !self.prev_pdf_fs) sh.pan_y = 1e9;
-        self.prev_pdf_fs = pdf_fs;
-        const dims = compose.rotatedDims(sh.static_w, sh.static_h, sh.rotation);
-        const vz = input.viewZoom(sh.zoom, pdf_fs, cur_w, cur_h, dims[0], dims[1]);
-        input.clampImagePan(&sh.pan_x, &sh.pan_y, vz, cur_w, cur_h, dims[0], dims[1]);
-        if (sh.search.open and sh.search.results == .pdf and sh.search.scroll_pending) {
-            search_bar.scrollToActivePdfLocked(state, cur_w, cur_h, vz);
-        }
-
-        // Apertura non più lenta: il primo fotogramma di un'immagine nuova va sempre
-        // in CPU. La GPU parte solo quando l'utente interagisce (zoom/pan/rotazione
-        // o resize) sopra soglia (`min_win_px` / `min_src_px`), oppure se il piano
-        // GPU era già attivo.
-        if (!self.img_gpu_active) {
-            if (self.img_gpu_seen_serial != sh.static_serial) return false;
-            if (self.img_gpu_mode == .auto and !image_gpu_mod.meetsThreshold(cur_w, cur_h, sh.static_w, sh.static_h)) return false;
-            const view_changed = vz != self.img_gpu_open_zoom or
-                sh.pan_x != self.img_gpu_open_pan[0] or sh.pan_y != self.img_gpu_open_pan[1] or
-                sh.rotation != self.img_gpu_open_rot or cur_w != self.img_gpu_open_w or cur_h != self.img_gpu_open_h;
-            if (!view_changed) return false;
-        }
-
-        sh.mips.ensure(state.gpa, sh.static_rgba, sh.static_w, sh.static_h, sh.static_serial, false);
-        const snap = image_gpu_mod.MipSnapshot.fromMipChain(sh.static_rgba, sh.static_w, sh.static_h, sh.static_serial, &sh.mips);
-        if (snap.totalBytes() > image_gpu_mod.max_tex_bytes) {
-            self.img_gpu_too_large_serial = sh.static_serial;
-            return false;
-        }
-
-        const th = state.windowTheme();
-        const need_upload = !self.img_gpu_has_tex or !self.img_gpu_uploaded_key.eql(snap.key);
-        if (need_upload) gui_state_mod.pinStaticLocked(state) catch return false;
-
-        // Mantieni coerenti gli hit-rect atomici anche nei giri in cui il parent
-        // non viene ridipinto (es. transizione `importVerified` o zoom continuo):
-        // se l'HUD PDF cliccabile non è più attivo, azzera subito `pdf_hud_rect`.
-        const pdf_hud_clickable = (sh.page_jump_open or (sh.hud_kind == .pdf_page and hud_mod.fadeAlpha(sh.link_msg_s) > 0.05)) and
-            sh.decoded == .image and sh.decoded.image.total_pages > 1 and gui_state_mod.isPdfPath(sh.current_file_path);
-        if (!pdf_hud_clickable) gui_state_mod.pdf_hud_rect.clear();
-        if (sh.search.open or sh.help or sh.info or sh.print.phase != .none) {
-            print_mod.button.store(0, .monotonic);
-            gui_state_mod.label_rect.store(0, .monotonic);
-            gui_state_mod.trunc_badge_rect.clear();
-        }
-
-        // Calcola se il buffer finestra (etichetta/HUD/match PDF/popup) deve cambiare.
-        const has_pdf_matches = sh.search.open and sh.search.results == .pdf and sh.search.results.pdf.matches.len > 0;
-        const lbl_key = computeLabelOverlayKeyLocked(state, cur_w, cur_h, label_alpha);
-        const hud_key = computeHudOverlayKeyLocked(state, cur_w, cur_h);
-        const pkey = computeParentOverlayKeyLocked(state, cur_w, cur_h, label_alpha, has_pdf_matches, vz);
-        const size_same = self.img_gpu_parent_w == cur_w and self.img_gpu_parent_h == cur_h;
-        const parent_dirty_needed = !self.img_gpu_parent_clean or !size_same or self.img_gpu_parent_key != pkey;
-
-        var need_parent_present = false;
-        var parent_dirty: ?zrame.Rect = null;
-        if (self.img_gpu_verified and parent_dirty_needed) {
-            const simple_overlays = !has_pdf_matches and !sh.search.open and !sh.help and !sh.info and sh.print.phase == .none;
-            if (simple_overlays) {
-                const buf_ptr = @intFromPtr(self.composited_rgba.ptr);
-                const cidx = self.findCleanOverlayBuf(buf_ptr, cur_w, cur_h);
-                const clickable = sh.source == .file and sh.current_file_path.len > 0;
-                const print_hover: ?bool = if (print_mod.printable(state)) sh.print.hover else null;
-                const lname = gui_state_mod.labelName(state);
-                const trunc = sh.truncation_reason.len > 0;
-                const new_lbl_rect: ?zrame.Rect = if (label_alpha > 0.01) (if (self.name_raster) |*r| filenameLabelRect(cur_w, cur_h, r, lname, print_hover != null, trunc) else null) else null;
-
-                if (cidx) |ci| {
-                    // Buffer già trasparente a questa taglia: aggiorna SOLO i
-                    // rettangolini cambiati in QUESTO buffer (pochi KB, zero memset 33 MB).
-                    const cb = &self.img_gpu_clean_bufs[ci];
-                    if (cb.lbl_key != lbl_key) {
-                        if (cb.lbl_rect) |r| clearRectRgba(self.composited_rgba.*, cur_w, r);
-                        if (self.name_raster) |*r| {
-                            drawFilenameLabel(self.composited_rgba.*, cur_w, cur_h, r, lname, label_alpha, print_hover, clickable, sh.label_hover, trunc, sh.trunc_hover, state.uiTheme(), true);
-                        }
-                        cb.lbl_rect = new_lbl_rect;
-                        cb.lbl_key = lbl_key;
-                    }
-                    var drawn_hud: ?zrame.Rect = cb.hud_rect;
-                    if (cb.hud_key != hud_key) {
-                        if (cb.hud_rect) |r| clearRectRgba(self.composited_rgba.*, cur_w, r);
-                        drawn_hud = if (self.ui_small) |*sm| drawLinkPillLocked(state, self.composited_rgba.*, cur_w, cur_h, sm, false) else null;
-                        cb.hud_rect = drawn_hud;
-                        cb.hud_key = hud_key;
-                    }
-                    var scr_dirty: ?zrame.Rect = null;
-                    if (!self.img_gpu_parent_clean or !size_same) {
-                        scr_dirty = null;
-                    } else {
-                        if (self.img_gpu_parent_lbl_key != lbl_key) {
-                            scr_dirty = unionRectOpt(scr_dirty, unionRectOpt(self.img_gpu_parent_lbl_rect, new_lbl_rect));
-                        }
-                        if (self.img_gpu_parent_hud_key != hud_key) {
-                            scr_dirty = unionRectOpt(scr_dirty, unionRectOpt(self.img_gpu_parent_hud_rect, drawn_hud));
-                        }
-                    }
-                    parent_dirty = scr_dirty;
-                    self.img_gpu_parent_lbl_rect = new_lbl_rect;
-                    self.img_gpu_parent_hud_rect = drawn_hud;
-                    need_parent_present = true;
-                } else {
-                    // Prima volta che QUESTO buffer (uno dei 3 dello swap) gira a W×H:
-                    // azzera una volta sola e registralo in `img_gpu_clean_bufs`.
-                    @memset(self.composited_rgba.*[0 .. @as(usize, cur_w) * cur_h * 4], 0);
-                    if (self.name_raster) |*r| {
-                        drawFilenameLabel(self.composited_rgba.*, cur_w, cur_h, r, lname, label_alpha, print_hover, clickable, sh.label_hover, trunc, sh.trunc_hover, state.uiTheme(), true);
-                    }
-                    const drawn_hud = if (self.ui_small) |*sm| drawLinkPillLocked(state, self.composited_rgba.*, cur_w, cur_h, sm, false) else null;
-                    const slot = self.img_gpu_clean_next % self.img_gpu_clean_bufs.len;
-                    self.img_gpu_clean_next +%= 1;
-                    self.img_gpu_clean_bufs[slot] = .{
-                        .ptr = buf_ptr,
-                        .w = cur_w,
-                        .h = cur_h,
-                        .lbl_key = lbl_key,
-                        .hud_key = hud_key,
-                        .lbl_rect = new_lbl_rect,
-                        .hud_rect = drawn_hud,
-                    };
-                    if (self.img_gpu_parent_clean and size_same) {
-                        var scr_dirty: ?zrame.Rect = null;
-                        if (self.img_gpu_parent_lbl_key != lbl_key) {
-                            scr_dirty = unionRectOpt(scr_dirty, unionRectOpt(self.img_gpu_parent_lbl_rect, new_lbl_rect));
-                        }
-                        if (self.img_gpu_parent_hud_key != hud_key) {
-                            scr_dirty = unionRectOpt(scr_dirty, unionRectOpt(self.img_gpu_parent_hud_rect, drawn_hud));
-                        }
-                        parent_dirty = scr_dirty;
-                    } else {
-                        parent_dirty = null;
-                    }
-                    self.img_gpu_parent_lbl_rect = new_lbl_rect;
-                    self.img_gpu_parent_hud_rect = drawn_hud;
-                    need_parent_present = true;
-                }
-            } else {
-                // Popup, barra ricerca o match PDF: ridisegna l'overlay intero e
-                // invalida i buffer puliti per quando l'overlay si chiuderà.
-                self.invalidateImgGpuCleanBufs();
-                @memset(self.composited_rgba.*[0 .. @as(usize, cur_w) * cur_h * 4], 0);
-                if (has_pdf_matches) {
-                    const cur_page: u32 = @intCast(decoder_mod.DocTarget.parse(sh.current_file_path).pageNumber());
-                    const act_idx: ?usize = if (sh.search.active_valid) sh.search.active else null;
-                    text_render.drawPdfMatches(self.composited_rgba.*, cur_w, cur_h, sh.static_w, sh.static_h, sh.rotation, vz, sh.pan_x, sh.pan_y, cur_page, sh.search.results.pdf, act_idx, state.uiTheme());
-                }
-                self.drawCpuLabelAndOverlaysLocked(cur_w, cur_h, label_alpha);
-                self.img_gpu_parent_lbl_rect = null;
-                self.img_gpu_parent_hud_rect = null;
-                need_parent_present = true;
-            }
-            self.img_gpu_parent_clean = true;
-            self.img_gpu_parent_w = cur_w;
-            self.img_gpu_parent_h = cur_h;
-            self.img_gpu_parent_key = pkey;
-            self.img_gpu_parent_lbl_key = lbl_key;
-            self.img_gpu_parent_hud_key = hud_key;
-        }
-
-        // Durante la pura dissolvenza dell'etichetta a piano già attivo non serve
-        // ri-renderizzare la GPU: aggiorniamo solo il dirty-rect dell'etichetta.
-        const need_draw = f.non_label_render or !self.img_gpu_active or !self.img_gpu_verified;
-        f.img_gpu = .{
-            .active = true,
-            .need_draw = need_draw,
-            .need_upload = need_upload,
-            .pinned = need_upload,
-            .snap = snap,
-            .params = .{
-                .win_w = cur_w,
-                .win_h = cur_h,
-                .src_w = sh.static_w,
-                .src_h = sh.static_h,
-                .rotation = sh.rotation,
-                .view_zoom = vz,
-                .pan_x = sh.pan_x,
-                .pan_y = sh.pan_y,
-                .corner_radius = self.win.contentCornerPx(),
-                .glass_r = th.glass_tint.r,
-                .glass_g = th.glass_tint.g,
-                .glass_b = th.glass_tint.b,
-                .glass_a = th.glass_tint.a,
-                .sheen = th.glass_sheen,
-            },
-            .need_parent_present = need_parent_present,
-            .parent_dirty = parent_dirty,
-        };
-        return true;
-    }
-
-    fn findCleanOverlayBuf(self: *const RenderWorker, ptr: usize, w: u32, h: u32) ?usize {
-        for (self.img_gpu_clean_bufs, 0..) |cb, i| {
-            if (cb.ptr == ptr and cb.w == w and cb.h == h) return i;
-        }
-        return null;
-    }
-
-    fn invalidateImgGpuCleanBufs(self: *RenderWorker) void {
-        self.img_gpu_clean_bufs = @splat(.{});
-    }
-
-    fn computeLabelOverlayKeyLocked(state: *GuiAppState, w: u32, h: u32, label_alpha: f32) u64 {
-        const sh = &state.shared;
-        var hasher = std.hash.Wyhash.init(0x81_2d_10);
-        hasher.update(std.mem.asBytes(&w));
-        hasher.update(std.mem.asBytes(&h));
-        const la_q: u16 = @intFromFloat(@round(label_alpha * 500.0));
-        hasher.update(std.mem.asBytes(&la_q));
-        hasher.update(gui_state_mod.labelName(state));
-        const flags: u32 =
-            (@as(u32, @intFromBool(sh.label_hover)) << 0) |
-            (@as(u32, @intFromBool(sh.trunc_hover)) << 1) |
-            (@as(u32, @intFromBool(sh.truncation_reason.len > 0)) << 2) |
-            (@as(u32, @intFromBool(sh.print.hover)) << 3) |
-            (@as(u32, @intFromBool(print_mod.printable(state))) << 4) |
-            (@as(u32, @backingInt(state.themeMode())) << 5);
-        hasher.update(std.mem.asBytes(&flags));
-        return hasher.final();
-    }
-
-    fn computeHudOverlayKeyLocked(state: *const GuiAppState, w: u32, h: u32) u64 {
-        const sh = &state.shared;
-        var hasher = std.hash.Wyhash.init(0x81_2d_20);
-        hasher.update(std.mem.asBytes(&w));
-        hasher.update(std.mem.asBytes(&h));
-        const flags: u32 =
-            (@as(u32, @intFromBool(sh.page_jump_open)) << 0) |
-            (@as(u32, @intFromBool(sh.pdf_hud_hover)) << 1) |
-            (@as(u32, @intFromBool(sh.trunc_hover)) << 2) |
-            (@as(u32, @backingInt(sh.hud_kind)) << 3);
-        hasher.update(std.mem.asBytes(&flags));
-        if (sh.hud_kind != .none) {
-            const ha_q: u16 = @intFromFloat(@round(hud_mod.fadeAlpha(sh.link_msg_s) * 500.0));
-            hasher.update(std.mem.asBytes(&ha_q));
-            if (sh.link_msg) |m| hasher.update(m);
-        }
-        if (sh.page_jump_open) hasher.update(sh.page_jump_buf[0..sh.page_jump_len]);
-        return hasher.final();
-    }
-
-    fn computeParentOverlayKeyLocked(state: *const GuiAppState, w: u32, h: u32, label_alpha: f32, has_pdf_matches: bool, vz: f32) u64 {
-        const sh = &state.shared;
-        var hasher = std.hash.Wyhash.init(0x81_2d_01);
-        hasher.update(std.mem.asBytes(&w));
-        hasher.update(std.mem.asBytes(&h));
-        const la_q: u16 = @intFromFloat(@round(label_alpha * 500.0));
-        hasher.update(std.mem.asBytes(&la_q));
-        hasher.update(gui_state_mod.labelName(state));
-        const flags: u32 =
-            (@as(u32, @intFromBool(sh.label_hover)) << 0) |
-            (@as(u32, @intFromBool(sh.trunc_hover)) << 1) |
-            (@as(u32, @intFromBool(sh.truncation_reason.len > 0)) << 2) |
-            (@as(u32, @intFromBool(sh.print.hover)) << 3) |
-            (@as(u32, @intFromBool(sh.help)) << 4) |
-            (@as(u32, @intFromBool(sh.info)) << 5) |
-            (@as(u32, @intFromBool(sh.search.open)) << 6) |
-            (@as(u32, @intFromBool(sh.page_jump_open)) << 7) |
-            (@as(u32, @intFromBool(sh.pdf_hud_hover)) << 8) |
-            (@as(u32, @backingInt(sh.print.phase)) << 9) |
-            (@as(u32, @backingInt(sh.hud_kind)) << 13) |
-            (@as(u32, @backingInt(state.themeMode())) << 16);
-        hasher.update(std.mem.asBytes(&flags));
-        if (sh.hud_kind != .none) {
-            const ha_q: u16 = @intFromFloat(@round(hud_mod.fadeAlpha(sh.link_msg_s) * 500.0));
-            hasher.update(std.mem.asBytes(&ha_q));
-            if (sh.link_msg) |m| hasher.update(m);
-        }
-        if (sh.page_jump_open) hasher.update(sh.page_jump_buf[0..sh.page_jump_len]);
-        if (sh.search.open) {
-            const qtxt = sh.search.query.text();
-            const qlen = qtxt.len;
-            hasher.update(std.mem.asBytes(&qlen));
-            hasher.update(qtxt);
-            const rlen = sh.search.results.len();
-            hasher.update(std.mem.asBytes(&rlen));
-            hasher.update(std.mem.asBytes(&sh.search.active));
-        }
-        if (has_pdf_matches) {
-            hasher.update(std.mem.asBytes(&vz));
-            hasher.update(std.mem.asBytes(&sh.pan_x));
-            hasher.update(std.mem.asBytes(&sh.pan_y));
-            hasher.update(std.mem.asBytes(&sh.rotation));
-        }
-        return hasher.final();
-    }
-
-    /// Libera la texture sorgente e gli slot dmabuf già rilasciati dal compositor
-    /// quando si lascia l'immagine. Fuori da `shared.mutex`.
-    fn releaseImageGpuTexture(self: *RenderWorker) void {
-        const state = self.state;
-        var slots_live = false;
-        state.renderer_mutex.lockUncancelable(state.io);
-        if (state.renderer_ready and state.image_gpu.ready) {
-            state.image_gpu.releaseTexture(&state.renderer);
-            if (!self.img_gpu_active) {
-                _ = state.image_gpu.releaseFreeSlots(&state.renderer, self.win);
-            }
-            slots_live = state.image_gpu.hasLiveSlots();
-            if (!slots_live) self.img_gpu_last_slots_bytes = 0;
-        }
-        state.renderer_mutex.unlock(state.io);
-        self.img_gpu_has_tex = false;
-        self.img_gpu_has_slots = slots_live;
-        self.img_gpu_uploaded_key = .{};
-    }
-
-    /// Esegue init pigra, upload texture, render GPU su slot libero 1..3 e
-    /// `presentDmabuf*` FUORI da `shared.mutex`. Su errore ripiega silenziosamente
-    /// sulla CPU senza spegnere il 3D.
-    fn renderAndPresentImageGpu(self: *RenderWorker, f: *FrameState) void {
-        const state = self.state;
-        const win = self.win;
-        const job = &f.img_gpu;
-
-        var retired_static: std.ArrayList(gui_state_mod.RetiredStatic) = .empty;
-        defer {
-            if (job.pinned) {
-                state.shared.mutex.lockUncancelable(state.io);
-                retired_static = gui_state_mod.unpinStaticTakeRetiredLocked(state);
-                state.shared.mutex.unlock(state.io);
-                if (retired_static.items.len > 0) gui_state_mod.freeRetiredStatic(state.gpa, &retired_static);
-            }
-        }
-
-        var fallback_cpu = false;
-        var res_ready: ?@FieldType(image_gpu_mod.RenderResult, "ready") = null;
-
-        state.renderer_mutex.lockUncancelable(state.io);
-        gpu_blk: {
-            if (!state.renderer_ready) {
-                const init_t0 = std.Io.Clock.awake.now(state.io).nanoseconds;
-                if (!gui_state_mod.ensureRendererLocked(state)) {
-                    state.image_gpu_disabled = true;
-                    fallback_cpu = true;
-                    break :gpu_blk;
-                }
-                if (self.trace_on) {
-                    const ms = @as(f64, @floatFromInt(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - init_t0))) / 1e6;
-                    std.debug.print("[img-gpu] vulkan_init_ms={d:.2}\n", .{ms});
-                }
-            }
-            if (!state.renderer.dmabuf_capable) {
-                state.image_gpu_disabled = true;
-                fallback_cpu = true;
-                break :gpu_blk;
-            }
-            if (!state.image_gpu.ready) {
-                const pipe_t0 = std.Io.Clock.awake.now(state.io).nanoseconds;
-                state.image_gpu = image_gpu_mod.ImageGpu.init(&state.renderer) catch |e| {
-                    if (self.trace_on) std.debug.print("[img-gpu] init fallita: {s}\n", .{@errorName(e)});
-                    state.image_gpu_disabled = true;
-                    fallback_cpu = true;
-                    break :gpu_blk;
-                };
-                if (self.trace_on) {
-                    const ms = @as(f64, @floatFromInt(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pipe_t0))) / 1e6;
-                    std.debug.print("[img-gpu] pipeline_init_ms={d:.2}\n", .{ms});
-                }
-            }
-            if (job.need_upload or !state.image_gpu.hasTexture(job.snap.key)) {
-                state.image_gpu.uploadTexture(state.io, &state.renderer, &job.snap) catch |e| {
-                    if (e == error.TooLarge) {
-                        self.img_gpu_too_large_serial = job.snap.key.serial;
-                    } else if (e == error.VulkanDeviceLost) {
-                        gui_state_mod.imageGpuLostLocked(state);
-                        self.img_gpu_has_tex = false;
-                        self.img_gpu_uploaded_key = .{};
-                    } else {
-                        state.image_gpu_disabled = true;
-                    }
-                    if (self.trace_on) std.debug.print("[img-gpu] upload fallito: {s}\n", .{@errorName(e)});
-                    fallback_cpu = true;
-                    break :gpu_blk;
-                };
-                self.img_gpu_has_tex = true;
-                self.img_gpu_uploaded_key = job.snap.key;
-                if (self.trace_on) {
-                    const up_ms = @as(f64, @floatFromInt(state.image_gpu.last_upload_ns)) / 1e6;
-                    const tex_mb = @as(f64, @floatFromInt(state.image_gpu.tex_alloc_bytes)) / (1024.0 * 1024.0);
-                    const slots_mb = @as(f64, @floatFromInt(state.image_gpu.slotsAllocBytes())) / (1024.0 * 1024.0);
-                    std.debug.print("[img-gpu] upload_ms={d:.2} size={d}x{d} mips={d} tex_mb={d:.2} slots_mb={d:.2}\n", .{ up_ms, job.snap.key.w, job.snap.key.h, state.image_gpu.tex_mip_n, tex_mb, slots_mb });
-                }
-            }
-            if (job.need_draw) {
-                const rr = state.image_gpu.render(state.io, &state.renderer, win, job.params) catch |e| {
-                    if (e == error.VulkanDeviceLost) {
-                        gui_state_mod.imageGpuLostLocked(state);
-                        self.img_gpu_has_tex = false;
-                        self.img_gpu_uploaded_key = .{};
-                    } else {
-                        state.image_gpu_disabled = true;
-                    }
-                    if (self.trace_on) std.debug.print("[img-gpu] render fallito: {s}\n", .{@errorName(e)});
-                    fallback_cpu = true;
-                    break :gpu_blk;
-                };
-                switch (rr) {
-                    .busy => {},
-                    .ready => |rd| {
-                        res_ready = rd;
-                        self.img_gpu_has_slots = true;
-                        if (self.trace_on) {
-                            const sb = state.image_gpu.slotsAllocBytes();
-                            if (sb != self.img_gpu_last_slots_bytes) {
-                                self.img_gpu_last_slots_bytes = sb;
-                                std.debug.print("[img-gpu] slots_mb={d:.2} tex_mb={d:.2} out={d}x{d}\n", .{
-                                    @as(f64, @floatFromInt(sb)) / (1024.0 * 1024.0),
-                                    @as(f64, @floatFromInt(state.image_gpu.tex_alloc_bytes)) / (1024.0 * 1024.0),
-                                    rd.width,
-                                    rd.height,
-                                });
-                            }
-                        }
-                    },
-                }
-            }
-        }
-        state.renderer_mutex.unlock(state.io);
-
-        if (fallback_cpu) {
-            state.shared.mutex.lockUncancelable(state.io);
-            state.shared.file_changed = true;
-            state.shared.mutex.unlock(state.io);
-            return;
-        }
-
-        if (res_ready) |rd| {
-            const first_present = !self.img_gpu_active;
-            if (first_present) {
-                self.img_gpu_base_commits = win.videoFramesShown();
-            }
-            const ok = !vk_loader.testFailure("img_import") and
-                win.presentDmabuf(rd.slot, rd.fd, rd.width, rd.height, rd.stride, rd.fourcc, rd.modifier);
-            if (!ok) {
-                state.renderer_mutex.lockUncancelable(state.io);
-                state.image_gpu_disabled = true;
-                state.renderer_mutex.unlock(state.io);
-                state.shared.mutex.lockUncancelable(state.io);
-                state.shared.file_changed = true;
-                state.shared.mutex.unlock(state.io);
-                return;
-            }
-            self.img_gpu_active = true;
-            if (first_present) {
-                self.img_gpu_verified = false;
-                self.img_gpu_parent_clean = false;
-                self.present_pulse = @max(self.present_pulse, 4);
-            }
-            f.did_gpu_present = true;
-            if (self.trace_on) {
-                self.tr_gpu_ns += rd.gpu_ns;
-                self.tr_gpu_frames += 1;
-            }
-        }
-
-        // Aggiorna il buffer della finestra SOLO quando etichetta/HUD/overlay/match
-        // PDF sono cambiati (e il piano GPU è già confermato a schermo): scambio
-        // senza copia con dirty-rect sui soli rettangoli cambiati.
-        if (job.need_parent_present) {
-            self.presentSwap(f.w, f.h, job.parent_dirty);
-            self.full_frame_w = 0;
-        }
-        if (self.present_pulse > 0) self.present_pulse -= 1;
-        self.last_label_alpha = f.label_alpha;
     }
 
     /// Disegna l'etichetta nome file e gli overlay comuni sul percorso CPU
@@ -3040,7 +2382,7 @@ const RenderWorker = struct {
     /// `full_frame_w/h`, `present_pulse` e `last_label_alpha`.
     fn presentFrame(self: *RenderWorker, f: *const FrameState) void {
         const state = self.state;
-        self.invalidateImgGpuCleanBufs();
+        self.img_gpu.invalidateCleanBufs();
         const pres_t0: i96 = if (self.trace_on) std.Io.Clock.awake.now(state.io).nanoseconds else 0;
         self.presentSwap(f.w, f.h, f.frame_dirty);
         if (self.trace_on) self.tr_present_ns += @intCast(@max(0, std.Io.Clock.awake.now(state.io).nanoseconds - pres_t0));
@@ -3091,7 +2433,7 @@ const RenderWorker = struct {
         const now_vid = self.win.videoFramesShown();
         const vid_shown = now_vid -% self.tr_last_video_shown;
         self.tr_last_video_shown = now_vid;
-        const shown = if (self.img_gpu_active or self.tr_gpu_frames > 0) vid_shown else mb_shown;
+        const shown = if (self.img_gpu.active or self.tr_gpu_frames > 0) vid_shown else mb_shown;
         const rn: f64 = if (self.tr[1] > 0) @floatFromInt(self.tr[1]) else 1.0;
         const lock_ms = if (self.tr[1] > 0) @as(f64, @floatFromInt(self.tr_lock_ns)) / 1e6 / rn else 0.0;
         const paint_ms = if (self.tr[1] > 0) @as(f64, @floatFromInt(self.tr_paint_ns)) / 1e6 / rn else 0.0;
