@@ -255,9 +255,32 @@ extern fn zuer_img_free(p: ?*anyopaque) void;
 extern fn zuer_webp_decode(data: [*]const u8, len: usize, max_pixels: c_int, out: *?[*]u8, w: *c_int, h: *c_int, ch: *c_int, has_alpha: *c_int) c_int;
 extern fn zuer_svg_rgba(data: [*:0]u8, max_dim: c_int, out: *?[*]u8, w: *c_int, h: *c_int) c_int;
 const wic = if (is_windows) struct {
-    extern fn zuer_wic_rgba(data: [*]const u8, len: usize, max_pixels: c_int, is_heif: c_int, is_tiff: c_int, out: *?[*]u8, w: *c_int, h: *c_int, already_srgb: *c_int) c_int;
+    extern fn zuer_wic_rgba(
+        data: [*]const u8,
+        len: usize,
+        max_pixels: c_int,
+        max_dim: c_int,
+        require_scaled: c_int,
+        is_heif: c_int,
+        is_tiff: c_int,
+        out: *?[*]u8,
+        w: *c_int,
+        h: *c_int,
+        orig_w: *c_int,
+        orig_h: *c_int,
+        already_srgb: *c_int,
+    ) c_int;
 } else struct {};
 const imageio = if (is_macos) @import("image_imageio.zig") else struct {};
+
+/// `ZUER_IMAGE_SCALED=0` disattiva la decodifica già ridotta su macOS e Windows
+/// (forza il percorso storico a piena risoluzione, per confronti di prestazione).
+fn scaledDecodeEnabled() bool {
+    if (getenv("ZUER_IMAGE_SCALED")) |v| {
+        if (std.mem.eql(u8, std.mem.span(v), "0")) return false;
+    }
+    return true;
+}
 
 /// Pixel RGBA da un codec C (malloc): ridimensionati conservando la trasparenza.
 fn finishC(rc: c_int, px: ?[*]u8, w: c_int, h: c_int, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
@@ -329,11 +352,33 @@ fn decodeSystem(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
         var px: ?[*]u8 = null;
         var w: c_int = 0;
         var h: c_int = 0;
+        var orig_w: c_int = 0;
+        var orig_h: c_int = 0;
         var already_srgb: c_int = 0;
         const is_heif: c_int = if (isoBrand(file_bytes) != null) 1 else 0;
         const is_tiff: c_int = if (icc.isTiff(file_bytes)) 1 else 0;
-        const rc = wic.zuer_wic_rgba(file_bytes.ptr, file_bytes.len, @intCast(max_source_pixels), is_heif, is_tiff, &px, &w, &h, &already_srgb);
-        return .{ .img = try finishC(rc, px, w, h, filename, max_dim, allocator), .color_managed = already_srgb != 0 };
+        const wic_max: c_int = if (scaledDecodeEnabled()) @intCast(@min(max_dim, std.math.maxInt(c_int))) else 0;
+        const rc = wic.zuer_wic_rgba(
+            file_bytes.ptr,
+            file_bytes.len,
+            @intCast(max_source_pixels),
+            wic_max,
+            0,
+            is_heif,
+            is_tiff,
+            &px,
+            &w,
+            &h,
+            &orig_w,
+            &orig_h,
+            &already_srgb,
+        );
+        var img = try finishC(rc, px, w, h, filename, max_dim, allocator);
+        if (orig_w > 0 and orig_h > 0) {
+            img.orig_width = @intCast(orig_w);
+            img.orig_height = @intCast(orig_h);
+        }
+        return .{ .img = img, .color_managed = already_srgb != 0 };
     } else if (comptime is_macos) {
         const r = try imageio.decode(allocator, file_bytes, max_dim, max_source_pixels);
         if (r.width <= max_dim and r.height <= max_dim) {
