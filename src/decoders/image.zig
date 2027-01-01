@@ -344,10 +344,17 @@ fn decodeSystem(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
                 .pixels = r.rgba,
                 .name = try allocator.dupe(u8, filename),
                 .has_alpha = r.has_alpha,
+                .orig_width = r.orig_width,
+                .orig_height = r.orig_height,
             }, .color_managed = true };
         }
         defer allocator.free(r.rgba);
-        return .{ .img = try resizeToFit(r.rgba.ptr, 4, r.has_alpha, r.width, r.height, 1, filename, max_dim, allocator), .color_managed = true };
+        var img = try resizeToFit(r.rgba.ptr, 4, r.has_alpha, r.width, r.height, 1, filename, max_dim, allocator);
+        if (r.orig_width > 0 and r.orig_height > 0) {
+            img.orig_width = r.orig_width;
+            img.orig_height = r.orig_height;
+        }
+        return .{ .img = img, .color_managed = true };
     } else return error.UnsupportedImageFormat;
 }
 
