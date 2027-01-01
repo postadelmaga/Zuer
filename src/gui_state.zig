@@ -28,6 +28,7 @@ const home_mod = @import("home.zig");
 const search_bar = @import("search_bar.zig");
 const hud_mod = @import("hud.zig");
 const info_popup = @import("info_popup.zig");
+const update_popup = @import("update_popup.zig");
 const ui_theme = @import("ui_theme.zig");
 const wake_mod = @import("wake.zig");
 const compose = @import("compose.zig");
@@ -223,6 +224,8 @@ pub const GuiAppState = struct {
         info_card: info_popup.Card = .{},
         /// Pannello della stampa (Ctrl+P): conferma, avanzamento, esito.
         print: print_mod.Ui = .{},
+        /// Stato interfaccia dell'aggiornamento automatico (#90).
+        update: update_popup.Ui = .{},
         // Vero mentre il decoder del file iniziale gira su un thread di background:
         // il worker mostra lo spinner di caricamento invece del contenuto.
         loading: bool = false,
@@ -563,6 +566,9 @@ pub const GuiAppState = struct {
     /// callback di input e da `nav.commitInstall` così il primo input dopo una
     /// pausa non aspetta il giro successivo a 20 Hz.
     render_wake: wake_mod.Wake = .{},
+    /// Stato fuori lock dell'aggiornamento automatico (lock istanza, cancel,
+    /// avanzamento download, idoneità piattaforma, #90).
+    update_rt: update_popup.Runtime = .{},
 
     // Stato file (lista della cartella): popolata da `initFileList` prima dello
     // spawn dei thread; `current_file_index` è poi mutato solo dal thread

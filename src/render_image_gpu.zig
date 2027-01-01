@@ -23,6 +23,7 @@ const print_mod = @import("print.zig");
 const overlay_ui = @import("overlay_ui.zig");
 const search_bar = @import("search_bar.zig");
 const hud_mod = @import("hud.zig");
+const update_popup = @import("update_popup.zig");
 const md_link = @import("md_link.zig");
 const decoder_mod = @import("decoder.zig");
 const image_gpu_mod = @import("image_gpu.zig");
@@ -53,6 +54,8 @@ pub const LabelOverlaySpec = struct {
     print_hover: bool = false,
     truncated: bool = false,
     trunc_hover: bool = false,
+    update_badge: bool = false,
+    update_hover: bool = false,
     theme_mode: ui_theme.Mode = .dark,
     on_media: bool = true,
 
@@ -68,6 +71,8 @@ pub const LabelOverlaySpec = struct {
             .print_hover = sh.print.hover,
             .truncated = sh.truncation_reason.len > 0,
             .trunc_hover = sh.trunc_hover,
+            .update_badge = sh.update.hasNotice(),
+            .update_hover = sh.update.pill_hover,
             .theme_mode = state.themeMode(),
             .on_media = !sh.is_text,
         };
@@ -92,13 +97,14 @@ pub const LabelOverlaySpec = struct {
             a.clickable == b.clickable and a.label_hover == b.label_hover and
             a.has_print_btn == b.has_print_btn and a.print_hover == b.print_hover and
             a.truncated == b.truncated and a.trunc_hover == b.trunc_hover and
+            a.update_badge == b.update_badge and a.update_hover == b.update_hover and
             a.theme_mode == b.theme_mode and a.on_media == b.on_media and
             std.mem.eql(u8, a.name(), b.name());
     }
 
     pub fn rect(self: *const LabelOverlaySpec, raster: *glyph.Raster) ?zrame.Rect {
         if (self.alpha() <= 0.01) return null;
-        return render_worker.filenameLabelRect(self.w, self.h, raster, self.name(), self.has_print_btn, self.truncated);
+        return render_worker.filenameLabelRect(self.w, self.h, raster, self.name(), self.has_print_btn, self.truncated, self.update_badge);
     }
 
     pub fn draw(self: *const LabelOverlaySpec, buf: []u8, raster: *glyph.Raster) void {
@@ -114,6 +120,8 @@ pub const LabelOverlaySpec = struct {
             self.label_hover,
             self.truncated,
             self.trunc_hover,
+            self.update_badge,
+            self.update_hover,
             ui_theme.get(self.theme_mode),
             self.on_media,
         );
@@ -902,13 +910,14 @@ pub const ImageGpuWorker = struct {
         const pdf_hud_clickable = (sh.page_jump_open or (sh.hud_kind == .pdf_page and hud_mod.fadeAlpha(sh.link_msg_s) > 0.05)) and
             sh.decoded == .image and sh.decoded.image.total_pages > 1 and gui_state_mod.isPdfPath(sh.current_file_path);
         if (!pdf_hud_clickable) gui_state_mod.pdf_hud_rect.clear();
-        if (sh.search.open or sh.help or sh.info or sh.print.phase != .none) {
+        if (sh.search.open or sh.help or sh.info or sh.update.card_open or sh.print.phase != .none) {
             print_mod.button.store(0, .monotonic);
             gui_state_mod.label_rect.store(0, .monotonic);
             gui_state_mod.trunc_badge_rect.clear();
+            update_popup.pill_rect.clear();
         }
 
-        const simple_overlays = !sh.help and !sh.info and sh.print.phase == .none;
+        const simple_overlays = !sh.help and !sh.info and !sh.update.card_open and sh.print.phase == .none;
         const size_same = self.parent_w == cur_w and self.parent_h == cur_h;
 
         var need_parent_present = false;

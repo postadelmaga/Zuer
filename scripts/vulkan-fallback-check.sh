@@ -13,6 +13,7 @@
 #
 #   scripts/vulkan-fallback-check.sh
 set -uo pipefail
+export ZUER_NO_UPDATE_CHECK=1
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 W=$(mktemp -d); gp=; sp=
 trap '[ -n "$gp" ] && kill -9 $gp 2>/dev/null; [ -n "$sp" ] && kill $sp 2>/dev/null; rm -rf "$W"' EXIT

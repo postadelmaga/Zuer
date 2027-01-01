@@ -22,6 +22,7 @@ const file_explorer = @import("file_explorer.zig");
 const decoder_mod = @import("decoder.zig");
 const gui_state_mod = @import("gui_state.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
+const update_popup = @import("update_popup.zig");
 const zrame = @import("zrame");
 const zicro = @import("zicro");
 const paint = zicro.paint;
@@ -700,13 +701,18 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
         const h = &state.shared.home;
         if (!h.isActive()) return .unhandled;
         const cpx = win.contentPx();
-        const lay = layoutFor(cpx.w, cpx.h, win.scaleFactor(), h.items.len, defs.len, h.err != null);
+        const lay = layoutFor(cpx.w, cpx.h, win.scaleFactor(), h.items.len, defs.len, h.err != null or state.shared.update.hasNotice());
         h.grid_cols = lay.cols;
 
         switch (event.kind) {
             .motion => {
                 state.last_x = event.x;
                 state.last_y = event.y;
+                const upd_hov = state.shared.update.hasNotice() and update_popup.home_rect.hit(event.x, event.y);
+                if (upd_hov != state.shared.update.home_hover) {
+                    state.shared.update.home_hover = upd_hov;
+                    state.shared.file_changed = true;
+                }
                 const m = h.scroll.onMotion(geom(lay), event.x, event.y);
                 if (m.redraw) state.shared.file_changed = true;
                 var new_ha: i8 = -1;
@@ -753,6 +759,11 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
                 } else hit: {
                     const mx = state.last_x;
                     const my = state.last_y;
+                    if (state.shared.update.hasNotice() and update_popup.home_rect.hit(mx, my)) {
+                        state.shared.mutex.unlock(state.io);
+                        update_popup.openCard(state);
+                        return .handled;
+                    }
                     if (h.scroll.onPress(geom(lay), mx, my)) {
                         state.shared.file_changed = true;
                         break :hit;
@@ -783,6 +794,7 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
                 h.scroll.sc.onLeave();
                 h.hover_action = -1;
                 h.hover_remove = -1;
+                state.shared.update.home_hover = false;
                 state.shared.file_changed = true;
                 consumed = false;
             },
@@ -837,10 +849,12 @@ fn extUpper(buf: []u8, name: []const u8) []const u8 {
 
 /// Disegna la schermata iniziale sul frame `W`×`H`. Con `shared.mutex` acquisito.
 pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, fonts: ui.Fonts, spin_phase: f32) void {
+    update_popup.home_rect.clear();
     if (W < 160 or H < 160) return;
     const h = &state.shared.home;
     const defs = actionDefs(has_video);
-    const lay = layoutFor(W, H, scale, h.items.len, defs.len, h.err != null);
+    const has_upd_line = state.shared.update.hasNotice();
+    const lay = layoutFor(W, H, scale, h.items.len, defs.len, h.err != null or has_upd_line);
     const resized = h.last_grid_w != 0 and (h.last_grid_w != W or h.last_grid_cols != lay.cols);
     h.last_grid_w = W;
     h.last_grid_cols = lay.cols;
@@ -908,6 +922,20 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
     if (h.err) |e| {
         const ebase = lay.status_y + @divTrunc(status_h - small_lh, 2) + small.ascent;
         _ = ui.text(buf, W, H, small, lay.xp, ebase, e, th.warn, .{ .max_w = lay.wp });
+    } else if (has_upd_line) {
+        if (state.shared.update.info) |info| {
+            var ubuf: [96]u8 = undefined;
+            const utxt = std.fmt.bufPrint(&ubuf, "Aggiornamento disponibile: Zuer {s} — dettagli", .{info.version()}) catch "Aggiornamento disponibile";
+            const uw = @min(lay.wp, ui.measure(small, .bold, utxt) + 18);
+            const uh: i32 = small_lh + 6;
+            const ux = lay.xp;
+            const uy = lay.status_y + @divTrunc(status_h - uh, 2);
+            const hov = state.shared.update.home_hover;
+            update_popup.home_rect.store(ux, uy, uw, uh);
+            canvas.fillRoundedRect(@floatFromInt(ux), @floatFromInt(uy), @floatFromInt(uw), @floatFromInt(uh), 6.0, if (hov) th.surface_hi else th.surface);
+            canvas.strokeRoundedRect(@floatFromInt(ux), @floatFromInt(uy), @floatFromInt(uw), @floatFromInt(uh), 6.0, 1.0, if (hov) th.accent else th.divider);
+            _ = ui.text(buf, W, H, small, ux + 9, uy + @divTrunc(uh - small_lh, 2) + small.ascent, utxt, th.accent_rgb, .{ .style = .bold, .max_w = uw - 18 });
+        }
     }
 
     // ── Contenuto Recenti ─────────────────────────────────────────────────

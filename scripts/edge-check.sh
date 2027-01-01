@@ -9,6 +9,7 @@
 #
 #   scripts/edge-check.sh
 set -uo pipefail
+export ZUER_NO_UPDATE_CHECK=1
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 Z=$ROOT/zig-out/bin/zuer
 W=$(mktemp -d); gp=; sp=

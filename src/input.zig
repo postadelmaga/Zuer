@@ -30,6 +30,7 @@ const anim_ctrl = @import("anim_ctrl.zig");
 const hud_mod = @import("hud.zig");
 const doc_search = @import("doc_search.zig");
 const print_mod = @import("print.zig");
+const update_popup = @import("update_popup.zig");
 const pitch_shift = @import("pitch_shift.zig");
 const theme_pref = @import("theme_pref.zig");
 const gui_state_mod = @import("gui_state.zig");
@@ -912,6 +913,17 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     }
     // Stampa: Ctrl+P (⌘P) apre la conferma; col pannello aperto Invio/Esc sono suoi.
     if (print_mod.handleKey(app_state, key)) return;
+    // Scheda aggiornamento aperta (#90): Esc la chiude, nessun'altra scorciatoia passa sotto.
+    {
+        app_state.shared.mutex.lockUncancelable(app_state.io);
+        const upd_open = app_state.shared.update.card_open;
+        app_state.shared.mutex.unlock(app_state.io);
+        if (upd_open) {
+            if (key == KEY_ESC) _ = update_popup.handleEsc(app_state);
+            if (ctrl and (key == KEY_Q or key == KEY_W)) win.close();
+            return;
+        }
+    }
     if (ctrl and key == KEY_P) {
         // Sulla schermata iniziale non c'è niente da stampare.
         if (!app_state.shared.home.isActive()) print_mod.request(app_state);
@@ -1366,6 +1378,11 @@ fn pressChrome(app_state: *GuiAppState) bool {
         startRevealCurrentFile(app_state);
         return true;
     }
+    // Pillola aggiornamento (accanto al nome file, #90): apre la scheda.
+    if (update_popup.pill_rect.hit(x, y)) {
+        update_popup.openCard(app_state);
+        return true;
+    }
     // Indicatore di pagina PDF «N / Tot» (in basso a sinistra): apre il salto a
     // pagina; una pressione altrove lo chiude (#89).
     app_state.shared.mutex.lockUncancelable(app_state.io);
@@ -1392,6 +1409,8 @@ fn pressChrome(app_state: *GuiAppState) bool {
 /// Così un click sulla scrollbar afferra il thumb invece di spostare la finestra.
 pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopaque) bool {
     const app_state: *GuiAppState = @ptrCast(@alignCast(user orelse return false));
+    // Scheda aggiornamento o interruttore nel popup di aiuto (#90).
+    if (update_popup.handleMouse(app_state, event)) return true;
     if (event.kind == .scroll) {
         if (event.scroll_dx != 0) handleScroll(app_state, win, 1, event.scroll_dx) else handleScroll(app_state, win, 0, event.scroll_dy);
         return true;
@@ -1729,6 +1748,11 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
                 app_state.shared.trunc_hover = t_hov;
                 app_state.shared.file_changed = true;
             }
+            const u_hov = update_popup.pill_rect.hit(event.x, event.y);
+            if (u_hov != app_state.shared.update.pill_hover) {
+                app_state.shared.update.pill_hover = u_hov;
+                app_state.shared.file_changed = true;
+            }
             const p_hov = gui_state_mod.pdf_hud_rect.hit(event.x, event.y);
             if (p_hov != app_state.shared.pdf_hud_hover) {
                 app_state.shared.pdf_hud_hover = p_hov;
@@ -1813,6 +1837,7 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             app_state.shared.md_hover_link = null;
             app_state.shared.label_hover = false;
             app_state.shared.trunc_hover = false;
+            app_state.shared.update.pill_hover = false;
             app_state.shared.pdf_hud_hover = false;
             app_state.shared.file_changed = true;
             app_state.shared.mutex.unlock(app_state.io);

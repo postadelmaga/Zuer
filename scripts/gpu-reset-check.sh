@@ -7,6 +7,7 @@
 #
 #   scripts/gpu-reset-check.sh [clip]
 set -uo pipefail
+export ZUER_NO_UPDATE_CHECK=1
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 [ -n "${WAYLAND_DISPLAY:-}" ] || { echo "serve WAYLAND_DISPLAY (preferibilmente sway headless)"; exit 2; }
 if [[ "${XDG_RUNTIME_DIR:-}" == /run/user/* ]] && [ "${ZUER_ALLOW_DESKTOP_DISPLAY:-0}" != 1 ]; then

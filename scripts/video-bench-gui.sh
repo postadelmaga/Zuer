@@ -17,6 +17,7 @@
 # mpv con ao=null. Registra il carico medio di sistema prima e dopo: misure con
 # carico diverso non sono confrontabili.
 set -euo pipefail
+export ZUER_NO_UPDATE_CHECK=1
 
 REP=${1:-5}; DUR=${2:-6}; shift 2 || true
 [ $# -gt 0 ] || { echo "uso: COMPOSITOR_PID=<pid> $0 [REP] [DUR] clip..."; exit 2; }

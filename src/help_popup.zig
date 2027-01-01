@@ -7,11 +7,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const zicro = @import("zicro");
 const paint = zicro.paint;
 const glyph = @import("glyph.zig");
 const ui_theme = @import("ui_theme.zig");
 const overlay_ui = @import("overlay_ui.zig");
+const update_popup = @import("update_popup.zig");
 
 const Entry = struct { k: []const u8, d: []const u8 };
 const Section = struct { title: []const u8, entries: []const Entry };
@@ -73,9 +75,11 @@ fn sectionRows(s: Section) usize {
     return s.entries.len + 2;
 }
 
-/// Disegna il popup al centro del frame `W`×`H` (due colonne se c'è posto).
+/// Disegna il popup al centro del frame `W`×`H` (due colonne se c'è posto),
+/// con versione di Zuer e interruttore cliccabile del controllo aggiornamenti (#90).
 /// Con `shared.mutex` acquisito o comunque fuori da altre scritture del buffer.
-pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, th: *const ui_theme.Theme) void {
+pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, th: *const ui_theme.Theme, upd: *const update_popup.Ui) void {
+    update_popup.help_toggle_rect.clear();
     if (W < 200 or H < 160) return;
     const adv = raster.advance;
     const line_h = raster.ascent - raster.descent + 4;
@@ -102,8 +106,9 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, th: *const ui_them
         rows_a = acc;
     }
     const rows: i32 = @intCast(if (two) @max(rows_a, total - rows_a) else total);
+    const footer_h: i32 = line_h + 12;
     const pw = @min(wi - 32, if (two) 2 * col_w + 3 * pad else col_w + 2 * pad);
-    const ph = @min(hi - 32, rows * line_h + 2 * pad - line_h);
+    const ph = @min(hi - 32, rows * line_h + 2 * pad - line_h + footer_h);
     const px = @divTrunc(wi - pw, 2);
     const py = @divTrunc(hi - ph, 2);
 
@@ -112,7 +117,7 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, th: *const ui_them
     canvas.fillRoundedRect(@floatFromInt(px - 1), @floatFromInt(py - 1), @floatFromInt(pw + 2), @floatFromInt(ph + 2), 15.0, th.panel_border);
     canvas.fillRoundedRect(@floatFromInt(px), @floatFromInt(py), @floatFromInt(pw), @floatFromInt(ph), 14.0, th.panel_bg);
 
-    const y_end = py + ph - pad + line_h;
+    const y_end = py + ph - pad - footer_h + line_h;
     var col: i32 = 0;
     var y = py + pad;
     for (sections, 0..) |s, si| {
@@ -131,6 +136,37 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, th: *const ui_them
             y += line_h;
         }
         y += line_h;
+    }
+
+    // Piè di pagina: versione di Zuer e toggle cliccabile controllo aggiornamenti (#90).
+    const foot_y = py + ph - pad - line_h;
+    const inner_w = pw - 2 * pad;
+    canvas.fillRoundedRect(@floatFromInt(px + pad), @floatFromInt(foot_y - 7), @floatFromInt(inner_w), 1.0, 0, th.divider);
+    var vbuf: [64]u8 = undefined;
+    const vtxt = std.fmt.bufPrint(&vbuf, "Zuer {s}", .{build_options.version}) catch "Zuer";
+    _ = overlay_ui.drawMonoText(buf, W, H, raster, px + pad, foot_y + raster.ascent, vtxt, th.dim, inner_w);
+
+    const toggle_txt: []const u8 = if (upd.env_disabled)
+        "Controllo aggiornamenti: spento"
+    else if (upd.auto_enabled)
+        "Controllo aggiornamenti: sì"
+    else
+        "Controllo aggiornamenti: no";
+    const t_cols: i32 = @intCast(std.unicode.utf8CountCodepoints(toggle_txt) catch toggle_txt.len);
+    const tw: i32 = t_cols * adv + 14;
+    const th_box: i32 = line_h + 2;
+    const tx: i32 = px + pw - pad - tw;
+    const ty: i32 = foot_y - 2;
+    if (tx > px + pad + @as(i32, @intCast(vtxt.len + 2)) * adv) {
+        if (!upd.env_disabled) {
+            update_popup.help_toggle_rect.store(tx, ty, tw, th_box);
+            const bg = if (upd.help_toggle_hover) th.surface_hi else th.surface;
+            const brd = if (upd.help_toggle_hover) th.accent else th.divider;
+            canvas.fillRoundedRect(@floatFromInt(tx), @floatFromInt(ty), @floatFromInt(tw), @floatFromInt(th_box), 6.0, bg);
+            canvas.strokeRoundedRect(@floatFromInt(tx), @floatFromInt(ty), @floatFromInt(tw), @floatFromInt(th_box), 6.0, 1.0, brd);
+        }
+        const fg = if (upd.env_disabled) th.faint else if (upd.help_toggle_hover) th.accent_rgb else th.fg;
+        _ = overlay_ui.drawMonoText(buf, W, H, raster, tx + 7, foot_y + raster.ascent, toggle_txt, fg, tw - 10);
     }
 }
 

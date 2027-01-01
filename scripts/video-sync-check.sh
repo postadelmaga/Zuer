@@ -13,6 +13,7 @@
 # Da rifare su ogni driver nuovo (NVIDIA proprietario in particolare): la riga
 # "dmabuf su … consegna: …" del log dice quale modalità era attiva.
 set -euo pipefail
+export ZUER_NO_UPDATE_CHECK=1
 
 N=${1:-300}; shift || true
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

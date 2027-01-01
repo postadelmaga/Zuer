@@ -40,6 +40,8 @@ const search_bar = @import("search_bar.zig");
 const unicode_path = @import("unicode_path.zig");
 const crash_log = @import("crash_log.zig");
 const crash_report = @import("crash_report.zig");
+const updater = @import("updater.zig");
+const update_popup = @import("update_popup.zig");
 const build_options = @import("build_options");
 
 /// Su Windows l'exe è subsystem GUI: un panic non ha stderr e l'app sparisce
@@ -269,6 +271,7 @@ pub fn main(init: std.process.Init) !void {
     // -f/--follow: modalità "tail -f" — sorveglia la crescita del file di testo
     // e tiene lo scroll agganciato al fondo (vedi followPoll).
     var follow = false;
+    var test_auto_apply = false;
     var arg_path_opt: ?[]const u8 = null;
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "-V")) {
@@ -276,6 +279,8 @@ pub fn main(init: std.process.Init) !void {
             return;
         } else if (std.mem.eql(u8, a, "-f") or std.mem.eql(u8, a, "--follow")) {
             follow = true;
+        } else if (comptime build_options.update_test_hooks and std.mem.eql(u8, a, "--test-update-apply")) {
+            test_auto_apply = true;
         } else if (builtin.os.tag == .macos and std.mem.startsWith(u8, a, "-psn_")) {
             // Numero di processo che i macOS più vecchi passano ai lanci dal Finder.
         } else if (builtin.os.tag == .macos and std.mem.startsWith(u8, a, "-NS")) {
@@ -309,6 +314,21 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
+    // Riapertura del file aperto dopo un aggiornamento in-app (#90): il percorso
+    // passa dal file di stato nella cartella degli aggiornamenti, mai da argv.
+    // Consumato sempre all'avvio così un residuo non sorprende un lancio successivo.
+    var reopen_after_update: ?[]u8 = null;
+    defer if (reopen_after_update) |p| gpa.free(p);
+    if (updater.reopenStatePath(gpa)) |rp| {
+        defer gpa.free(rp);
+        reopen_after_update = updater.consumeReopenPathAt(gpa, rp);
+    }
+    if (arg_path_opt == null) {
+        if (reopen_after_update) |p| {
+            if (launchArgUsable(io, gpa, p)) arg_path_opt = p;
+        }
+    }
+
     // Senza argomenti (scorciatoia di sistema, lancio dal menu: KDE non espande
     // %f): parte sempre la schermata iniziale (#88), sia con sia senza player
     // video. Con `launch_deferred` (macOS Finder su un percorso non apribile)
@@ -588,6 +608,9 @@ pub fn main(init: std.process.Init) !void {
     // contenuto. Impostata prima di `win.run()` (dove partono le callback).
     gui_state.win = win;
     nav.windowReady(&gui_state);
+    // Aggiornamento automatico (#90): lock istanza, pulizia residui, controllo ritardato.
+    update_popup.initStartup(&gui_state, test_auto_apply);
+    defer update_popup.deinit(&gui_state);
     // Rilevamento del tema di sistema fuori dal thread finestra (scadenza breve).
     if (std.Thread.spawn(.{}, detectThemeWorker, .{&gui_state})) |t| t.detach() else |_| {}
     if (home_start) {
@@ -682,6 +705,9 @@ pub fn main(init: std.process.Init) !void {
     // Ferma il thread di eventuali immagini animate prima di chiudere il processo.
     // Quello di `-f` no: può essere fermo su un disco di rete, e finisce col processo.
     gui_state.anim.stop(io, gpa);
+    // Ferma subito qualsiasi controllo/download di aggiornamento prima di killAll.
+    gui_state.update_rt.stop.store(true, .release);
+    gui_state.update_rt.cancel.store(true, .release);
     // Un decode ancora in corso può avere un processo esterno vivo: non deve
     // sopravvivere alla finestra.
     decoder_mod.proc.killAll();

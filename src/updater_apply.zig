@@ -280,7 +280,8 @@ fn removeTreeMacos(gpa: std.mem.Allocator, dir_path: []const u8) void {
 
 // ── Flusso completo: download → verifica → ricontrollo istanza → applica ────
 
-pub const StageCallback = *const fn (ctx: *anyopaque, phase: enum { verifying, applying }) void;
+pub const ApplyStage = enum { verifying, applying };
+pub const StageCallback = *const fn (ctx: *anyopaque, phase: ApplyStage) void;
 
 pub fn downloadAndApply(
     gpa: std.mem.Allocator,
