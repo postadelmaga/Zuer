@@ -5,8 +5,6 @@ What is left to do, and known limits without an issue. The state of each job is 
 
 ## Next
 
-- **#90** automatic updates: the code is there. Still missing: real signing keys, and the first
-  complete run on Windows and macOS.
 - Other systems, which need the real machines: **#79** scaled decoding on macOS and Windows,
   **#23** WIC colors, **#24** ImageIO colors, **#5** TUI on Windows, **#67** decoding on an
   Android phone.
@@ -55,8 +53,8 @@ Accepted defects. If you fix one, remove its line.
 **Never tried for real**
 
 - The Android app on a phone, after #58 and #59.
-- On real Windows and macOS machines: in-app updates, PDF search (Windows), network paths,
-  copying images, "show in folder", system theme detection.
+- On real Windows and macOS machines: PDF search (Windows), network paths, copying images,
+  "show in folder", system theme detection.
 - libmpv before 0.38, and camera RAW through ImageMagick's `dng:` coder.
 
 See [hardware-tests.md](hardware-tests.md) for the tests on physical machines.

@@ -7,7 +7,7 @@ Full notes for the current release are in [RELEASE.md](RELEASE.md). The numberin
 The original notes, in Italian, are in the git history:
 `git show 2d746b2:docs/rilasci/RELEASE-1.1.0.md`.
 
-## 0.5.0 — 2027-01
+## 0.5.0 — 2027-01-01
 
 **New**
 
