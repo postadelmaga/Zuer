@@ -41,7 +41,7 @@ pub const fail_retry_interval_s: i64 = 3600;
 /// chiave vera e non il segnaposto né una chiave di prova.
 pub const embedded_active_key_tag: [16 + 32]u8 = "ZUER_UPD_PUBKEY:".* ++ compileActiveKey();
 pub const embedded_backup_key: [32]u8 = compileHexKey(keys.backup_hex);
-pub const embedded_test_marker: []const u8 = if (build_options.update_test_build) "ZUER_UPD_TEST_BUILD" else "";
+pub const embedded_test_marker: [19]u8 = if (build_options.update_test_build) "ZUER_UPD_TEST_BUILD".* else @splat(0);
 
 pub const KeyPairSet = struct {
     active: [32]u8,
@@ -49,10 +49,18 @@ pub const KeyPairSet = struct {
 };
 
 pub fn compiledKeys() KeyPairSet {
-    // Legge attraverso `embedded_active_key_tag` così il linker non può mai
-    // eliminare il marcatore controllato da `release.yml`.
+    // Lettura volatile sull'intero array da 48 byte così il compilatore/linker
+    // non può mai spezzare né rimuovere il prefisso `ZUER_UPD_PUBKEY:` controllato
+    // da `release.yml` prima della pubblicazione.
+    const tag_ptr: *const volatile [48]u8 = &embedded_active_key_tag;
+    var active: [32]u8 = undefined;
+    for (0..32) |i| active[i] = tag_ptr[16 + i];
+    if (comptime build_options.update_test_build) {
+        const m_ptr: *const volatile [19]u8 = &embedded_test_marker;
+        std.mem.doNotOptimizeAway(m_ptr[0]);
+    }
     return .{
-        .active = embedded_active_key_tag[16..48].*,
+        .active = active,
         .backup = embedded_backup_key,
     };
 }
@@ -109,8 +117,7 @@ pub fn packageBaseUrl() []const u8 {
 }
 
 pub fn isTestBuild() bool {
-    // Tocca `embedded_test_marker` così il marcatore resta nel binario di prova.
-    return build_options.update_test_build and embedded_test_marker.len > 0;
+    return build_options.update_test_build;
 }
 
 /// Piattaforma logica usata nel manifest.
