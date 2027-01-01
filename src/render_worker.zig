@@ -1615,7 +1615,7 @@ const RenderWorker = struct {
         }
         const do_present = new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch or ovl_tick or vid_hud_ch;
         const only_tick = ovl_tick and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch or vid_hud_ch);
-        const band_only = only_tick and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info;
+        const band_only = only_tick and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info and !state.shared.update.card_open;
         const only_label = label_ch and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or gpu_ch or ovl_tick or vid_hud_ch);
         const label_only_vid = gpu_video and only_label and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info and !state.shared.update.card_open and state.shared.print.phase == .none and state.shared.hud_kind == .none;
         var pres_dirty: ?zrame.Rect = null;

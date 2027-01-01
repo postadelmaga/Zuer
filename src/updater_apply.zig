@@ -120,15 +120,37 @@ pub const InstanceLock = struct {
                 null,
             );
             if (h == win.INVALID) return .{};
-            var ov: win.OVERLAPPED = .{};
-            _ = win.LockFileEx(h, win.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov);
-            return .{ .handle = h, .exclusive = false };
+            const out: InstanceLock = .{ .handle = h };
+            out.lockShared();
+            return out;
         } else {
             const o_creat: c_int = if (builtin.os.tag.isDarwin()) 0x0200 else 0o100;
-            const fd = posix.open(lock_path.ptr, posix.O_RDWR | o_creat, @as(c_uint, 0o600));
+            // CLOEXEC: un processo figlio che sopravvive a Zuer terrebbe il lock, e
+            // l'aggiornamento resterebbe fermo su «Chiudi le altre finestre».
+            const o_cloexec: c_int = if (builtin.os.tag.isDarwin()) 0x1000000 else 0o2000000;
+            const fd = posix.open(lock_path.ptr, posix.O_RDWR | o_creat | o_cloexec, @as(c_uint, 0o600));
             if (fd < 0) return .{};
-            _ = posix.flock(fd, posix.LOCK_SH | posix.LOCK_NB);
-            return .{ .handle = fd, .exclusive = false };
+            const out: InstanceLock = .{ .handle = fd };
+            out.lockShared();
+            return out;
+        }
+    }
+
+    /// Prende il lock condiviso. Un'altra finestra può tenere l'esclusivo per un
+    /// istante (`checkSingleInstance`): si riprova fino a 200 ms, altrimenti questa
+    /// finestra resterebbe invisibile alle altre per tutta la sua vita.
+    fn lockShared(self: *const InstanceLock) void {
+        for (0..20) |i| {
+            if (comptime builtin.os.tag == .windows) {
+                const h = self.handle orelse return;
+                var ov: win.OVERLAPPED = .{};
+                if (win.LockFileEx(h, win.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov) != 0) return;
+                if (i < 19) win.Sleep(10);
+            } else {
+                if (self.handle < 0) return;
+                if (posix.flock(self.handle, posix.LOCK_SH | posix.LOCK_NB) == 0) return;
+                if (i < 19) _ = posix.usleep(10_000);
+            }
         }
     }
 
@@ -148,14 +170,12 @@ pub const InstanceLock = struct {
                 } else {
                     ov = .{};
                     _ = win.UnlockFileEx(h, 0, 1, 0, &ov);
-                    ov = .{};
-                    _ = win.LockFileEx(h, win.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov);
+                    self.lockShared();
                 }
                 return true;
             }
             // Fallito: altra finestra aperta → ri-acquisisce subito il lock condiviso.
-            ov = .{};
-            _ = win.LockFileEx(h, win.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov);
+            self.lockShared();
             return false;
         } else {
             if (self.handle < 0) return false;
@@ -163,12 +183,12 @@ pub const InstanceLock = struct {
                 if (keep_exclusive) {
                     self.exclusive = true;
                 } else {
-                    _ = posix.flock(self.handle, posix.LOCK_SH | posix.LOCK_NB);
+                    self.lockShared();
                 }
                 return true;
             }
             // flock() può aver rilasciato LOCK_SH prima di tentare LOCK_EX: lo riprendiamo.
-            _ = posix.flock(self.handle, posix.LOCK_SH | posix.LOCK_NB);
+            self.lockShared();
             return false;
         }
     }
@@ -180,11 +200,8 @@ pub const InstanceLock = struct {
             const h = self.handle orelse return;
             var ov: win.OVERLAPPED = .{};
             _ = win.UnlockFileEx(h, 0, 1, 0, &ov);
-            ov = .{};
-            _ = win.LockFileEx(h, win.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov);
-        } else {
-            if (self.handle >= 0) _ = posix.flock(self.handle, posix.LOCK_SH | posix.LOCK_NB);
         }
+        self.lockShared();
     }
 
     pub fn release(self: *InstanceLock) void {
@@ -224,7 +241,9 @@ fn normalizeForKey(buf: []u8, path: []const u8) []const u8 {
 
 /// Rimuove residui di aggiornamenti precedenti: file `.part.*` e setup vecchi in
 /// `<cache>/aggiornamenti`, più eventuali `.Zuer.app.staging.*` / `.Zuer.app.backup.*`
-/// su macOS accanto al bundle. Best-effort, chiamata su thread di sfondo all'avvio.
+/// su macOS accanto al bundle. Best-effort, chiamata su thread di sfondo all'avvio e
+/// SOLO se non ci sono altre finestre: la cartella di staging può essere di una che
+/// sta installando proprio ora, e svuotarla prima dello scambio romperebbe `Zuer.app`.
 pub fn cleanupLeftovers(io: std.Io, gpa: std.mem.Allocator, install_root: ?[]const u8) void {
     if (updater.updateWorkDir(gpa)) |wdir| {
         defer gpa.free(wdir);
@@ -606,8 +625,13 @@ fn applyMacos(
             return ApplyResult.fail("Memoria insufficiente per lo scambio.");
         };
         defer gpa.free(backup_z);
-        updater.twoStepSwapPosix(cur_z, staged_app_z, backup_z) catch {
+        updater.twoStepSwapPosix(cur_z, staged_app_z, backup_z) catch |e| {
             inst_lock.downgradeToShared();
+            if (e == error.RollbackFailed) {
+                // Zuer.app manca: non si cancella nulla e si dice dove sono le copie.
+                cleanup_staging = false;
+                return ApplyResult.fail("Zuer.app è rimasta con un altro nome: rinomina .Zuer.app.backup in Zuer.app.");
+            }
             return ApplyResult.fail("Sostituzione del bundle non riuscita: versione precedente intatta.");
         };
     }
@@ -617,7 +641,9 @@ fn applyMacos(
     cleanup_staging = false;
     diskcache.deletePath(tar_path_z);
 
-    // 8. Avvia la nuova app e chiude la vecchia.
+    // 8. Avvia la nuova app e chiude la vecchia. Il lock si lascia prima: la nuova
+    // finestra parte mentre questa è ancora viva e deve poter prendere il suo.
+    inst_lock.release();
     const open_argv = [_][]const u8{ "/usr/bin/open", "-n", cur_bundle };
     _ = proc.runDetached(gpa, &open_argv, 1500);
     return .restarting;
@@ -684,6 +710,7 @@ const posix = if (builtin.os.tag != .windows) struct {
     extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
     extern "c" fn close(fd: c_int) c_int;
     extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+    extern "c" fn usleep(usec: c_uint) c_int;
     extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
     extern "c" fn mkdir(path: [*:0]const u8, mode: c_uint) c_int;
 } else struct {};
@@ -746,6 +773,7 @@ const win = if (builtin.os.tag == .windows) struct {
 
     extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: u32, share: u32, sec: ?*anyopaque, disp: u32, flags: u32, tmpl: ?HANDLE) callconv(.winapi) HANDLE;
     extern "kernel32" fn CloseHandle(h: HANDLE) callconv(.winapi) i32;
+    extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
     extern "kernel32" fn LockFileEx(h: HANDLE, flags: u32, reserved: u32, low: u32, high: u32, ov: *OVERLAPPED) callconv(.winapi) i32;
     extern "kernel32" fn UnlockFileEx(h: HANDLE, reserved: u32, low: u32, high: u32, ov: *OVERLAPPED) callconv(.winapi) i32;
     extern "kernel32" fn GetModuleFileNameW(mod: ?*anyopaque, buf: [*]u16, size: u32) callconv(.winapi) u32;

@@ -174,6 +174,14 @@ Section "Install"
     ${If} $R9 == "ok"
       !insertmacro CheckPatternWritable "swresample-*.dll"
     ${EndIf}
+    ; Disco pieno: in silenzioso NSIS salterebbe i file che non riesce a scrivere.
+    ${If} $R9 == "ok"
+      System::Call 'kernel32::GetDiskFreeSpaceExW(w "$INSTDIR", *l .r3, p 0, p 0) i .r2'
+      ${If} $2 <> 0
+      ${AndIf} $3 L< 209715200 ; 200 MiB
+        StrCpy $R9 "locked"
+      ${EndIf}
+    ${EndIf}
     ${If} $R9 == "locked"
       Exec '"$INSTDIR\${APP_EXE}"'
       SetErrorLevel 3
@@ -181,16 +189,16 @@ Section "Install"
     ${EndIf}
   ${EndIf}
 
+  File "${STAGE}\zuer-gui.exe"
   ; Pulisce le DLL di versioni precedenti (plugin rimossi o FFmpeg con soname diverso)
-  ; prima di estrarre i file della nuova versione.
+  ; prima di estrarre quelle nuove. DOPO l'exe: a mano, con Zuer aperto, chi annulla
+  ; all'avviso «file in uso» deve ritrovare l'installazione intatta.
   Delete "$INSTDIR\decoder_*.dll"
   Delete "$INSTDIR\avformat-*.dll"
   Delete "$INSTDIR\avcodec-*.dll"
   Delete "$INSTDIR\avutil-*.dll"
   Delete "$INSTDIR\swscale-*.dll"
   Delete "$INSTDIR\swresample-*.dll"
-
-  File "${STAGE}\zuer-gui.exe"
   File "${STAGE}\decoder_*.dll"
   File "${STAGE}\LICENSE.txt"
   File "${STAGE}\THIRD-PARTY-NOTICES.txt"

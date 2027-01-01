@@ -971,7 +971,12 @@ jobs:
           for _ in $(seq 1 80); do kill -0 "$P" 2>/dev/null || break; sleep 0.5; done
           wait "$P" 2>/dev/null || true
           grep -q '\[update-test\] result=restarting' "$E2E/ok.log" || { cat "$E2E/ok.log"; echo "::error::aggiornamento Windows non arrivato a restarting"; exit 1; }
-          # Attende che NSIS finisca installazione e rilanci zuer-gui.exe.
+          # Attende la fine dell'installer PRIMA di lanciare l'exe: un `--version` durante
+          # la copia lo terrebbe bloccato e farebbe fallire l'aggiornamento.
+          for _ in $(seq 1 120); do
+            tasklist | grep -qi 'zuer-[0-9]' || break
+            sleep 0.5
+          done
           for _ in $(seq 1 60); do
             V_NOW="$("$UDIR/zuer-gui.exe" --version 2>&1 | tr -d '\r' || true)"
             [[ "$V_NOW" == "zuer-gui $VERSION" ]] && break

@@ -128,7 +128,8 @@ fn envCheckDisabled() bool {
 pub fn initStartup(state: *GuiAppState, test_auto_apply: bool) void {
     const disabled = envCheckDisabled();
     const elig = updater_apply.detectEligibility(state.gpa);
-    const inst_lock = updater_apply.InstanceLock.acquireShared(state.gpa, elig.install_root);
+    var inst_lock = updater_apply.InstanceLock.acquireShared(state.gpa, elig.install_root);
+    const alone = inst_lock.checkSingleInstance(false);
 
     var auto_en = true;
     if (updater.defaultStatePath(state.gpa)) |sp| {
@@ -147,7 +148,14 @@ pub fn initStartup(state: *GuiAppState, test_auto_apply: bool) void {
     state.shared.mutex.unlock(state.io);
 
     // Pulizia asincrona di residui di aggiornamenti precedenti (staging/backup/tmp).
-    if (std.Thread.spawn(.{}, cleanupWorker, .{state})) |t| t.detach() else |_| {}
+    // Solo se è l'unica finestra: vedi `cleanupLeftovers`. Il percorso è una copia
+    // del thread, che può finire dopo `deinit`.
+    if (alone) {
+        const root: ?[]u8 = if (elig.install_root) |r| (state.gpa.dupe(u8, r) catch null) else null;
+        if (std.Thread.spawn(.{}, cleanupWorker, .{ state.io, state.gpa, root })) |t| t.detach() else |_| {
+            if (root) |r| state.gpa.free(r);
+        }
+    }
 
     if (disabled or !auto_en) return;
     if (std.Thread.spawn(.{}, startupCheckWorker, .{state})) |t| t.detach() else |_| {}
@@ -160,8 +168,9 @@ pub fn deinit(state: *GuiAppState) void {
     state.update_rt.elig.deinit(state.gpa);
 }
 
-fn cleanupWorker(state: *GuiAppState) void {
-    updater_apply.cleanupLeftovers(state.io, state.gpa, state.update_rt.elig.install_root);
+fn cleanupWorker(io: std.Io, gpa: std.mem.Allocator, install_root: ?[]u8) void {
+    defer if (install_root) |r| gpa.free(r);
+    updater_apply.cleanupLeftovers(io, gpa, install_root);
 }
 
 fn startupDelayMs() u32 {

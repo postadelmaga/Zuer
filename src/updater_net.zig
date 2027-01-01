@@ -209,7 +209,8 @@ pub const CheckLock = struct {
             const lock_path = std.fmt.allocPrintSentinel(gpa, "{s}/check.lock", .{dir}, 0) catch return null;
             defer gpa.free(lock_path);
             const o_creat: c_int = if (builtin.os.tag.isDarwin()) 0x0200 else 0o100;
-            const fd = c.open(lock_path.ptr, 1 | o_creat, @as(c_uint, 0o600));
+            const o_cloexec: c_int = if (builtin.os.tag.isDarwin()) 0x1000000 else 0o2000000;
+            const fd = c.open(lock_path.ptr, 1 | o_creat | o_cloexec, @as(c_uint, 0o600));
             if (fd < 0) return null;
             const LOCK_EX: c_int = 2;
             const LOCK_NB: c_int = 4;
@@ -274,8 +275,10 @@ pub fn runCheckOnce(
     defer gpa.free(state_path);
 
     const now_s = nowUnixSeconds(io);
-    var st = updater.loadStateFromPath(gpa, state_path);
-    if (!force and !updater.shouldAutoCheck(st, now_s)) return .skipped_check;
+    const st0 = updater.loadStateFromPath(gpa, state_path);
+    // Controllato da poco: l'avviso già trovato vale anche per questa finestra, che
+    // altrimenti non lo mostrerebbe fino al controllo del giorno dopo.
+    if (!force and !updater.shouldAutoCheck(st0, now_s)) return if (st0.enabled) cachedOutcome(gpa, target, st0) else .skipped_check;
 
     const base = updater.manifestBaseUrl();
     const sep = if (base.len > 0 and base[base.len - 1] == '/') "" else "/";
@@ -287,8 +290,7 @@ pub fn runCheckOnce(
     const manifest_bytes = fetchBytes(gpa, m_url, updater.max_manifest_bytes, 30_000, cancel) catch |e| {
         if (e == error.CommandNotFound) return .curl_missing;
         if (e == error.Canceled) return .skipped_check;
-        st.last_fail_s = now_s;
-        _ = updater.saveStateToPath(gpa, state_path, st);
+        _ = recordCheck(gpa, state_path, now_s, false);
         return .network_error;
     };
     defer gpa.free(manifest_bytes);
@@ -296,8 +298,7 @@ pub fn runCheckOnce(
     const sig_bytes = fetchBytes(gpa, s_url, updater.sig_len, 30_000, cancel) catch |e| {
         if (e == error.CommandNotFound) return .curl_missing;
         if (e == error.Canceled) return .skipped_check;
-        st.last_fail_s = now_s;
-        _ = updater.saveStateToPath(gpa, state_path, st);
+        _ = recordCheck(gpa, state_path, now_s, false);
         return .network_error;
     };
     defer gpa.free(sig_bytes);
@@ -313,24 +314,79 @@ pub fn runCheckOnce(
         switch (e) {
             error.NotNewer, error.PrereleaseIgnored, error.NoMatchingArtifact => {
                 // Risposta valida e autentica, ma nessun aggiornamento applicabile.
-                st.last_check_s = now_s;
-                st.last_fail_s = 0;
-                _ = updater.saveStateToPath(gpa, state_path, st);
+                _ = recordCheck(gpa, state_path, now_s, true);
                 return .up_to_date;
             },
             else => {
                 // Firma non valida, manifest corrotto o ostile: trattato come errore silenzioso.
-                st.last_fail_s = now_s;
-                _ = updater.saveStateToPath(gpa, state_path, st);
+                _ = recordCheck(gpa, state_path, now_s, false);
                 return .network_error;
             },
         }
     };
 
-    st.last_check_s = now_s;
-    st.last_fail_s = 0;
-    _ = updater.saveStateToPath(gpa, state_path, st);
+    saveCached(gpa, cached_manifest, manifest_bytes);
+    saveCached(gpa, cached_sig, sig_bytes);
+    const st = recordCheck(gpa, state_path, now_s, true);
+    if (st.isSkipped(info.version())) return .up_to_date;
+    return .{ .available = info };
+}
 
+/// Salva l'esito del controllo rileggendo lo stato: durante la rete l'utente può aver
+/// spento il controllo o saltato una versione, anche da un'altra finestra.
+fn recordCheck(gpa: std.mem.Allocator, state_path: [:0]const u8, now_s: i64, ok: bool) updater.PersistedState {
+    var st = updater.loadStateFromPath(gpa, state_path);
+    if (ok) {
+        st.last_check_s = now_s;
+        st.last_fail_s = 0;
+    } else {
+        st.last_fail_s = now_s;
+    }
+    _ = updater.saveStateToPath(gpa, state_path, st);
+    return st;
+}
+
+const cached_manifest = "manifest.json";
+const cached_sig = "manifest.json.sig";
+
+fn cachedPath(gpa: std.mem.Allocator, name: []const u8) ?[:0]u8 {
+    const dir = updater.updateWorkDir(gpa) orelse return null;
+    defer gpa.free(dir);
+    return std.fmt.allocPrintSentinel(gpa, "{s}{c}{s}", .{ dir, std.fs.path.sep, name }, 0) catch null;
+}
+
+fn saveCached(gpa: std.mem.Allocator, name: []const u8, bytes: []const u8) void {
+    const path = cachedPath(gpa, name) orelse return;
+    defer gpa.free(path);
+    var w = diskcache.AtomicWriter.beginMode(gpa, path, 0o600) orelse return;
+    w.write(bytes);
+    _ = w.commit();
+}
+
+fn loadCached(gpa: std.mem.Allocator, name: []const u8, max_bytes: usize) ?[]u8 {
+    const path = cachedPath(gpa, name) orelse return null;
+    defer gpa.free(path);
+    const h = diskcache.openRead(path) orelse return null;
+    defer diskcache.closeH(h);
+    const sz = diskcache.fileSize(h);
+    if (sz <= 0 or sz > @as(i64, @intCast(max_bytes))) return null;
+    const buf = gpa.alloc(u8, @intCast(sz)) catch return null;
+    if (!diskcache.readExact(h, buf, 0)) {
+        gpa.free(buf);
+        return null;
+    }
+    return buf;
+}
+
+/// L'ultimo manifest con un aggiornamento, riletto dal disco e verificato da capo
+/// (firma compresa): il file non va creduto più della rete. Dopo l'aggiornamento la
+/// sua versione non è più maggiore e non dà avvisi.
+fn cachedOutcome(gpa: std.mem.Allocator, target: updater.Target, st: updater.PersistedState) CheckOutcome {
+    const m = loadCached(gpa, cached_manifest, updater.max_manifest_bytes) orelse return .skipped_check;
+    defer gpa.free(m);
+    const s = loadCached(gpa, cached_sig, updater.sig_len) orelse return .skipped_check;
+    defer gpa.free(s);
+    const info = updater.verifyAndParseManifest(gpa, m, s, updater.compiledKeys(), build_options.version, target) catch return .skipped_check;
     if (st.isSkipped(info.version())) return .up_to_date;
     return .{ .available = info };
 }
