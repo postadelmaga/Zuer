@@ -6,8 +6,7 @@ What is left to do, and known limits without an issue. The state of each job is 
 ## Next
 
 - Other systems, which need the real machines: **#79** scaled decoding on macOS and Windows,
-  **#23** WIC colors, **#24** ImageIO colors, **#5** TUI on Windows, **#67** decoding on an
-  Android phone.
+  **#23** WIC colors, **#5** TUI on Windows, **#67** decoding on an Android phone.
 - Without an issue: Android file access, preview grid and media; the icon inside
   `zuer-gui.exe`; the adaptive Android icon.
 
@@ -36,6 +35,7 @@ Accepted defects. If you fix one, remove its line.
 
 **Media**
 
+- HDR images (PQ, HLG) on macOS use Apple's tone curve, so they look different from Linux.
 - MPEG-TS with FFmpeg: a seek lands on the next keyframe.
 - FFmpeg: a read error counts as the end of the file, so a network drop during a seek starts
   again from the beginning.
