@@ -378,6 +378,14 @@ jobs:
           # PDF e immagini: le stesse prove (stessi file, stessi esiti) delle altre piattaforme.
           bash "$GITHUB_WORKSPACE/Zuer/scripts/pdf-check.sh" "$P" "$D"
           bash "$GITHUB_WORKSPACE/Zuer/scripts/image-check.sh" "$P" "$GITHUB_WORKSPACE/Zuer/tests/images"
+          # Misura decodifica ridotta JPEG (~48 MP fotografico): prima (ZUER_IMAGE_SCALED=0) e dopo, 5 giri.
+          echo "── benchmark JPEG 48 MP (macOS $ARCH, prima vs dopo, 5 giri)"
+          ffmpeg -y -loglevel error -f lavfi -i "testsrc2=size=8208x5856:rate=1,noise=alls=20:allf=t+u" -frames:v 1 -q:v 4 "$D/photo48mp.jpg"
+          printf 'prima  '; ZUER_IMAGE_SCALED=0 "$P" decode-bench "$D/photo48mp.jpg" coarse 5
+          printf 'dopo   '; "$P" decode-bench "$D/photo48mp.jpg" coarse 5
+          printf 'prima  '; ZUER_IMAGE_SCALED=0 "$P" decode-bench "$D/photo48mp.jpg" full 5
+          printf 'dopo   '; "$P" decode-bench "$D/photo48mp.jpg" full 5
+          rm -f "$D/photo48mp.jpg"
           bash "$GITHUB_WORKSPACE/Zuer/scripts/office-check.sh" "$P" "$GITHUB_WORKSPACE/Zuer/tests/office"
           # Formati affidati al sistema: ImageIO (HEIC, JPEG 2000, orientamento EXIF…),
           # bsdtar (7z, ISO, XAR, tar.xz…) e textutil (DOC, RTF).
@@ -823,6 +831,14 @@ jobs:
           cp "$D/prova.pdf" "$D/senza-pdfium.pdf"
           ZUER_PDFIUM=none "$UDIR/feature-probe.exe" fail "$(W "$D/senza-pdfium.pdf")" "pdfium.dll"
           bash "$GITHUB_WORKSPACE/Zuer/scripts/image-check.sh" "$UDIR/feature-probe.exe" "$GITHUB_WORKSPACE/Zuer/tests/images"
+          # Misura decodifica ridotta JPEG (~48 MP fotografico): prima (ZUER_IMAGE_SCALED=0) e dopo, 5 giri.
+          echo "── benchmark JPEG 48 MP (Windows x64, prima vs dopo, 5 giri)"
+          /c/msys64/ucrt64/bin/ffmpeg.exe -y -loglevel error -f lavfi -i "testsrc2=size=8208x5856:rate=1,noise=alls=20:allf=t+u" -frames:v 1 -q:v 4 "$(W "$D/photo48mp.jpg")"
+          printf 'prima  '; ZUER_IMAGE_SCALED=0 "$UDIR/feature-probe.exe" decode-bench "$(W "$D/photo48mp.jpg")" coarse 5 | tr -d '\r'
+          printf 'dopo   '; "$UDIR/feature-probe.exe" decode-bench "$(W "$D/photo48mp.jpg")" coarse 5 | tr -d '\r'
+          printf 'prima  '; ZUER_IMAGE_SCALED=0 "$UDIR/feature-probe.exe" decode-bench "$(W "$D/photo48mp.jpg")" full 5 | tr -d '\r'
+          printf 'dopo   '; "$UDIR/feature-probe.exe" decode-bench "$(W "$D/photo48mp.jpg")" full 5 | tr -d '\r'
+          rm -f "$D/photo48mp.jpg"
           bash "$GITHUB_WORKSPACE/Zuer/scripts/office-check.sh" "$UDIR/feature-probe.exe" "$GITHUB_WORKSPACE/Zuer/tests/office"
           # Ogni formato che la FFmpeg ridotta del pacchetto deve aprire (audio muto, sulla
           # scheda virtuale): i clip li genera la ffmpeg completa di MSYS2.

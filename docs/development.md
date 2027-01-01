@@ -91,6 +91,7 @@ every format.
 | `ZUER_MPV_OPTS=k=v,…` | mpv options (`ao=null` for silent tests) |
 | `ZUER_VIDEO_PLANE=0` | no dmabuf plane for video |
 | `ZUER_IMAGE_GPU=0` | no GPU for 2D images; `=1` forces it below the size threshold too |
+| `ZUER_IMAGE_SCALED=0` | disable scaled image decoding on macOS and Windows (force full-resolution decode) |
 | `ZUER_VULKAN_LOADER=<file>` | Vulkan loader to use; `none` simulates a system without one |
 | `ZUER_OPAQUE=1` | opaque window, useful under Wine |
 | `ZUER_TRACE=1` | diagnostics on stderr: video engine, redraws, dropped frames, A/V sync |
