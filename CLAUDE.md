@@ -27,7 +27,7 @@ variabili d'ambiente: [docs/sviluppo.md](docs/sviluppo.md). Stato e prossimi pas
 - Convenzioni di Zig: funzioni `camelCase`, tipi `PascalCase`, variabili e costanti
   `snake_case` (le costanti anche `MAIUSCOLE`).
 - Errori sempre gestiti in modo esplicito (`try`, `catch`, `if (x) |v| … else |err| …`).
-- Commenti e documenti in italiano.
+- Commenti e documenti in italiano, tranne il `README.md` che è in inglese.
 
 ## Regole del codice
 

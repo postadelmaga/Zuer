@@ -1,113 +1,139 @@
+<img src="icons/png/zuer-128.png" alt="" width="96" align="right">
+
 # Zuer
 
-Un visualizzatore di file veloce, scritto in Zig. Apri un file, o una cartella, e lo vedi
-subito: documenti, tabelle, immagini, video, audio, modelli 3D e archivi.
+A fast file viewer written in Zig. Open a file or a folder and see it right away:
+documents, spreadsheets, images, video, audio, 3D models and archives.
 
-Funziona su **Linux**, **Windows** e **macOS** (Apple Silicon e Intel). Versione **0.4.0**:
-le novità sono in [RELEASE.md](RELEASE.md).
+Zuer runs on **Linux**, **Windows** and **macOS** (Apple Silicon and Intel). The current
+release is **0.4.0**; see the [release notes](RELEASE.md).
 
-## Cosa apre
+The app's interface is in Italian, and so are the documents linked from this page.
 
-- **Testo e codice**, anche Markdown
-- **Tabelle**: CSV, Excel (`.xlsx`), OpenDocument (`.ods`)
-- **Documenti**: PDF, Word (`.docx`), PowerPoint (`.pptx`), OpenDocument (`.odt`, `.odp`)
-- **Immagini**: PNG, JPEG, WebP, GIF, SVG, HEIC, AVIF, TIFF, RAW delle fotocamere e altre
-- **Video e audio**: MP4, MKV, WebM, MOV, AVI, MP3, FLAC, WAV, Ogg, MIDI e molti altri
-- **Modelli 3D**: OBJ, STL, glTF/GLB, PLY
-- **Archivi**: ZIP, TAR (anche compressi), 7z, RAR, ISO e altri: ne mostra il contenuto, e
-  da ZIP e TAR apre anche i singoli file
+## What it opens
 
-Il formato si riconosce dal contenuto, anche se l'estensione manca o è sbagliata.
-L'elenco completo, con i dettagli per sistema, è in [docs/formati.md](docs/formati.md).
+- **Text and code**, including Markdown
+- **Tables**: CSV, Excel (`.xlsx`), OpenDocument (`.ods`)
+- **Documents**: PDF, Word (`.docx`), PowerPoint (`.pptx`), OpenDocument (`.odt`, `.odp`)
+- **Images**: PNG, JPEG, WebP, GIF, SVG, HEIC, AVIF, TIFF, camera RAW and more
+- **Video and audio**: MP4, MKV, WebM, MOV, AVI, MP3, FLAC, WAV, Ogg, MIDI and many more
+- **3D models**: OBJ, STL, glTF/GLB, PLY
+- **Archives**: ZIP, TAR (compressed or not), 7z, RAR, ISO and more. Zuer lists the
+  contents, and opens single files from ZIP and TAR
+- **YouTube**: search and watch, if [yt-dlp](https://github.com/yt-dlp/yt-dlp) is installed
 
-## Scaricare
+Zuer recognizes common formats by their content, even when the extension is missing or
+wrong. The full list, with the differences between systems, is in
+[docs/formati.md](docs/formati.md).
 
-I pacchetti pronti sono nelle [Release su GitHub](https://github.com/postadelmaga/Zuer/releases):
+## Download
 
-| Sistema | File |
+Get a package from the [releases page](https://github.com/postadelmaga/Zuer/releases):
+
+| System | File |
 |---|---|
-| macOS con chip Apple (M1, M2…) | `zuer-<versione>-macos-arm64.tar.gz` |
-| macOS con processore Intel | `zuer-<versione>-macos-x86_64.tar.gz` |
-| Windows 10/11 | `zuer-<versione>-windows-x64-setup.exe` |
-| Ubuntu 26.04 LTS | `zuer-<versione>-ubuntu26.04-amd64.deb` (`sudo apt install ./zuer-…deb`) |
-| Altre distribuzioni Linux | dai sorgenti (vedi sotto) |
+| macOS 13 or later, Apple chip (M1, M2…) | `zuer-<version>-macos-arm64.tar.gz` |
+| macOS 13 or later, Intel | `zuer-<version>-macos-x86_64.tar.gz` |
+| Windows 10/11 (x64) | `zuer-<version>-windows-x64-setup.exe` |
+| Ubuntu 26.04 LTS (x64) | `zuer-<version>-ubuntu26.04-amd64.deb` |
+| Other Linux distributions | [build from source](#building-on-linux) |
 
-I pacchetti non sono firmati da Apple o Microsoft, quindi al primo avvio il sistema
-avvisa. Come aprirli comunque: [RELEASE.md, sezione "Distribuzione"](RELEASE.md#distribuzione).
+On Ubuntu, install it with `sudo apt install ./zuer-<version>-ubuntu26.04-amd64.deb`.
 
-## Usare
+The packages are not signed with an Apple or Microsoft certificate, so your system warns
+you the first time. To open Zuer on macOS:
+
+- **macOS 15 or later**: open Zuer and dismiss the warning. Then go to System Settings →
+  Privacy & Security and choose **Open Anyway**.
+- **macOS 13 and 14**: right-click `Zuer.app`, then choose **Open**.
+
+On Windows, if SmartScreen appears, choose **More info**, then **Run anyway**.
+
+On Windows and macOS, Zuer appears under "Open with" and leaves your default apps alone.
+On Linux, the first run of `install.sh` makes it the default for images, text, CSV,
+Markdown, 3D models and ZIP files. Later runs leave your choices as they are.
+
+## Usage
 
 ```sh
-zuer-gui foto.jpg        # apre un file in una finestra
-zuer-gui ~/Immagini/     # apre una cartella: si passa da un file all'altro
-zuer tabella.csv         # nel terminale (solo Linux)
+zuer-gui photo.jpg       # open a file in a window
+zuer-gui ~/Pictures/     # open a folder and move from file to file
+zuer table.csv           # view in the terminal (Linux only)
 ```
 
-| Tasto | Cosa fa |
+With no arguments, `zuer-gui` opens a start screen with your recent files. You can also
+drop a file or a folder onto the window.
+
+Press `h` to see all the keys. On macOS, use `⌘` instead of `Ctrl`.
+
+| Key | Action |
 |---|---|
-| `↑` `↓` | file precedente o successivo della cartella |
-| `←` `→` | pagina nei PDF, ±5 secondi nei video, altrove cambia file |
-| `Home` `Fine` | inizio e fine del documento, altrove primo e ultimo file |
-| `+` `-` `0` | zoom; `0` alterna vista adattata e pixel reali |
-| `v` | sfondo delle immagini trasparenti (scacchiera, vetro, bianco, scuro); solo audio nei video; voxel nei 3D |
-| `Spazio` | play e pausa di video, audio e immagini animate |
-| `+` `-` `0` durante video e audio | tonalità un semitono su, giù, originale (anche su YouTube) |
-| `i` | informazioni sul file |
-| `t` | alterna tema chiaro e scuro (di partenza segue il sistema) |
-| `Ctrl+C` (`⌘C` su macOS) | copia testo selezionato, immagine o pagina PDF come PNG (con rotazione e alpha), link YouTube o percorso |
-| `Ctrl+P` (`⌘P` su macOS) o l'icona in alto | stampa PDF, immagini, testi e markdown (come li mostra) |
-| clic sul nome del file in alto a destra | mostra il file nella cartella di sistema |
-| clic sull'indicatore pagina PDF | salta a una pagina (`Invio` conferma, `Esc` annulla) |
-| `Ctrl+F` (`⌘F` su macOS) | cerca in testo, codice, Markdown, tabelle e PDF (non nei PDF su macOS); `Invio` e `Maiusc+Invio` per spostarsi |
-| clic su link, `Backspace` | nei Markdown apre link web, file/cartelle locali e `#sezione`; `Backspace` torna indietro |
-| `e` `y` | esplora i file (`Ctrl+F`/`/` filtra, pulsante ordina), cerca su YouTube |
-| `h` | tutti i tasti |
-| `Esc` | chiude il popup aperto, esce dallo schermo intero, poi chiude |
-| rotellina, PagSu/PagGiù | scorre il testo |
-| tasto destro tenuto premuto | sposta la finestra |
+| `↑` `↓` | previous or next file in the folder |
+| `←` `→` | page in PDFs, ±5 seconds in video and audio, otherwise change file |
+| `Home` `End` | start or end of the document, otherwise first or last file |
+| `PgUp` `PgDn`, mouse wheel | scroll text |
+| `+` `-` `0` | zoom; `0` switches between fit and actual size |
+| `+` `-` `0` in video and audio | pitch up or down by a semitone; `0` resets it |
+| `r` `f` | rotate, full screen |
+| `Space` | play or pause video, audio and animated images |
+| `v` | background of transparent images; audio only in videos; voxels in 3D models |
+| `i` `t` | file information, light or dark theme |
+| `e` `y` | file browser, YouTube search |
+| `Ctrl+F` | find in text, code, Markdown, tables and PDFs (not in PDFs on macOS); `Enter` and `Shift+Enter` move between matches |
+| `Ctrl+C` | copy the selected text, the image or PDF page as PNG, the YouTube link or the file path |
+| `Ctrl+P` | print PDFs, images, text and Markdown |
+| `Backspace` | go back after following a link in Markdown |
+| `Esc` | close the open panel, leave full screen, then quit |
 
-Su Windows e macOS Zuer compare in "Apri con" senza cambiare le app predefinite. Su
-Linux `install.sh`, alla prima installazione, lo rende l'app predefinita per immagini,
-testo, CSV, Markdown, modelli 3D e ZIP; gli aggiornamenti lasciano le associazioni
-come sono.
+With the mouse:
 
-## Aggiornamenti automatici
+- Click the file name at the top right to show the file in its folder.
+- Click the page number of a PDF to jump to a page.
+- Click links in Markdown to open web pages, local files and sections.
+- Hold the right button and drag to move the window.
 
-All'avvio (dopo circa 10 secondi e al massimo una volta ogni 24 ore), `zuer-gui` scarica
-in sola lettura `manifest.json` e la sua firma Ed25519 (`manifest.json.sig`) dall'ultima
-release su GitHub. **Non invia alcun dato** (né la versione installata né identificativi;
-nessun token né API GitHub). Se è disponibile una versione stabile più recente, compare
-una piccola pillola accanto al nome del file e una riga nella schermata iniziale:
+## Updates
 
-- su **Windows** (installato tramite setup) e **macOS** (bundle `.app` scrivibile), la
-  scheda permette di scaricare, verificare crittograficamente e installare
-  l'aggiornamento riavviando Zuer sullo stesso file;
-- su **Linux** (e sulle copie spostate a mano o protette da macOS «Gestione app») mostra
-  solo l'avviso con «Apri la pagina».
+*Available from the release after 0.4.0.*
 
-Per spegnere il controllo: apri la guida (`h`) e clicca su **Controllo aggiornamenti:
-sì/no**, imposta `ZUER_NO_UPDATE_CHECK=1`, oppure compila con `-Dupdate-check=false`.
+Zuer checks GitHub for a new release about 10 seconds after it starts, at most once every
+24 hours. When there is one, a small button appears next to the file name and a line on
+the start screen. Nothing is installed until you ask.
 
-## Compilare su Linux
+- **Windows and macOS**: Zuer downloads the update, checks its signature, installs it and
+  reopens the same file. If it can't replace itself, it links to the download page.
+- **Linux**: Zuer links to the download page.
 
-Servono **Zig 0.17**, `glslc` (shaderc) e il framework [Zicro](../Zicro) nella cartella
-accanto (`../Zicro`).
+The check only downloads two small files from GitHub. Zuer doesn't send its version or
+any identifier.
+
+To turn it off, press `h` and click **Controllo aggiornamenti** ("Check for updates"), or
+set `ZUER_NO_UPDATE_CHECK=1`. Packagers can build with `-Dupdate-check=false`.
+
+## Building on Linux
+
+You need **Zig 0.17**, `glslc` (from shaderc) and the
+[Zicro](https://github.com/postadelmaga/zicro) framework in a folder named `Zicro` next to
+this one. Use the Zicro commit written in [`.github/zicro.ref`](.github/zicro.ref).
 
 ```sh
-zig build -Doptimize=ReleaseFast   # compila
-./install.sh                       # installa in ~/.local/bin, con le associazioni dei file
-./install.sh --uninstall           # disinstalla
+zig build -Doptimize=ReleaseFast   # build
+./install.sh                       # build and install into ~/.local/bin, with file associations
+./install.sh --uninstall           # uninstall
 ```
 
-Dipendenze di sistema, build per Windows e macOS, opzioni e strumenti:
-[docs/sviluppo.md](docs/sviluppo.md). Come è fatto dentro: [docs/architettura.md](docs/architettura.md).
-Cosa viene dopo: [docs/roadmap.md](docs/roadmap.md).
+More for developers, in Italian:
 
-## Licenza
+- [docs/sviluppo.md](docs/sviluppo.md): system dependencies, Windows and macOS builds,
+  options and tools
+- [docs/architettura.md](docs/architettura.md): how Zuer works inside
+- [docs/roadmap.md](docs/roadmap.md): what comes next
 
-Copyright © 2026 Francesco Magazzù. Zuer è software libero sotto **GNU Affero General
-Public License v3.0 o successiva** ([LICENSE](LICENSE)). I componenti di terze parti e
-le loro licenze: [docs/sviluppo.md](docs/sviluppo.md#componenti-di-terze-parti) per i
-sorgenti, [RELEASE.md](RELEASE.md) per i pacchetti.
+## License
+
+Copyright © 2026 Francesco Magazzù. Zuer is free software under the **GNU Affero General
+Public License v3.0 or later** ([LICENSE](LICENSE)). Third-party components and their
+licenses are listed in [docs/sviluppo.md](docs/sviluppo.md#componenti-di-terze-parti) for
+the source code and in [RELEASE.md](RELEASE.md) for the packages.
 
 `SPDX-License-Identifier: AGPL-3.0-or-later`
