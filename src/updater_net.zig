@@ -16,6 +16,12 @@ const proc = @import("proc.zig");
 const diskcache = @import("diskcache.zig");
 const updater = @import("updater.zig");
 
+/// Solo nelle build di prova: dice PERCHÉ un controllo è fallito (rete, curl, firma),
+/// che nell'app vera resta silenzioso.
+fn testLog(comptime fmt: []const u8, args: anytype) void {
+    if (comptime build_options.update_test_hooks) std.debug.print("[update-test] " ++ fmt ++ "\n", args);
+}
+
 /// Risolve il percorso dell'eseguibile `curl` per la piattaforma corrente.
 pub fn curlExePath(gpa: std.mem.Allocator) ![]u8 {
     if (comptime builtin.os.tag == .windows) {
@@ -96,7 +102,7 @@ pub fn fetchBytes(
     var res = try proc.runCaptureLimitCancel(gpa, &argv, timeout_ms + 2000, max_bytes, cancel);
     errdefer res.deinit(gpa);
     if (res.exit_code != 0) {
-        res.deinit(gpa);
+        testLog("curl rc={d}", .{res.exit_code});
         return error.HttpFailed;
     }
     return res.stdout;
@@ -290,6 +296,7 @@ pub fn runCheckOnce(
     const manifest_bytes = fetchBytes(gpa, m_url, updater.max_manifest_bytes, 30_000, cancel) catch |e| {
         if (e == error.CommandNotFound) return .curl_missing;
         if (e == error.Canceled) return .skipped_check;
+        testLog("causa={s} (manifest)", .{@errorName(e)});
         _ = recordCheck(gpa, state_path, now_s, false);
         return .network_error;
     };
@@ -298,6 +305,7 @@ pub fn runCheckOnce(
     const sig_bytes = fetchBytes(gpa, s_url, updater.sig_len, 30_000, cancel) catch |e| {
         if (e == error.CommandNotFound) return .curl_missing;
         if (e == error.Canceled) return .skipped_check;
+        testLog("causa={s} (firma)", .{@errorName(e)});
         _ = recordCheck(gpa, state_path, now_s, false);
         return .network_error;
     };
@@ -319,6 +327,7 @@ pub fn runCheckOnce(
             },
             else => {
                 // Firma non valida, manifest corrotto o ostile: trattato come errore silenzioso.
+                testLog("causa={s}", .{@errorName(e)});
                 _ = recordCheck(gpa, state_path, now_s, false);
                 return .network_error;
             },

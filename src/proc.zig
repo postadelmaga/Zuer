@@ -447,7 +447,12 @@ const sub = switch (builtin.os.tag) {
                 }
                 // Niente dati: figlio già uscito → fine; ancora vivo → si controlla
                 // la deadline e si attende un attimo prima di risondare.
-                if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
+                if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+                    // Può aver scritto ed essere uscito DOPO la sonda qui sopra: si
+                    // riguarda la pipe, o si perderebbe la fine dell'output.
+                    if (PeekNamedPipe(h_read, null, 0, null, &avail, null) == 0 or avail == 0) break;
+                    continue;
+                }
                 if (GetTickCount64() >= deadline) {
                     killTree(job, pi.hProcess);
                     return error.Timeout;
@@ -559,7 +564,12 @@ const sub = switch (builtin.os.tag) {
                     };
                     continue;
                 }
-                if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
+                if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+                    // Può aver scritto ed essere uscito DOPO la sonda qui sopra: si
+                    // riguarda la pipe, o si perderebbe la fine dell'output.
+                    if (PeekNamedPipe(h_read, null, 0, null, &avail, null) == 0 or avail == 0) break;
+                    continue;
+                }
                 if (GetTickCount64() >= deadline) {
                     killTree(job, pi.hProcess);
                     return error.Timeout;

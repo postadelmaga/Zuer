@@ -531,7 +531,7 @@ jobs:
           echo bad-sig > "$E2E/mode"; rm -rf "$E2E/home/.cache"
           HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$OLD_EXE" --test-update-apply "$TEST_FILE" > "$E2E/bad-sig.log" 2>&1 & P=$!
           sleep 4; kill "$P" 2>/dev/null || true; wait "$P" 2>/dev/null || true
-          grep -q '\[update-test\] check=network_error' "$E2E/bad-sig.log" || { cat "$E2E/bad-sig.log"; echo "::error::firma falsa non rifiutata"; exit 1; }
+          grep -q '\[update-test\] causa=InvalidSignature' "$E2E/bad-sig.log" || { cat "$E2E/bad-sig.log"; echo "::error::firma falsa non rifiutata"; exit 1; }
           check_old_alive
 
           # 2. Download interrotto a metà.
@@ -920,6 +920,8 @@ jobs:
           trap 'kill "$SRV_PID" 2>/dev/null || true; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true' EXIT
           for _ in $(seq 1 50); do [[ -s "$E2E/port" ]] && break; sleep 0.1; done
           PORT="$(tr -d '\r\n' < "$E2E/port")"
+          # Il server risponde al curl di sistema? Meglio saperlo prima della build.
+          /c/Windows/System32/curl.exe -q -fsS --max-time 10 "http://127.0.0.1:$PORT/manifest.json" | head -c 200 || { cat "$E2E/srv.log"; echo "::error::il server di prova non risponde"; exit 1; }
 
           # Compila 0.0.1-test con chiave, URL e hook SOLO da opzioni di build.
           export PKG_CONFIG="$(cygpath -w /c/msys64/ucrt64/bin/pkg-config.exe)" # come nella build vera
@@ -949,21 +951,21 @@ jobs:
           echo bad-sig > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/bad-sig.log" 2>&1 & P=$!
           sleep 5; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
-          grep -q '\[update-test\] check=network_error' "$E2E/bad-sig.log" || { cat "$E2E/bad-sig.log"; echo "::error::firma falsa non rifiutata"; exit 1; }
+          grep -q '\[update-test\] causa=InvalidSignature' "$E2E/bad-sig.log" || { cat "$E2E/bad-sig.log"; echo "--- server"; cat "$E2E/srv.log"; echo "::error::firma falsa non rifiutata"; exit 1; }
           check_old_alive
 
           # 2. Download interrotto a metà.
           echo drop > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/drop.log" 2>&1 & P=$!
           sleep 7; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
-          grep -q '\[update-test\] result=failed' "$E2E/drop.log" || { cat "$E2E/drop.log"; echo "::error::download interrotto non fallito pulitamente"; exit 1; }
+          grep -q '\[update-test\] result=failed' "$E2E/drop.log" || { cat "$E2E/drop.log"; echo "--- server"; cat "$E2E/srv.log"; echo "::error::download interrotto non fallito pulitamente"; exit 1; }
           check_old_alive
 
           # 3. Cartella diversa da HKCU\Software\Zuer\InstallDir (copia spostata) → solo notifica (self=0).
           echo ok > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$E2E/moved/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/moved.log" 2>&1 & P=$!
           sleep 5; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
-          grep -q '\[update-test\] available version='"$VERSION"' self=0' "$E2E/moved.log" || { cat "$E2E/moved.log"; echo "::error::copia spostata non trattata come solo notifica"; exit 1; }
+          grep -q '\[update-test\] available version='"$VERSION"' self=0' "$E2E/moved.log" || { cat "$E2E/moved.log"; echo "--- server"; cat "$E2E/srv.log"; echo "::error::copia spostata non trattata come solo notifica"; exit 1; }
           check_old_alive
 
           # 4. Seconda istanza aperta → bloccato (blocked_instances).
@@ -972,7 +974,7 @@ jobs:
           sleep 2
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/inst2.log" 2>&1 & P2=$!
           sleep 6; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P2" "$P1" 2>/dev/null || true
-          grep -q '\[update-test\] result=blocked_instances' "$E2E/inst2.log" || { cat "$E2E/inst2.log"; echo "::error::seconda istanza non bloccata"; exit 1; }
+          grep -q '\[update-test\] result=blocked_instances' "$E2E/inst2.log" || { cat "$E2E/inst2.log"; echo "--- server"; cat "$E2E/srv.log"; echo "::error::seconda istanza non bloccata"; exit 1; }
           check_old_alive
 
           # 5. Aggiornamento completo 0.0.1-test → $VERSION, pulizia DLL vecchia e riavvio sul file giusto.
@@ -981,7 +983,7 @@ jobs:
           for _ in $(seq 1 80); do kill -0 "$P" 2>/dev/null || break; sleep 0.5; done
           kill -9 "$P" 2>/dev/null || true # se è ancora viva, l'aggiornamento non è riuscito
           wait "$P" 2>/dev/null || true
-          grep -q '\[update-test\] result=restarting' "$E2E/ok.log" || { cat "$E2E/ok.log"; echo "::error::aggiornamento Windows non arrivato a restarting"; exit 1; }
+          grep -q '\[update-test\] result=restarting' "$E2E/ok.log" || { cat "$E2E/ok.log"; echo "--- server"; cat "$E2E/srv.log"; echo "::error::aggiornamento Windows non arrivato a restarting"; exit 1; }
           # Attende la fine dell'installer PRIMA di lanciare l'exe: un `--version` durante
           # la copia lo terrebbe bloccato e farebbe fallire l'aggiornamento.
           for _ in $(seq 1 120); do
