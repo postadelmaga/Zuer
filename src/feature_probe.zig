@@ -35,6 +35,9 @@
 //!   feature-probe pdf-search <pdf> <N> <query> [0|1]
 //!                                       ricerca testuale pagina N via plugin PDF
 //!                                       (rettangoli normalizzati 0..1 alto-sinistra)
+//!   feature-probe decode-bench <file> <coarse|full> [giri]
+//!                                       misura tempo mediano e picco RSS di decode
+//!                                       immagine via plugin (`full` imposta ZUER_GUI=1)
 //!
 //! Va lanciato dove zuer-gui troverebbe plugin e librerie: accanto all'eseguibile
 //! del bundle (Contents/MacOS) o nella cartella dell'installazione Windows.
@@ -123,13 +126,19 @@ pub fn main(init: std.process.Init) !u8 {
         const query = args.next() orelse return usage();
         const cs = if (args.next()) |s| std.mem.eql(u8, s, "1") else false;
         probePdfSearch(io, gpa, path, page, query, cs);
+    } else if (std.mem.eql(u8, cmd, "decode-bench")) {
+        const path = args.next() orelse return usage();
+        const mode = args.next() orelse return usage();
+        const runs = if (args.next()) |r| std.fmt.parseInt(usize, r, 10) catch return usage() else 5;
+        if (runs == 0) return usage();
+        probeDecodeBench(io, gpa, path, mode, runs);
     } else return usage();
     decoder.closePluginCache(gpa);
     return if (failed) 1 else 0;
 }
 
 fn usage() u8 {
-    std.debug.print("uso: feature-probe doc <file>... | page <pdf> <N> | video <file> | audio <file> | gpu | pixel <file> <fx> <fy> <r> <g> <b> [toll] | fail <file> <testo> | dump <file> <out.ppm>\n", .{});
+    std.debug.print("uso: feature-probe doc <file>... | page <pdf> <N> | video <file> | audio <file> | gpu | pixel <file> <fx> <fy> <r> <g> <b> [toll] | fail <file> <testo> | dump <file> <out.ppm> | decode-bench <file> <coarse|full> [giri]\n", .{});
     return 2;
 }
 
@@ -500,4 +509,134 @@ fn probePdfSearch(io: std.Io, gpa: std.mem.Allocator, path: []const u8, page: u3
         .unsupported => report(true, "pdf-search {s}: non supportato", .{std.fs.path.basename(path)}),
         .err => |e| report(false, "pdf-search {s}: errore \"{s}\"", .{ std.fs.path.basename(path), e }),
     }
+}
+
+/// Imposta una variabile d'ambiente nel processo corrente così i plugin
+/// caricati in-process la vedono via `getenv` (stessa logica di `gui.zig`).
+fn setEnvVar(name: [*:0]const u8, value: [*:0]const u8) void {
+    if (comptime builtin.os.tag == .windows) {
+        const w = struct {
+            extern "c" fn _putenv_s(n: [*:0]const u8, v: [*:0]const u8) c_int;
+        };
+        _ = w._putenv_s(name, value);
+    } else {
+        const p = struct {
+            extern "c" fn setenv(n: [*:0]const u8, v: [*:0]const u8, overwrite: c_int) c_int;
+        };
+        _ = p.setenv(name, value, 1);
+    }
+}
+
+/// Picco di RSS / Working Set del processo corrente in byte.
+/// - Linux: `getrusage(RUSAGE_SELF).ru_maxrss` è in KiB.
+/// - macOS: `getrusage(RUSAGE_SELF).ru_maxrss` è in byte.
+/// - Windows: `K32GetProcessMemoryInfo` → `PeakWorkingSetSize` in byte.
+fn peakRssBytes() u64 {
+    if (comptime builtin.os.tag == .windows) {
+        const PROCESS_MEMORY_COUNTERS = extern struct {
+            cb: u32,
+            PageFaultCount: u32,
+            PeakWorkingSetSize: usize,
+            WorkingSetSize: usize,
+            QuotaPeakPagedPoolUsage: usize,
+            QuotaPagedPoolUsage: usize,
+            QuotaPeakNonPagedPoolUsage: usize,
+            QuotaNonPagedPoolUsage: usize,
+            PagefileUsage: usize,
+            PeakPagefileUsage: usize,
+        };
+        const w = struct {
+            extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+            extern "kernel32" fn K32GetProcessMemoryInfo(
+                process: *anyopaque,
+                counters: *PROCESS_MEMORY_COUNTERS,
+                cb: u32,
+            ) callconv(.winapi) i32;
+        };
+        var pmc: PROCESS_MEMORY_COUNTERS = std.mem.zeroes(PROCESS_MEMORY_COUNTERS);
+        pmc.cb = @sizeOf(PROCESS_MEMORY_COUNTERS);
+        if (w.K32GetProcessMemoryInfo(w.GetCurrentProcess(), &pmc, pmc.cb) == 0) return 0;
+        return @intCast(pmc.PeakWorkingSetSize);
+    } else if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        var ru: std.c.rusage = std.mem.zeroes(std.c.rusage);
+        if (std.c.getrusage(std.c.rusage.SELF, &ru) != 0) return 0;
+        const raw: u64 = @intCast(@max(ru.maxrss, 0));
+        return if (comptime builtin.os.tag == .macos) raw else raw * 1024;
+    } else {
+        return 0;
+    }
+}
+
+fn probeDecodeBench(io: std.Io, gpa: std.mem.Allocator, path: []const u8, mode: []const u8, runs: usize) void {
+    const is_coarse = if (std.mem.eql(u8, mode, "coarse"))
+        true
+    else if (std.mem.eql(u8, mode, "full"))
+        false
+    else {
+        report(false, "decode-bench: modo non valido \"{s}\" (atteso coarse o full)", .{mode});
+        return;
+    };
+
+    // Come la GUI (`gui.zig`): in modalità `full` i plugin usano la risoluzione piena (4096).
+    if (!is_coarse) setEnvVar("ZUER_GUI", "1");
+
+    const times = gpa.alloc(u64, runs) catch return report(false, "decode-bench: memoria esaurita", .{});
+    defer gpa.free(times);
+
+    const base = std.fs.path.basename(path);
+    var width: usize = 0;
+    var height: usize = 0;
+    var orig_width: u32 = 0;
+    var orig_height: u32 = 0;
+
+    for (0..runs) |i| {
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        var d = if (is_coarse)
+            decoder.decodeCoarse(path, io, gpa) orelse return report(false, "decode-bench {s}: il plugin non supporta coarse", .{base})
+        else
+            decoder.decode(path, io, gpa);
+        const dt_ns = std.Io.Clock.awake.now(io).nanoseconds - t0;
+        defer d.deinit(gpa);
+
+        switch (d) {
+            .image => |im| {
+                width = im.width;
+                height = im.height;
+                orig_width = im.orig_width;
+                orig_height = im.orig_height;
+            },
+            .err => |e| return report(false, "decode-bench {s}: errore \"{s}\"", .{ base, e }),
+            else => return report(false, "decode-bench {s}: non è un'immagine", .{base}),
+        }
+        times[i] = @intCast(@max(dt_ns, 0));
+    }
+
+    std.mem.sort(u64, times, {}, std.sort.asc(u64));
+    const median_ns = times[runs / 2];
+    const min_ns = times[0];
+    const max_ns = times[runs - 1];
+    const peak_bytes = peakRssBytes();
+    const peak_kb = peak_bytes / 1024;
+    const peak_mb = @as(f64, @floatFromInt(peak_bytes)) / (1024.0 * 1024.0);
+
+    var buf: [1024]u8 = undefined;
+    var out = std.Io.File.stdout().writerStreaming(io, &buf);
+    out.interface.print(
+        "file={s} mode={s} runs={d} median_ms={d:.1} min_ms={d:.1} max_ms={d:.1} peak_rss_kb={d} peak_rss_mb={d:.1} width={d} height={d} orig_width={d} orig_height={d}\n",
+        .{
+            base,
+            mode,
+            runs,
+            @as(f64, @floatFromInt(median_ns)) / 1e6,
+            @as(f64, @floatFromInt(min_ns)) / 1e6,
+            @as(f64, @floatFromInt(max_ns)) / 1e6,
+            peak_kb,
+            peak_mb,
+            width,
+            height,
+            orig_width,
+            orig_height,
+        },
+    ) catch return report(false, "decode-bench: scrittura stdout fallita", .{});
+    out.interface.flush() catch return report(false, "decode-bench: flush stdout fallito", .{});
 }
