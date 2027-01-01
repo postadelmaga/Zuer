@@ -409,7 +409,7 @@ jobs:
           FAIL=0
           run() { # $1 file, $2.. ambiente: la finestra deve restare aperta 6 s
             local f=$1; shift
-            env ZUER_NO_CRASH_REPORT=1 ZUER_TRACE=1 "$@" "$EXE" "$f" > gui.log 2>&1 & local P=$!
+            env ZUER_NO_UPDATE_CHECK=1 ZUER_NO_CRASH_REPORT=1 ZUER_TRACE=1 "$@" "$EXE" "$f" > gui.log 2>&1 & local P=$!
             sleep 6
             if kill -0 $P 2>/dev/null; then echo "ok: $(basename "$f") $* — viva dopo 6 s"; kill $P; wait $P 2>/dev/null || true
               grep -E 'zuer gpu: using|init renderer Vulkan fallita|libav non disponibile|zuer video' gui.log || true
@@ -448,7 +448,7 @@ jobs:
           APP="$RUNNER_TEMP/clean/Zuer.app"; OLOG="$RUNNER_TEMP/open.log"; : > "$OLOG"
           wait_for() { for _ in $(seq 1 40); do grep -q "$1" "$OLOG" && return 0; sleep 0.5; done; return 1; }
           OK=1
-          open -n -a "$APP" --env ZUER_NO_CRASH_REPORT=1 --env ZUER_TRACE=1 --env ZICRO_COCOA_TRACE=1 \
+          open -n -a "$APP" --env ZUER_NO_UPDATE_CHECK=1 --env ZUER_NO_CRASH_REPORT=1 --env ZUER_TRACE=1 --env ZICRO_COCOA_TRACE=1 \
             --stdout "$OLOG" --stderr "$OLOG" "$D/prova.pdf"
           wait_for 'file=prova.pdf' || OK=0
           # Apertura pulita: il file del Finder arriva PRIMA della finestra (Zicro
@@ -474,6 +474,103 @@ jobs:
             FAIL=1
           fi
           [[ $FAIL == 0 ]] || exit 1
+      - name: Prova aggiornamento in-app macOS (0.0.1-test → ${{ needs.meta.outputs.version }})
+        run: |
+          set -euo pipefail
+          E2E="$RUNNER_TEMP/upd-e2e"; rm -rf "$E2E"; mkdir -p "$E2E/srv/v$VERSION" "$E2E/home"
+          PKG="zuer-$VERSION-macos-$ARCH.tar.gz"
+          cp "$RUNNER_TEMP/dist/$PKG" "$E2E/srv/v$VERSION/$PKG"
+          PKG_SZ="$(stat -f %z "$E2E/srv/v$VERSION/$PKG")"
+          PKG_SHA="$(shasum -a 256 "$E2E/srv/v$VERSION/$PKG" | awk '{print $1}')"
+
+          # Chiave Ed25519 usa e getta per la prova (il segreto reale non serve).
+          PUB_HEX="$("$GITHUB_WORKSPACE/Zuer/scripts/update-keygen.sh" "$E2E/keys")"
+          cat > "$E2E/srv/manifest.json" <<JSON
+          {
+            "schema": 1,
+            "name": "zuer",
+            "version": "$VERSION",
+            "tag": "v$VERSION",
+            "artifacts": [
+              {"file": "$PKG", "os": "macos", "arch": "$ARCH", "size": $PKG_SZ, "sha256": "$PKG_SHA", "signed": false}
+            ]
+          }
+          JSON
+          openssl pkeyutl -sign -inkey "$E2E/keys/updater-private.pem" -rawin -in "$E2E/srv/manifest.json" -out "$E2E/srv/manifest.json.sig"
+          echo ok > "$E2E/mode"
+          python3 "$GITHUB_WORKSPACE/Zuer/scripts/update-test-server.py" --root "$E2E/srv" --port-file "$E2E/port" --mode-file "$E2E/mode" > "$E2E/srv.log" 2>&1 &
+          SRV_PID=$!
+          trap 'kill "$SRV_PID" 2>/dev/null || true; chmod -R u+w "$E2E" 2>/dev/null || true; pkill -x zuer-gui || true' EXIT
+          for _ in $(seq 1 50); do [[ -s "$E2E/port" ]] && break; sleep 0.1; done
+          PORT="$(cat "$E2E/port")"
+
+          # Compila la build di prova 0.0.1-test (chiave, URL e hook SOLO via opzioni di build).
+          (cd "$GITHUB_WORKSPACE/Zuer" && zig build gui -Doptimize=ReleaseFast \
+            -Dupdate-test-key="$PUB_HEX" -Dupdate-test-url="http://127.0.0.1:$PORT/" \
+            -Dupdate-test-version="0.0.1-test" -Dupdate-test-hooks=true \
+            --prefix "$E2E/old-prefix")
+
+          # Prepara un bundle 0.0.1-test isolato copiando il bundle appena costruito.
+          mkdir -p "$E2E/apps"
+          cp -R "$RUNNER_TEMP/clean/Zuer.app" "$E2E/apps/Zuer.app"
+          cp "$E2E/old-prefix/bin/zuer-gui" "$E2E/apps/Zuer.app/Contents/MacOS/zuer-gui"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.0.1-test" "$E2E/apps/Zuer.app/Contents/Info.plist"
+          codesign --force --deep --sign - "$E2E/apps/Zuer.app"
+          OLD_EXE="$E2E/apps/Zuer.app/Contents/MacOS/zuer-gui"
+          TEST_FILE="$E2E/prova-riapertura.txt"
+          echo "file di prova aggiornamento" > "$TEST_FILE"
+          check_old_alive() {
+            local v="$("$OLD_EXE" --version 2>&1)"
+            [[ "$v" == "zuer-gui 0.0.1-test" ]] || { echo "::error::vecchia versione corrotta: '$v'"; exit 1; }
+          }
+
+          # 1. Firma falsa rifiutata.
+          echo bad-sig > "$E2E/mode"; rm -rf "$E2E/home/.cache"
+          HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$OLD_EXE" --test-update-apply "$TEST_FILE" > "$E2E/bad-sig.log" 2>&1 & P=$!
+          sleep 4; kill "$P" 2>/dev/null || true; wait "$P" 2>/dev/null || true
+          grep -q '\[update-test\] check=network_error' "$E2E/bad-sig.log" || { cat "$E2E/bad-sig.log"; echo "::error::firma falsa non rifiutata"; exit 1; }
+          check_old_alive
+
+          # 2. Download interrotto a metà.
+          echo drop > "$E2E/mode"; rm -rf "$E2E/home/.cache"
+          HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$OLD_EXE" --test-update-apply "$TEST_FILE" > "$E2E/drop.log" 2>&1 & P=$!
+          sleep 6; kill "$P" 2>/dev/null || true; wait "$P" 2>/dev/null || true
+          grep -q '\[update-test\] result=failed' "$E2E/drop.log" || { cat "$E2E/drop.log"; echo "::error::download interrotto non fallito pulitamente"; exit 1; }
+          check_old_alive
+
+          # 3. Cartella non scrivibile → solo notifica (self=0).
+          echo ok > "$E2E/mode"; rm -rf "$E2E/home/.cache"
+          chmod 555 "$E2E/apps"
+          HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$OLD_EXE" --test-update-apply "$TEST_FILE" > "$E2E/ro.log" 2>&1 & P=$!
+          sleep 4; kill "$P" 2>/dev/null || true; wait "$P" 2>/dev/null || true
+          chmod 755 "$E2E/apps"
+          grep -q '\[update-test\] available version='"$VERSION"' self=0' "$E2E/ro.log" || { cat "$E2E/ro.log"; echo "::error::cartella non scrivibile non gestita come solo notifica"; exit 1; }
+          check_old_alive
+
+          # 4. Seconda istanza aperta → bloccato (blocked_instances).
+          echo ok > "$E2E/mode"; rm -rf "$E2E/home/.cache"
+          HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_NO_UPDATE_CHECK=1 "$OLD_EXE" "$TEST_FILE" > "$E2E/inst1.log" 2>&1 & P1=$!
+          sleep 2
+          HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$OLD_EXE" --test-update-apply "$TEST_FILE" > "$E2E/inst2.log" 2>&1 & P2=$!
+          sleep 5; kill "$P2" "$P1" 2>/dev/null || true; wait "$P2" "$P1" 2>/dev/null || true
+          grep -q '\[update-test\] result=blocked_instances' "$E2E/inst2.log" || { cat "$E2E/inst2.log"; echo "::error::seconda istanza non bloccata"; exit 1; }
+          check_old_alive
+
+          # 5. Aggiornamento completo 0.0.1-test → $VERSION e riavvio sul file giusto.
+          echo ok > "$E2E/mode"; rm -rf "$E2E/home/.cache"
+          HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$OLD_EXE" --test-update-apply "$TEST_FILE" > "$E2E/ok.log" 2>&1 & P=$!
+          for _ in $(seq 1 60); do kill -0 "$P" 2>/dev/null || break; sleep 0.5; done
+          wait "$P" 2>/dev/null || true
+          grep -q '\[update-test\] result=restarting' "$E2E/ok.log" || { cat "$E2E/ok.log"; echo "::error::aggiornamento macOS non arrivato a restarting"; exit 1; }
+          sleep 4
+          NEW_V="$("$OLD_EXE" --version 2>&1)"
+          [[ "$NEW_V" == "zuer-gui $VERSION" ]] || { echo "::error::versione dopo aggiornamento: '$NEW_V' (attesa $VERSION)"; exit 1; }
+          # Il processo riavviato deve aver consumato reopen.txt e aperto TEST_FILE.
+          [[ ! -e "$E2E/home/.cache/zuer/aggiornamenti/reopen.txt" ]] || { echo "::error::reopen.txt non consumato dopo il riavvio"; exit 1; }
+          pkill -x zuer-gui || true
+          sleep 1
+          grep -q "prova-riapertura.txt" "$E2E/home/.cache/zuer/recenti" || { echo "::error::file non riaperto dopo il riavvio"; exit 1; }
+          echo "ok: aggiornamento in-app macOS ($ARCH) verificato su tutti gli scenari"
       # Kit per le prove manuali su hardware fisico (docs/prove-hardware.md): non
       # è un pacchetto, non va nella release.
       - name: Kit di prova
@@ -732,7 +829,7 @@ jobs:
           grep -q 'VulkanLoaderMissing' gpu-noloader.log || { echo "::error::senza loader: atteso VulkanLoaderMissing"; exit 1; }
           rm -f "$UDIR/feature-probe.exe"
           gui() { # $1 etichetta, $2 file: finestra aperta per 6 s
-            "$UDIR/zuer-gui.exe" "$(cygpath -w "$2")" > gui.log 2>&1 & local P=$!
+            ZUER_NO_UPDATE_CHECK=1 "$UDIR/zuer-gui.exe" "$(cygpath -w "$2")" > gui.log 2>&1 & local P=$!
             sleep 6
             if kill -0 $P 2>/dev/null; then echo "ok: $1 — viva dopo 6 s"; taskkill /F /IM zuer-gui.exe > /dev/null || true; sleep 1
             else RC=0; wait $P || RC=$?; cat gui.log; echo "::error::zuer-gui uscito (rc=$RC): $1"; exit 1; fi
@@ -771,7 +868,7 @@ jobs:
           rm -f "$UDIR/feature-probe.exe"
           gvk() { # $1 etichetta, $2 secondi, $3.. ambiente in più: GUI con il cubo e lavapipe
             local label=$1 secs=$2; shift 2
-            env PATH="$VKPATH" ZUER_VULKAN_LOADER="$VKL" VK_DRIVER_FILES="$LVP" "$@" "$UDIR/zuer-gui.exe" "$(cygpath -w "$D/cubo.obj")" > gui.log 2>&1 & local P=$!
+            env ZUER_NO_UPDATE_CHECK=1 PATH="$VKPATH" ZUER_VULKAN_LOADER="$VKL" VK_DRIVER_FILES="$LVP" "$@" "$UDIR/zuer-gui.exe" "$(cygpath -w "$D/cubo.obj")" > gui.log 2>&1 & local P=$!
             sleep "$secs"
             if kill -0 $P 2>/dev/null; then echo "ok: $label — viva dopo $secs s"; taskkill /F /IM zuer-gui.exe > /dev/null || true; sleep 1
             else RC=0; wait $P || RC=$?; cat gui.log; echo "::error::zuer-gui uscito (rc=$RC): $label"; exit 1; fi
@@ -785,7 +882,114 @@ jobs:
           gvk "device perso sempre" 15 ZUER_TEST_VK_LOST_AFTER=3 ZUER_TEST_VK_LOST_REPEAT=1
           grep -q 'renderer GPU spento' gui.log || { echo "::error::nessun ripiego dopo perdite ripetute"; exit 1; }
           reg delete 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$LVP" /f
-          # Disinstallazione silenziosa (_?= la fa aspettare; lascia solo uninstall.exe).
+      - name: Prova aggiornamento in-app Windows (0.0.1-test → ${{ needs.meta.outputs.version }})
+        run: |
+          set -euo pipefail
+          E2E="$RUNNER_TEMP/upd-e2e"; rm -rf "$E2E"; mkdir -p "$E2E/srv/v$VERSION" "$E2E/localapp" "$E2E/moved"
+          PKG="zuer-$VERSION-windows-x64-setup.exe"
+          cp "$RUNNER_TEMP/dist/$PKG" "$E2E/srv/v$VERSION/$PKG"
+          PKG_SZ="$(stat -c %s "$E2E/srv/v$VERSION/$PKG")"
+          PKG_SHA="$(sha256sum "$E2E/srv/v$VERSION/$PKG" | cut -d' ' -f1)"
+
+          # Chiave Ed25519 usa e getta (generata con openssl di MSYS2/Git).
+          PUB_HEX="$("$GITHUB_WORKSPACE/Zuer/scripts/update-keygen.sh" "$E2E/keys")"
+          cat > "$E2E/srv/manifest.json" <<JSON
+          {
+            "schema": 1,
+            "name": "zuer",
+            "version": "$VERSION",
+            "tag": "v$VERSION",
+            "artifacts": [
+              {"file": "$PKG", "os": "windows", "arch": "x86_64", "size": $PKG_SZ, "sha256": "$PKG_SHA", "signed": false}
+            ]
+          }
+          JSON
+          openssl pkeyutl -sign -inkey "$E2E/keys/updater-private.pem" -rawin -in "$E2E/srv/manifest.json" -out "$E2E/srv/manifest.json.sig"
+          echo ok > "$E2E/mode"
+          python "$(cygpath -w "$GITHUB_WORKSPACE/Zuer/scripts/update-test-server.py")" \
+            --root "$(cygpath -w "$E2E/srv")" --port-file "$(cygpath -w "$E2E/port")" --mode-file "$(cygpath -w "$E2E/mode")" > "$E2E/srv.log" 2>&1 &
+          SRV_PID=$!
+          trap 'kill "$SRV_PID" 2>/dev/null || true; taskkill /F /IM zuer-gui.exe > /dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 50); do [[ -s "$E2E/port" ]] && break; sleep 0.1; done
+          PORT="$(tr -d '\r\n' < "$E2E/port")"
+
+          # Compila 0.0.1-test con chiave, URL e hook SOLO da opzioni di build.
+          (cd "$GITHUB_WORKSPACE/Zuer" && zig build gui -Dtarget=x86_64-windows -Doptimize=ReleaseFast \
+            -Dupdate-test-key="$PUB_HEX" -Dupdate-test-url="http://127.0.0.1:$PORT/" \
+            -Dupdate-test-version="0.0.1-test" -Dupdate-test-hooks=true \
+            --prefix "$E2E/old-prefix")
+
+          DIR="$(cygpath -w "$RUNNER_TEMP/inst")"
+          UDIR="$(cygpath -u "$DIR")"
+          # Sostituisce l'eseguibile installato con 0.0.1-test + DLL fittizia vecchia per
+          # verificare che NSIS ripulisca le vecchie decoder_*.dll durante l'aggiornamento.
+          cp "$E2E/old-prefix/bin/zuer-gui.exe" "$UDIR/zuer-gui.exe"
+          printf 'stale' > "$UDIR/decoder_obsolete_test.dll"
+          cp "$E2E/old-prefix/bin/zuer-gui.exe" "$E2E/moved/zuer-gui.exe"
+          TEST_FILE="$(cygpath -w "$E2E/prova-riapertura.txt")"
+          echo "file di prova aggiornamento" > "$E2E/prova-riapertura.txt"
+          LAPP_W="$(cygpath -w "$E2E/localapp")"
+
+          check_old_alive() {
+            local v="$("$UDIR/zuer-gui.exe" --version 2>&1 | tr -d '\r')"
+            [[ "$v" == "zuer-gui 0.0.1-test" ]] || { echo "::error::vecchia versione corrotta: '$v'"; exit 1; }
+          }
+
+          # 1. Firma falsa rifiutata.
+          echo bad-sig > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
+          LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/bad-sig.log" 2>&1 & P=$!
+          sleep 5; taskkill /F /IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
+          grep -q '\[update-test\] check=network_error' "$E2E/bad-sig.log" || { cat "$E2E/bad-sig.log"; echo "::error::firma falsa non rifiutata"; exit 1; }
+          check_old_alive
+
+          # 2. Download interrotto a metà.
+          echo drop > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
+          LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/drop.log" 2>&1 & P=$!
+          sleep 7; taskkill /F /IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
+          grep -q '\[update-test\] result=failed' "$E2E/drop.log" || { cat "$E2E/drop.log"; echo "::error::download interrotto non fallito pulitamente"; exit 1; }
+          check_old_alive
+
+          # 3. Cartella diversa da HKCU\Software\Zuer\InstallDir (copia spostata) → solo notifica (self=0).
+          echo ok > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
+          LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$E2E/moved/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/moved.log" 2>&1 & P=$!
+          sleep 5; taskkill /F /IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
+          grep -q '\[update-test\] available version='"$VERSION"' self=0' "$E2E/moved.log" || { cat "$E2E/moved.log"; echo "::error::copia spostata non trattata come solo notifica"; exit 1; }
+          check_old_alive
+
+          # 4. Seconda istanza aperta → bloccato (blocked_instances).
+          echo ok > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
+          LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_NO_UPDATE_CHECK=1 "$UDIR/zuer-gui.exe" "$TEST_FILE" > "$E2E/inst1.log" 2>&1 & P1=$!
+          sleep 2
+          LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/inst2.log" 2>&1 & P2=$!
+          sleep 6; taskkill /F /IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P2" "$P1" 2>/dev/null || true
+          grep -q '\[update-test\] result=blocked_instances' "$E2E/inst2.log" || { cat "$E2E/inst2.log"; echo "::error::seconda istanza non bloccata"; exit 1; }
+          check_old_alive
+
+          # 5. Aggiornamento completo 0.0.1-test → $VERSION, pulizia DLL vecchia e riavvio sul file giusto.
+          echo ok > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
+          LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/ok.log" 2>&1 & P=$!
+          for _ in $(seq 1 80); do kill -0 "$P" 2>/dev/null || break; sleep 0.5; done
+          wait "$P" 2>/dev/null || true
+          grep -q '\[update-test\] result=restarting' "$E2E/ok.log" || { cat "$E2E/ok.log"; echo "::error::aggiornamento Windows non arrivato a restarting"; exit 1; }
+          # Attende che NSIS finisca installazione e rilanci zuer-gui.exe.
+          for _ in $(seq 1 60); do
+            V_NOW="$("$UDIR/zuer-gui.exe" --version 2>&1 | tr -d '\r' || true)"
+            [[ "$V_NOW" == "zuer-gui $VERSION" ]] && break
+            sleep 0.5
+          done
+          [[ "$V_NOW" == "zuer-gui $VERSION" ]] || { echo "::error::versione dopo aggiornamento Windows: '$V_NOW' (attesa $VERSION)"; exit 1; }
+          [[ ! -e "$UDIR/decoder_obsolete_test.dll" ]] || { echo "::error::vecchia decoder_*.dll non rimossa da NSIS"; exit 1; }
+          sleep 3
+          [[ ! -e "$E2E/localapp/zuer/aggiornamenti/reopen.txt" ]] || { echo "::error::reopen.txt non consumato dopo il riavvio"; exit 1; }
+          taskkill /F /IM zuer-gui.exe > /dev/null 2>&1 || true
+          sleep 1
+          grep -q "prova-riapertura.txt" "$E2E/localapp/zuer/recenti" || { echo "::error::file non riaperto dopo il riavvio Windows"; exit 1; }
+          echo "ok: aggiornamento in-app Windows verificato su tutti gli scenari"
+      - name: Disinstallazione pulita Windows
+        run: |
+          set -euo pipefail
+          DIR="$(cygpath -w "$RUNNER_TEMP/inst")"
+          UDIR="$(cygpath -u "$DIR")"
           "$UDIR/uninstall.exe" /S "_?=$DIR"
           if reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zuer' >/dev/null 2>&1; then
             echo "::error::voce di disinstallazione rimasta"; exit 1; fi
