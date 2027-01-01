@@ -28,15 +28,28 @@ pub fn build(b: *std.Build) void {
     // Dati dimostrativi in memoria per testare il layout YouTube offline (#87):
     // spenti per default così non entrano mai nel binario distribuito.
     const yt_demo_enabled = b.option(bool, "yt-demo", "Abilita ZUER_YT_DEMO per test di layout offline YouTube") orelse false;
+    // Aggiornamento automatico (#90): disattivabile dai packager con -Dupdate-check=false.
+    // Chiave, URL, versione e hook di prova esistono SOLO come opzioni di build, mai da env.
+    const update_check_enabled = b.option(bool, "update-check", "Abilita il controllo aggiornamenti in-app (#90)") orelse true;
+    const update_test_key = b.option([]const u8, "update-test-key", "SOLO TEST: chiave pubblica Ed25519 (64 hex)") orelse "";
+    const update_test_url = b.option([]const u8, "update-test-url", "SOLO TEST: URL base per manifest e pacchetti") orelse "";
+    const update_test_hooks = b.option(bool, "update-test-hooks", "SOLO TEST: abilita comandi di prova per l'aggiornamento") orelse false;
+    const update_test_version = b.option([]const u8, "update-test-version", "SOLO TEST: sovrascrive la versione compilata (es. 0.0.1-test)") orelse "";
+    const update_test_build = update_test_key.len > 0 or update_test_url.len > 0 or update_test_hooks or update_test_version.len > 0;
     const build_opts = b.addOptions();
     // Versione unica, da build.zig.zon: `zuer --version`, `zuer-gui --version`.
-    const version: []const u8 = @import("build.zig.zon").version;
+    const version: []const u8 = if (update_test_version.len > 0) update_test_version else @import("build.zig.zon").version;
     build_opts.addOption([]const u8, "version", version);
     // gui.zig/player.zig read `gpu` as "Vulkan renderer available"; `video` as "libav available".
     build_opts.addOption(bool, "gpu", vulkan_enabled);
     build_opts.addOption(bool, "video", ffmpeg_enabled);
     build_opts.addOption(bool, "mpv", mpv_enabled);
     build_opts.addOption(bool, "yt_demo", yt_demo_enabled);
+    build_opts.addOption(bool, "update_check", update_check_enabled);
+    build_opts.addOption([]const u8, "update_test_key", update_test_key);
+    build_opts.addOption([]const u8, "update_test_url", update_test_url);
+    build_opts.addOption(bool, "update_test_hooks", update_test_hooks);
+    build_opts.addOption(bool, "update_test_build", update_test_build);
     // Solo per zuer-gui: i simboli libav si risolvono a runtime (LoadLibrary/dlopen
     // al primo video) invece che dalla import table / DT_NEEDED, su entrambi gli OS
     // — così l'eseguibile non dipende dal soname di FFmpeg installato al momento
@@ -538,6 +551,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         t.root_module.addImport("zicro", dep_zicro.module("zicro"));
+        t.root_module.addOptions("build_options", build_opts);
         addStbTruetypeHeaders(b, t.root_module);
         test_step.dependOn(&b.addRunArtifact(t).step);
     }

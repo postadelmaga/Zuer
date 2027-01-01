@@ -47,6 +47,7 @@ test {
     _ = @import("thumbs.zig");
     _ = @import("ui_theme.zig");
     _ = @import("unicode_path.zig");
+    _ = @import("updater.zig");
     _ = @import("utf8_lossy.zig");
     _ = @import("vtcache.zig");
     _ = @import("vtex.zig");
