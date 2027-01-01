@@ -101,9 +101,10 @@ def main():
     ap.add_argument("--root", required=True)
     ap.add_argument("--port-file", required=True)
     ap.add_argument("--mode-file", required=True)
+    ap.add_argument("--port", type=int, default=0)
     args = ap.parse_args()
 
-    srv = ReusableTCPServer(("127.0.0.1", 0), make_handler(args.root, args.mode_file))
+    srv = ReusableTCPServer(("127.0.0.1", args.port), make_handler(args.root, args.mode_file))
     port = srv.server_address[1]
     tmp = args.port_file + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:

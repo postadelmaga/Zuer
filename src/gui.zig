@@ -279,7 +279,7 @@ pub fn main(init: std.process.Init) !void {
             return;
         } else if (std.mem.eql(u8, a, "-f") or std.mem.eql(u8, a, "--follow")) {
             follow = true;
-        } else if (comptime build_options.update_test_hooks and std.mem.eql(u8, a, "--test-update-apply")) {
+        } else if (build_options.update_test_hooks and std.mem.eql(u8, a, "--test-update-apply")) {
             test_auto_apply = true;
         } else if (builtin.os.tag == .macos and std.mem.startsWith(u8, a, "-psn_")) {
             // Numero di processo che i macOS più vecchi passano ai lanci dal Finder.
