@@ -523,7 +523,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/Zuer/scripts/update-test-server.py" --root "$E2E/srv" --port-file "$E2E/port" --mode-file "$E2E/mode" > "$E2E/srv.log" 2>&1 &
           SRV_PID=$!
           trap 'kill "$SRV_PID" 2>/dev/null || true; chmod -R u+w "$E2E" 2>/dev/null || true; pkill -x zuer-gui || true' EXIT
-          for _ in $(seq 1 50); do [[ -s "$E2E/port" ]] && break; sleep 0.1; done
+          for _ in $(seq 1 300); do [[ -s "$E2E/port" ]] && break; sleep 0.1; done
           PORT="$(cat "$E2E/port")"
 
           # Compila la build di prova 0.0.1-test (chiave, URL e hook SOLO via opzioni di build).
@@ -939,7 +939,7 @@ jobs:
             --root "$(cygpath -w "$E2E/srv")" --port-file "$(cygpath -w "$E2E/port")" --mode-file "$(cygpath -w "$E2E/mode")" > "$E2E/srv.log" 2>&1 &
           SRV_PID=$!
           trap 'kill "$SRV_PID" 2>/dev/null || true; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true' EXIT
-          for _ in $(seq 1 50); do [[ -s "$E2E/port" ]] && break; sleep 0.1; done
+          for _ in $(seq 1 300); do [[ -s "$E2E/port" ]] && break; sleep 0.1; done
           PORT="$(tr -d '\r\n' < "$E2E/port")"
           # Il server risponde al curl di sistema? Meglio saperlo prima della build.
           /c/Windows/System32/curl.exe -q -fsS --max-time 10 "http://127.0.0.1:$PORT/manifest.json" | head -c 200 || { cat "$E2E/srv.log"; echo "::error::il server di prova non risponde"; exit 1; }

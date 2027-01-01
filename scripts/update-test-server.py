@@ -20,6 +20,12 @@ class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def server_bind(self):
+        # HTTPServer.server_bind chiama socket.getfqdn(): una ricerca DNS inversa che su
+        # macOS può durare molti secondi. Il nome qui non serve.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 def make_handler(root: str, mode_file: str):
     class Handler(http.server.BaseHTTPRequestHandler):
