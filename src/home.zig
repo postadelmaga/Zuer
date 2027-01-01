@@ -692,6 +692,7 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
     var open_path: ?[]u8 = null;
     var open_is_dir = false;
     var remove_path: ?[]u8 = null;
+    var open_update_card = false;
     var consumed = true;
 
     const defs = actionDefs(has_video);
@@ -760,9 +761,8 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
                     const mx = state.last_x;
                     const my = state.last_y;
                     if (state.shared.update.hasNotice() and update_popup.home_rect.hit(mx, my)) {
-                        state.shared.mutex.unlock(state.io);
-                        update_popup.openCard(state);
-                        return .handled;
+                        open_update_card = true;
+                        break :hit;
                     }
                     if (h.scroll.onPress(geom(lay), mx, my)) {
                         state.shared.file_changed = true;
@@ -802,7 +802,9 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
         }
     }
 
-    if (act_run) |a| {
+    if (open_update_card) {
+        update_popup.openCard(state);
+    } else if (act_run) |a| {
         return runAction(state, a);
     } else if (remove_path) |p| {
         defer state.gpa.free(p);
