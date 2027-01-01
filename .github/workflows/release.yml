@@ -496,7 +496,10 @@ jobs:
             ]
           }
           JSON
-          openssl pkeyutl -sign -inkey "$E2E/keys/updater-private.pem" -rawin -in "$E2E/srv/manifest.json" -out "$E2E/srv/manifest.json.sig"
+          # L'openssl di macOS è LibreSSL, senza `-rawin`: serve quello di Homebrew.
+          OSSL=""; for o in "$(brew --prefix)"/opt/openssl@*/bin/openssl; do [[ -x "$o" ]] && OSSL="$o"; done
+          [[ -n "$OSSL" ]] || { echo "::error::OpenSSL di Homebrew assente"; exit 1; }
+          "$OSSL" pkeyutl -sign -inkey "$E2E/keys/updater-private.pem" -rawin -in "$E2E/srv/manifest.json" -out "$E2E/srv/manifest.json.sig"
           echo ok > "$E2E/mode"
           python3 "$GITHUB_WORKSPACE/Zuer/scripts/update-test-server.py" --root "$E2E/srv" --port-file "$E2E/port" --mode-file "$E2E/mode" > "$E2E/srv.log" 2>&1 &
           SRV_PID=$!
@@ -797,7 +800,9 @@ jobs:
           "$UDIR/feature-probe.exe" doc "$(W "$D/prova.docx")" "$(W "$D/prova.xlsx")" "$(W "$D/prova.pptx")" "$(W "$D/prova.odt")" "$(W "$D/prova.ods")" "$(W "$D/cubo.obj")" "$(W "$D/prova.txt")" "$(W "$D/clip.mp4")"
           # PDF (PDFium) e immagini (stb, libwebp, nanosvg, WIC): le stesse prove di Linux e macOS.
           bash "$GITHUB_WORKSPACE/Zuer/scripts/pdf-check.sh" "$UDIR/feature-probe.exe" "$D"
-          ZUER_PDFIUM=none "$UDIR/feature-probe.exe" fail "$(W "$D/prova.pdf")" "pdfium.dll"
+          # Copia mai aperta: prova.pdf è già nella cache delle pagine e si aprirebbe senza DLL.
+          cp "$D/prova.pdf" "$D/senza-pdfium.pdf"
+          ZUER_PDFIUM=none "$UDIR/feature-probe.exe" fail "$(W "$D/senza-pdfium.pdf")" "pdfium.dll"
           bash "$GITHUB_WORKSPACE/Zuer/scripts/image-check.sh" "$UDIR/feature-probe.exe" "$GITHUB_WORKSPACE/Zuer/tests/images"
           bash "$GITHUB_WORKSPACE/Zuer/scripts/office-check.sh" "$UDIR/feature-probe.exe" "$GITHUB_WORKSPACE/Zuer/tests/office"
           # Ogni formato che la FFmpeg ridotta del pacchetto deve aprire (audio muto, sulla
