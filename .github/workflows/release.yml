@@ -621,7 +621,8 @@ jobs:
           set -euo pipefail
           curl -fsSL --retry 6 --retry-delay 20 --retry-all-errors -o zig.zip "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-windows-$ZIG_VERSION.zip"
           echo "b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428  zig.zip" | sha256sum -c -
-          unzip -q zig.zip -d "$RUNNER_TEMP"
+          # Il tar di Windows (bsdtar) legge gli zip: `unzip` non c'è più nei runner.
+          /c/Windows/System32/tar.exe -xf zig.zip -C "$(cygpath -w "$RUNNER_TEMP")"
           echo "$(cygpath -w "$RUNNER_TEMP/zig-x86_64-windows-$ZIG_VERSION")" >> "$GITHUB_PATH"
           # glslc (shader), objdump (verifica import), ImageMagick (icona) da MSYS2; il
           # loader Vulkan di MSYS2 serve SOLO alla prova "loader senza driver".
