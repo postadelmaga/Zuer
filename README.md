@@ -8,8 +8,7 @@ documents, spreadsheets, images, video, audio, 3D models and archives.
 Zuer runs on **Linux**, **Windows** and **macOS** (Apple Silicon and Intel). Its interface is
 in Italian.
 
-The current release is **0.4.0** ([release notes](RELEASE.md)). This page describes the latest
-source code, which has features that 0.4.0 doesn't: see [Unreleased](CHANGELOG.md#unreleased).
+The current release is **0.5.0** ([release notes](RELEASE.md)).
 
 ## What it opens
 
@@ -89,7 +88,7 @@ With the mouse:
 
 ## Updates
 
-*Available from the release after 0.4.0.*
+*Available from version 0.5.0.*
 
 Zuer checks GitHub for a new release about 10 seconds after it starts, at most once every
 24 hours. When there is one, a small button appears next to the file name and a line on

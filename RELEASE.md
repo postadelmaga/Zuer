@@ -1,30 +1,48 @@
-# Zuer 0.4.0
+# Zuer 0.5.0
 
-## What's new since 0.3.0
+## What's new since 0.4.0
 
-- **The window takes the shape of the content.** Videos, images and PDF pages keep their
-  proportions while you resize, without black bars. Text, tables and 3D models stay free.
-- **Zoom resizes the window.** On an image, the wheel or `+`/`-` grows and shrinks the window
-  around it. At the edge of the screen, zooming continues inside.
-- **PDFs read by scrolling.** In full screen the page fills the width of the screen, and the
-  wheel moves on to the next page. Zoom is now `Ctrl` + wheel.
-- **Drag and drop.** Drop a file or a folder on the window to open it.
-- **New YouTube and file browser panels**, with a queue counter, quality selector, two-line
-  titles and file details.
-- **Faster YouTube.** The first frame arrives in about 3.5 s instead of 15, subtitles in about
-  0.6 s.
-- **macOS**: moving between files with the arrows no longer plays the system alert.
+**New**
 
-Not tested on real machines: drag and drop on Windows and macOS, and the macOS alert fix.
+- Start screen with recent files, when Zuer starts without a file.
+- Find with `Ctrl+F` in text, code, Markdown, tables and PDFs (not in PDFs on macOS).
+- Light and dark theme: follows the system, `t` switches.
+- Animated GIF, WebP and APNG, with pause.
+- Transparent images, with a choice of backgrounds (`v`).
+- Links in Markdown, and `Backspace` to go back.
+- `Ctrl+C` copies images and PDF pages as PNG; clicking the file name shows the file in its
+  folder.
+- Pitch control by semitones (`+` `-` `0` in audio and video).
+- Opening single entries from 7z, RAR and other archives; PLY and `.gltf` models.
+- File browser: filter, sorting and up to 100,000 entries.
+- PDF page jump, and a badge when content is incomplete.
+- Automatic updates: on Windows and macOS Zuer can install them, on Linux it tells you.
+
+**Better**
+
+- Images are converted to sRGB from their color profile, HEIC and AVIF included.
+- Sharp images and PDFs at deep zoom; on Linux, zooming uses the GPU.
+- Faster opening, PDF page changes and thumbnails; quicker response to the first key.
+- `-f` reacts at once to file changes and follows log rotation.
+- `install.sh` leaves your file associations alone when updating.
+
+**Fixed**
+
+- Many crashes, freezes and memory leaks, especially with damaged or hostile files.
+- Files and folders with `#` in the name.
+- On Linux, leaving a track no longer freezes the window when there is no audio output.
+
+Updates inside Zuer work from this version on: to move from 0.4.0 to 0.5.0, download the package
+below.
 
 ## Packages
 
 | System | File |
 |---|---|
-| macOS 13 or later, Apple Silicon | `zuer-0.4.0-macos-arm64.tar.gz` |
-| macOS 13 or later, Intel | `zuer-0.4.0-macos-x86_64.tar.gz` |
-| Windows 10/11, x64 | `zuer-0.4.0-windows-x64-setup.exe` |
-| Ubuntu 26.04 LTS, x64 | `zuer-0.4.0-ubuntu26.04-amd64.deb` |
+| macOS 13 or later, Apple Silicon | `zuer-0.5.0-macos-arm64.tar.gz` |
+| macOS 13 or later, Intel | `zuer-0.5.0-macos-x86_64.tar.gz` |
+| Windows 10/11, x64 | `zuer-0.5.0-windows-x64-setup.exe` |
+| Ubuntu 26.04 LTS, x64 | `zuer-0.5.0-ubuntu26.04-amd64.deb` |
 
 For other Linux distributions, build from
 [source](https://github.com/postadelmaga/Zuer#building-on-linux).
@@ -58,7 +76,7 @@ To uninstall, go to Settings → Installed apps.
 
 ### Ubuntu
 
-Run `sudo apt install ./zuer-0.4.0-ubuntu26.04-amd64.deb`. It works only on Ubuntu 26.04. To
+Run `sudo apt install ./zuer-0.5.0-ubuntu26.04-amd64.deb`. It works only on Ubuntu 26.04. To
 uninstall, run `sudo apt remove zuer`.
 
 ### Checking the download
@@ -67,14 +85,14 @@ In the folder with the files:
 
 - Linux: `sha256sum -c SHA256SUMS --ignore-missing`
 - macOS: `shasum -a 256 -c SHA256SUMS`
-- Windows: compare with `Get-FileHash .\zuer-0.4.0-windows-x64-setup.exe`
+- Windows: compare with `Get-FileHash .\zuer-0.5.0-windows-x64-setup.exe`
 
 ### Cache and licenses
 
 Zuer keeps a cache in `~/.cache/zuer` (`%LOCALAPPDATA%\zuer` on Windows). You can delete it at
 any time.
 
-Zuer is licensed under AGPL-3.0-or-later. Its source is the `v0.4.0` tag. Every package
+Zuer is licensed under AGPL-3.0-or-later. Its source is the `v0.5.0` tag. Every package
 includes the license texts of the third-party components, also listed in
-[THIRD-PARTY-NOTICES.txt](https://github.com/postadelmaga/Zuer/blob/v0.4.0/THIRD-PARTY-NOTICES.txt).
+[THIRD-PARTY-NOTICES.txt](https://github.com/postadelmaga/Zuer/blob/v0.5.0/THIRD-PARTY-NOTICES.txt).
 FFmpeg comes with its exact commit and build options in `FFmpeg-SOURCE.txt`.

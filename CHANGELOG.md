@@ -7,7 +7,7 @@ Full notes for the current release are in [RELEASE.md](RELEASE.md). The numberin
 The original notes, in Italian, are in the git history:
 `git show 2d746b2:docs/rilasci/RELEASE-1.1.0.md`.
 
-## Unreleased
+## 0.5.0 — 2027-01
 
 **New**
 
@@ -42,7 +42,7 @@ The original notes, in Italian, are in the git history:
 ## 0.4.0 — 2026-11-17
 
 Window shaped like the content, zoom that resizes the window, PDF scrolling, drag and drop,
-new YouTube and file browser panels. See [RELEASE.md](RELEASE.md).
+new YouTube and file browser panels, and faster YouTube.
 
 ## 0.3.0 — 2026-11-14
 

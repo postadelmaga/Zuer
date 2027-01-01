@@ -127,20 +127,21 @@ must pixel "$(W "$IMG/gray-linear.jpg")" 0.75 0.5 188 188 188 12
 # Spazi colore non-RGB (CMYK e CIELab): ImageMagick con pam:- deve convertirli in
 # sRGB (mai leggere CMYK come RGBA o Lab come RGB grezzo). Su Windows WIC gestisce
 # CMYK ma non i TIFF CIELab.
-# Su macOS ImageIO usa i profili di sistema (CMYK generico, Lab D50) e non la formula
-# semplice: i colori giusti lì sono altri, misurati sul runner.
+# ImageIO (macOS) e WIC (Windows) usano i profili di sistema e non la formula semplice:
+# i colori giusti lì sono altri, misurati sui runner.
 if [[ $OS == macos ]]; then
   must pixel "$(W "$IMG/cmyk.tiff")" 0.25 0.5 216 35 42 24
   must pixel "$(W "$IMG/cmyk.tiff")" 0.75 0.5 41 45 120 24
   must pixel "$(W "$IMG/lab.tiff")" 0.25 0.5 250 0 7 24
   must pixel "$(W "$IMG/lab.tiff")" 0.75 0.5 91 0 255 24
+elif [[ $OS == windows ]]; then
+  must pixel "$(W "$IMG/cmyk.tiff")" 0.25 0.5 228 50 43 24
+  must pixel "$(W "$IMG/cmyk.tiff")" 0.75 0.5 66 40 116 24
 else
   must pixel "$(W "$IMG/cmyk.tiff")" 0.25 0.5 255 0 0 24
   must pixel "$(W "$IMG/cmyk.tiff")" 0.75 0.5 0 0 255 24
-  if [[ $OS != windows ]]; then
-    must pixel "$(W "$IMG/lab.tiff")" 0.25 0.5 255 0 0 24
-    must pixel "$(W "$IMG/lab.tiff")" 0.75 0.5 0 0 255 24
-  fi
+  must pixel "$(W "$IMG/lab.tiff")" 0.25 0.5 255 0 0 24
+  must pixel "$(W "$IMG/lab.tiff")" 0.75 0.5 0 0 255 24
 fi
 OUT="$(run doc "$(W "$IMG/orient6.jpg")")"; echo "$OUT"
 grep -q 'immagine 80x160' <<<"$OUT" || { echo "FALLITO: orient6.jpg non ruotata (attese 80x160 da 200x100)"; FAIL=1; }
