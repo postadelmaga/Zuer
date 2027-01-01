@@ -892,6 +892,7 @@ jobs:
       - name: Prova aggiornamento in-app Windows (0.0.1-test → ${{ needs.meta.outputs.version }})
         run: |
           set -euo pipefail
+          # `//F`: Git Bash trasformerebbe `/F` in un percorso.
           E2E="$RUNNER_TEMP/upd-e2e"; rm -rf "$E2E"; mkdir -p "$E2E/srv/v$VERSION" "$E2E/localapp" "$E2E/moved"
           PKG="zuer-$VERSION-windows-x64-setup.exe"
           cp "$RUNNER_TEMP/dist/$PKG" "$E2E/srv/v$VERSION/$PKG"
@@ -916,18 +917,20 @@ jobs:
           python "$(cygpath -w "$GITHUB_WORKSPACE/Zuer/scripts/update-test-server.py")" \
             --root "$(cygpath -w "$E2E/srv")" --port-file "$(cygpath -w "$E2E/port")" --mode-file "$(cygpath -w "$E2E/mode")" > "$E2E/srv.log" 2>&1 &
           SRV_PID=$!
-          trap 'kill "$SRV_PID" 2>/dev/null || true; taskkill /F /IM zuer-gui.exe > /dev/null 2>&1 || true' EXIT
+          trap 'kill "$SRV_PID" 2>/dev/null || true; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true' EXIT
           for _ in $(seq 1 50); do [[ -s "$E2E/port" ]] && break; sleep 0.1; done
           PORT="$(tr -d '\r\n' < "$E2E/port")"
 
           # Compila 0.0.1-test con chiave, URL e hook SOLO da opzioni di build.
+          export PKG_CONFIG="$(cygpath -w /c/msys64/ucrt64/bin/pkg-config.exe)" # come nella build vera
+          mkdir -p "$RUNNER_TEMP/no-pc"; export PKG_CONFIG_LIBDIR="$(cygpath -w "$RUNNER_TEMP/no-pc")" PKG_CONFIG_PATH=
           (cd "$GITHUB_WORKSPACE/Zuer" && zig build gui -Dtarget=x86_64-windows -Doptimize=ReleaseFast \
             -Dupdate-test-key="$PUB_HEX" -Dupdate-test-url="http://127.0.0.1:$PORT/" \
             -Dupdate-test-version="0.0.1-test" -Dupdate-test-hooks=true \
             --prefix "$E2E/old-prefix")
 
-          DIR="$(cygpath -w "$RUNNER_TEMP/inst")"
-          UDIR="$(cygpath -u "$DIR")"
+          # La cartella installata dal passo precedente.
+          DIR='C:\zuer-ci'; UDIR=/c/zuer-ci
           # Sostituisce l'eseguibile installato con 0.0.1-test + DLL fittizia vecchia per
           # verificare che NSIS ripulisca le vecchie decoder_*.dll durante l'aggiornamento.
           cp "$E2E/old-prefix/bin/zuer-gui.exe" "$UDIR/zuer-gui.exe"
@@ -945,21 +948,21 @@ jobs:
           # 1. Firma falsa rifiutata.
           echo bad-sig > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/bad-sig.log" 2>&1 & P=$!
-          sleep 5; taskkill /F /IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
+          sleep 5; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
           grep -q '\[update-test\] check=network_error' "$E2E/bad-sig.log" || { cat "$E2E/bad-sig.log"; echo "::error::firma falsa non rifiutata"; exit 1; }
           check_old_alive
 
           # 2. Download interrotto a metà.
           echo drop > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/drop.log" 2>&1 & P=$!
-          sleep 7; taskkill /F /IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
+          sleep 7; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
           grep -q '\[update-test\] result=failed' "$E2E/drop.log" || { cat "$E2E/drop.log"; echo "::error::download interrotto non fallito pulitamente"; exit 1; }
           check_old_alive
 
           # 3. Cartella diversa da HKCU\Software\Zuer\InstallDir (copia spostata) → solo notifica (self=0).
           echo ok > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$E2E/moved/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/moved.log" 2>&1 & P=$!
-          sleep 5; taskkill /F /IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
+          sleep 5; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
           grep -q '\[update-test\] available version='"$VERSION"' self=0' "$E2E/moved.log" || { cat "$E2E/moved.log"; echo "::error::copia spostata non trattata come solo notifica"; exit 1; }
           check_old_alive
 
@@ -968,7 +971,7 @@ jobs:
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_NO_UPDATE_CHECK=1 "$UDIR/zuer-gui.exe" "$TEST_FILE" > "$E2E/inst1.log" 2>&1 & P1=$!
           sleep 2
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/inst2.log" 2>&1 & P2=$!
-          sleep 6; taskkill /F /IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P2" "$P1" 2>/dev/null || true
+          sleep 6; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P2" "$P1" 2>/dev/null || true
           grep -q '\[update-test\] result=blocked_instances' "$E2E/inst2.log" || { cat "$E2E/inst2.log"; echo "::error::seconda istanza non bloccata"; exit 1; }
           check_old_alive
 
@@ -976,6 +979,7 @@ jobs:
           echo ok > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/ok.log" 2>&1 & P=$!
           for _ in $(seq 1 80); do kill -0 "$P" 2>/dev/null || break; sleep 0.5; done
+          kill -9 "$P" 2>/dev/null || true # se è ancora viva, l'aggiornamento non è riuscito
           wait "$P" 2>/dev/null || true
           grep -q '\[update-test\] result=restarting' "$E2E/ok.log" || { cat "$E2E/ok.log"; echo "::error::aggiornamento Windows non arrivato a restarting"; exit 1; }
           # Attende la fine dell'installer PRIMA di lanciare l'exe: un `--version` durante
@@ -993,15 +997,16 @@ jobs:
           [[ ! -e "$UDIR/decoder_obsolete_test.dll" ]] || { echo "::error::vecchia decoder_*.dll non rimossa da NSIS"; exit 1; }
           sleep 3
           [[ ! -e "$E2E/localapp/zuer/aggiornamenti/reopen.txt" ]] || { echo "::error::reopen.txt non consumato dopo il riavvio"; exit 1; }
-          taskkill /F /IM zuer-gui.exe > /dev/null 2>&1 || true
+          taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true
           sleep 1
           grep -q "prova-riapertura.txt" "$E2E/localapp/zuer/recenti" || { echo "::error::file non riaperto dopo il riavvio Windows"; exit 1; }
           echo "ok: aggiornamento in-app Windows verificato su tutti gli scenari"
       - name: Disinstallazione pulita Windows
+        env:
+          MSYS_NO_PATHCONV: "1" # /S e _?= vanno al programma così come sono
         run: |
           set -euo pipefail
-          DIR="$(cygpath -w "$RUNNER_TEMP/inst")"
-          UDIR="$(cygpath -u "$DIR")"
+          DIR='C:\zuer-ci'; UDIR=/c/zuer-ci
           "$UDIR/uninstall.exe" /S "_?=$DIR"
           if reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zuer' >/dev/null 2>&1; then
             echo "::error::voce di disinstallazione rimasta"; exit 1; fi
