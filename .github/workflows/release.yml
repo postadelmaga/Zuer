@@ -571,7 +571,7 @@ jobs:
           sleep 1
           grep -q "prova-riapertura.txt" "$E2E/home/.cache/zuer/recenti" || { echo "::error::file non riaperto dopo il riavvio"; exit 1; }
           echo "ok: aggiornamento in-app macOS ($ARCH) verificato su tutti gli scenari"
-      # Kit per le prove manuali su hardware fisico (docs/prove-hardware.md): non
+      # Kit per le prove manuali su hardware fisico (docs/hardware-tests.md): non
       # è un pacchetto, non va nella release.
       - name: Kit di prova
         shell: bash
@@ -579,7 +579,7 @@ jobs:
           K="$RUNNER_TEMP/kit/zuer-prove"; mkdir -p "$K"
           cp "$GITHUB_WORKSPACE/Zuer/zig-out/bin/feature-probe" "$K/"
           cp -r "$GITHUB_WORKSPACE/Zuer/scripts/"{pdf,image,office}-check.sh "$GITHUB_WORKSPACE/Zuer/scripts/make-test-docs.py" \
-                "$GITHUB_WORKSPACE/Zuer/tests/images" "$GITHUB_WORKSPACE/Zuer/tests/office" "$GITHUB_WORKSPACE/Zuer/docs/prove-hardware.md" "$K/"
+                "$GITHUB_WORKSPACE/Zuer/tests/images" "$GITHUB_WORKSPACE/Zuer/tests/office" "$GITHUB_WORKSPACE/Zuer/docs/hardware-tests.md" "$K/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prove-macos-${{ matrix.arch }}
@@ -818,7 +818,7 @@ jobs:
           # invalida davvero il flusso è il riavvio del servizio audio: disattivare
           # l'endpoint con pnputil lascia il flusso aperto (provato: 0 riaperture) e
           # VB-CABLE non si rimuove né si disattiva senza riavvio (pnputil: 194). La
-          # rimozione fisica (USB, Bluetooth) è in docs/prove-hardware.md, sezione 2.
+          # rimozione fisica (USB, Bluetooth) è in docs/hardware-tests.md, sezione 2.
           # Riavvio del servizio audio (aggiornamento driver, crash di audiodg): il flusso
           # deve accorgersene (audio-survive esige almeno una riapertura) e riprendere.
           "$UDIR/feature-probe.exe" audio-survive "$(W "$D/tono.m4a")" 14 > survive2.log 2>&1 & SP=$!
@@ -1004,7 +1004,7 @@ jobs:
           LEFT="$(ls "$UDIR" | grep -v '^uninstall.exe$' || true)"
           [[ -z "$LEFT" ]] || { echo "::error::file rimasti: $LEFT"; exit 1; }
           echo "disinstallazione pulita"
-      # Kit per le prove manuali su hardware fisico (docs/prove-hardware.md): non
+      # Kit per le prove manuali su hardware fisico (docs/hardware-tests.md): non
       # è un pacchetto, non va nella release.
       - name: Kit di prova
         shell: bash
@@ -1012,7 +1012,7 @@ jobs:
           K="$RUNNER_TEMP/kit/zuer-prove"; mkdir -p "$K"
           cp "$RUNNER_TEMP/probe/bin/feature-probe.exe" "$K/"
           cp -r "$GITHUB_WORKSPACE/Zuer/scripts/"{pdf,image,office}-check.sh "$GITHUB_WORKSPACE/Zuer/scripts/make-test-docs.py" \
-                "$GITHUB_WORKSPACE/Zuer/tests/images" "$GITHUB_WORKSPACE/Zuer/tests/office" "$GITHUB_WORKSPACE/Zuer/docs/prove-hardware.md" "$K/"
+                "$GITHUB_WORKSPACE/Zuer/tests/images" "$GITHUB_WORKSPACE/Zuer/tests/office" "$GITHUB_WORKSPACE/Zuer/docs/hardware-tests.md" "$K/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prove-windows-x64
@@ -1297,7 +1297,7 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "Commit \`$COMMIT\` (Zicro \`$ZICRO\`). Pacchetti **non firmati**: vedi la sezione Distribuzione."
+            echo "Commit \`$COMMIT\` (Zicro \`$ZICRO\`). The packages are **not signed**: see Packages below."
             echo
             echo '```'; cat dist/SHA256SUMS; echo '```'
             echo

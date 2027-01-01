@@ -1,13 +1,13 @@
-Zuer — componenti di terze parti compilati nei binari
-=====================================================
+Zuer — third-party components compiled into the binaries
+========================================================
 
-Zuer è distribuito sotto AGPL-3.0-or-later (file LICENSE). I binari contengono anche
-il codice seguente, con le sue licenze. Le librerie distribuite come file separati
-hanno la loro licenza accanto: FFmpeg (FFmpeg-LICENSE.txt, comprende dav1d),
-PDFium su Windows (PDFium-LICENSE.txt), MoltenVK su macOS (MoltenVK-LICENSE.txt).
+Zuer is distributed under AGPL-3.0-or-later (LICENSE file). The binaries also contain
+the code below, under its own licenses. Libraries shipped as separate files have their
+license next to them: FFmpeg (FFmpeg-LICENSE.txt, which covers dav1d), PDFium on
+Windows (PDFium-LICENSE.txt), MoltenVK on macOS (MoltenVK-LICENSE.txt).
 
 -------------------------------------------------------------------------------
-libwebp 1.5.0 — https://chromium.googlesource.com/webm/libwebp (plugin immagini)
+libwebp 1.5.0 — https://chromium.googlesource.com/webm/libwebp (image plugin)
 -------------------------------------------------------------------------------
 Copyright (c) 2010, Google Inc. All rights reserved.
 
@@ -41,7 +41,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 -------------------------------------------------------------------------------
-nanosvg — https://github.com/memononen/nanosvg (plugin immagini)
+nanosvg — https://github.com/memononen/nanosvg (image plugin)
 -------------------------------------------------------------------------------
 Copyright (c) 2013-14 Mikko Mononen memon@inside.org
 
@@ -62,11 +62,11 @@ misrepresented as being the original software.
 3. This notice may not be removed or altered from any source distribution.
 
 
-Il parser SVG di nanosvg è basato sull'esempio SVG di Anti-Grain Geometry 2.4,
+The nanosvg SVG parser is based on the Anti-Grain Geometry 2.4 SVG example,
 Copyright (C) 2002-2004 Maxim Shemanarev (McSeem) (http://www.antigrain.com/).
 
 -------------------------------------------------------------------------------
-TinySoundFont e TinyMidiLoader — https://github.com/schellingb/TinySoundFont (MIDI)
+TinySoundFont and TinyMidiLoader — https://github.com/schellingb/TinySoundFont (MIDI)
 -------------------------------------------------------------------------------
 Copyright (C) 2017-2025 Bernhard Schelling
 Based on SFZero, Copyright (C) 2012 Steve Folta (https://github.com/stevefolta/SFZero)
@@ -90,11 +90,11 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 -------------------------------------------------------------------------------
 stb_image, stb_truetype — https://github.com/nothings/stb
 -------------------------------------------------------------------------------
-Usati sotto l'alternativa B della loro doppia licenza (pubblico dominio, Unlicense).
+Used under alternative B of their dual license (public domain, Unlicense).
 
 -------------------------------------------------------------------------------
-Liberation Sans 2.1.5 — https://github.com/liberationfonts/liberation-fonts (testo del markdown,
-incorporato anche nei PDF di stampa)
+Liberation Sans 2.1.5 — https://github.com/liberationfonts/liberation-fonts (Markdown text,
+also embedded in printed PDFs)
 -------------------------------------------------------------------------------
 Digitized data copyright (c) 2010 Google Corporation
 	with Reserved Font Arimo, Tinos and Cousine.
@@ -200,8 +200,8 @@ DEALINGS IN THE FONT SOFTWARE.
 
 
 -------------------------------------------------------------------------------
-Hack — https://github.com/source-foundry/Hack (testo monospazio, incorporato anche
-nei PDF di stampa)
+Hack — https://github.com/source-foundry/Hack (monospace text, also
+embedded in printed PDFs)
 -------------------------------------------------------------------------------
 The work in the Hack project is Copyright 2018 Source Foundry Authors and licensed under the MIT License
 

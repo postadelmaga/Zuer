@@ -5,10 +5,11 @@
 A fast file viewer written in Zig. Open a file or a folder and see it right away:
 documents, spreadsheets, images, video, audio, 3D models and archives.
 
-Zuer runs on **Linux**, **Windows** and **macOS** (Apple Silicon and Intel). The current
-release is **0.4.0**; see the [release notes](RELEASE.md).
+Zuer runs on **Linux**, **Windows** and **macOS** (Apple Silicon and Intel). Its interface is
+in Italian.
 
-The app's interface is in Italian, and so are the documents linked from this page.
+The current release is **0.4.0** ([release notes](RELEASE.md)). This page describes the latest
+source code, which has features that 0.4.0 doesn't: see [Unreleased](CHANGELOG.md#unreleased).
 
 ## What it opens
 
@@ -18,13 +19,13 @@ The app's interface is in Italian, and so are the documents linked from this pag
 - **Images**: PNG, JPEG, WebP, GIF, SVG, HEIC, AVIF, TIFF, camera RAW and more
 - **Video and audio**: MP4, MKV, WebM, MOV, AVI, MP3, FLAC, WAV, Ogg, MIDI and many more
 - **3D models**: OBJ, STL, glTF/GLB, PLY
-- **Archives**: ZIP, TAR (compressed or not), 7z, RAR, ISO and more. Zuer lists the
-  contents, and opens single files from ZIP and TAR
+- **Archives**: ZIP, TAR (compressed or not), 7z, RAR, ISO and more, with their contents and
+  single files
 - **YouTube**: search and watch, if [yt-dlp](https://github.com/yt-dlp/yt-dlp) is installed
 
 Zuer recognizes common formats by their content, even when the extension is missing or
 wrong. The full list, with the differences between systems, is in
-[docs/formati.md](docs/formati.md).
+[docs/formats.md](docs/formats.md).
 
 ## Download
 
@@ -41,13 +42,7 @@ Get a package from the [releases page](https://github.com/postadelmaga/Zuer/rele
 On Ubuntu, install it with `sudo apt install ./zuer-<version>-ubuntu26.04-amd64.deb`.
 
 The packages are not signed with an Apple or Microsoft certificate, so your system warns
-you the first time. To open Zuer on macOS:
-
-- **macOS 15 or later**: open Zuer and dismiss the warning. Then go to System Settings →
-  Privacy & Security and choose **Open Anyway**.
-- **macOS 13 and 14**: right-click `Zuer.app`, then choose **Open**.
-
-On Windows, if SmartScreen appears, choose **More info**, then **Run anyway**.
+you the first time. Here is [how to open Zuer anyway](RELEASE.md#packages).
 
 On Windows and macOS, Zuer appears under "Open with" and leaves your default apps alone.
 On Linux, the first run of `install.sh` makes it the default for images, text, CSV,
@@ -122,18 +117,17 @@ zig build -Doptimize=ReleaseFast   # build
 ./install.sh --uninstall           # uninstall
 ```
 
-More for developers, in Italian:
+More for developers:
 
-- [docs/sviluppo.md](docs/sviluppo.md): system dependencies, Windows and macOS builds,
+- [docs/development.md](docs/development.md): system dependencies, Windows and macOS builds,
   options and tools
-- [docs/architettura.md](docs/architettura.md): how Zuer works inside
+- [docs/architecture.md](docs/architecture.md): how Zuer works inside
 - [docs/roadmap.md](docs/roadmap.md): what comes next
 
 ## License
 
 Copyright © 2026 Francesco Magazzù. Zuer is free software under the **GNU Affero General
 Public License v3.0 or later** ([LICENSE](LICENSE)). Third-party components and their
-licenses are listed in [docs/sviluppo.md](docs/sviluppo.md#componenti-di-terze-parti) for
-the source code and in [RELEASE.md](RELEASE.md) for the packages.
+licenses are listed in [docs/development.md](docs/development.md#third-party-components).
 
 `SPDX-License-Identifier: AGPL-3.0-or-later`
