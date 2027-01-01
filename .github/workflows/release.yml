@@ -939,7 +939,7 @@ jobs:
           # verificare che NSIS ripulisca le vecchie decoder_*.dll durante l'aggiornamento.
           cp "$E2E/old-prefix/bin/zuer-gui.exe" "$UDIR/zuer-gui.exe"
           printf 'stale' > "$UDIR/decoder_obsolete_test.dll"
-          cp "$E2E/old-prefix/bin/zuer-gui.exe" "$E2E/moved/zuer-gui.exe"
+          cp -r "$UDIR/." "$E2E/moved/" # tutta la cartella: senza plugin Zuer non parte
           TEST_FILE="$(cygpath -w "$E2E/prova-riapertura.txt")"
           echo "file di prova aggiornamento" > "$E2E/prova-riapertura.txt"
           LAPP_W="$(cygpath -w "$E2E/localapp")"
