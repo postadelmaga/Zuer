@@ -82,11 +82,40 @@ pub fn runCaptureCapacity(allocator: std.mem.Allocator, argv: []const []const u8
 
 /// Come `runCaptureTimeout`, con un tetto ESPLICITO sui byte catturati (sempre
 /// limitato superiormente da `max_capture_bytes`): oltre, il processo viene
-/// terminato e ritorna `error.OutputTooLarge`.
+/// terminato e si ritorna `error.OutputTooLarge`.
 pub fn runCaptureLimit(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, max_bytes: usize) !RunResult {
     const cap = @min(max_bytes, max_capture_bytes);
     const hint = @min(default_capture_capacity, cap);
     return capture(allocator, argv, timeout_ms, hint, cap, null);
+}
+
+/// Come `runCaptureLimit`, interrompibile tramite `cancel`.
+pub fn runCaptureLimitCancel(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, max_bytes: usize, cancel: ?*const std.atomic.Value(bool)) !RunResult {
+    const cap = @min(max_bytes, max_capture_bytes);
+    const hint = @min(default_capture_capacity, cap);
+    return capture(allocator, argv, timeout_ms, hint, cap, cancel);
+}
+
+/// Destinazione in streaming dello stdout di `runStreamCancel` (evita di
+/// accumulare in RAM file scaricati da decine di MB).
+pub const StreamSink = struct {
+    ctx: *anyopaque,
+    write_fn: *const fn (ctx: *anyopaque, chunk: []const u8) anyerror!void,
+};
+
+/// Esegue `argv` consegnando lo stdout a `sink` in blocchi, con tetto sui byte
+/// complessivi (`max_bytes`), scadenza (`timeout_ms`) e annullamento (`cancel`).
+/// Ritorna il codice di uscita del processo.
+pub fn runStreamCancel(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    timeout_ms: u32,
+    max_bytes: u64,
+    cancel: ?*const std.atomic.Value(bool),
+    sink: StreamSink,
+) !u8 {
+    if (comptime !spawn_available) return if (argv.len == 0) error.EmptyArgv else error.CommandNotFound;
+    return sub.runStream(allocator, argv, timeout_ms, max_bytes, cancel, sink);
 }
 
 /// Su Android non si lanciano processi: un telefono non ha gli strumenti che i decoder
@@ -437,6 +466,116 @@ const sub = switch (builtin.os.tag) {
             _ = GetExitCodeProcess(pi.hProcess, &code);
             return .{ .stdout = try out.toOwnedSlice(allocator), .exit_code = @truncate(code) };
         }
+
+        fn runStream(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, max_bytes: u64, cancel: ?*const std.atomic.Value(bool), sink: StreamSink) !u8 {
+            if (argv.len == 0) return error.EmptyArgv;
+            var cmd: std.ArrayList(u8) = .empty;
+            defer cmd.deinit(allocator);
+            for (argv, 0..) |a, i| {
+                if (i != 0) try cmd.append(allocator, ' ');
+                try cmd.append(allocator, '"');
+                var bs: usize = 0;
+                for (a) |ch| {
+                    if (ch == '\\') {
+                        bs += 1;
+                        continue;
+                    }
+                    if (ch == '"') {
+                        try cmd.appendNTimes(allocator, '\\', bs * 2 + 1);
+                        try cmd.append(allocator, '"');
+                    } else {
+                        try cmd.appendNTimes(allocator, '\\', bs);
+                        try cmd.append(allocator, ch);
+                    }
+                    bs = 0;
+                }
+                try cmd.appendNTimes(allocator, '\\', bs * 2);
+                try cmd.append(allocator, '"');
+            }
+            const cmd_w = try std.unicode.utf8ToUtf16LeAllocZ(allocator, cmd.items);
+            defer allocator.free(cmd_w);
+
+            const sa = SECURITY_ATTRIBUTES{ .nLength = @sizeOf(SECURITY_ATTRIBUTES), .lpSecurityDescriptor = null, .bInheritHandle = 1 };
+            var h_read: HANDLE = null;
+            var h_write: HANDLE = null;
+            if (CreatePipe(&h_read, &h_write, &sa, 0) == 0) return error.PipeFailed;
+            defer _ = CloseHandle(h_read);
+            _ = SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
+            var job: HANDLE = CreateJobObjectW(null, null);
+            if (job != null) {
+                var jinfo: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = .{};
+                jinfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jinfo, @sizeOf(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)) == 0) {
+                    _ = CloseHandle(job);
+                    job = null;
+                }
+            }
+            defer if (job) |j| {
+                forgetJob(j);
+                _ = CloseHandle(j);
+            };
+
+            var si = STARTUPINFOW{ .cb = @sizeOf(STARTUPINFOW), .dwFlags = STARTF_USESTDHANDLES, .hStdOutput = h_write, .hStdError = null };
+            var pi: PROCESS_INFORMATION = undefined;
+            const flags = CREATE_NO_WINDOW | (if (job != null) CREATE_SUSPENDED else 0);
+            const ok = CreateProcessW(null, cmd_w, null, null, 1, flags, null, null, &si, &pi);
+            _ = CloseHandle(h_write);
+            if (ok == 0) return error.CommandNotFound;
+            defer _ = CloseHandle(pi.hProcess);
+            defer _ = CloseHandle(pi.hThread);
+
+            if (job) |j| {
+                if (AssignProcessToJobObject(j, pi.hProcess) != 0) {
+                    noteJob(j);
+                } else {
+                    _ = CloseHandle(j);
+                    job = null;
+                }
+                _ = ResumeThread(pi.hThread);
+            }
+
+            var buf: [65536]u8 = undefined;
+            var total: u64 = 0;
+            const deadline: u64 = GetTickCount64() + timeout_ms;
+            while (true) {
+                if (cancel) |c| if (c.load(.acquire)) {
+                    killTree(job, pi.hProcess);
+                    return error.Canceled;
+                };
+                var avail: u32 = 0;
+                if (PeekNamedPipe(h_read, null, 0, null, &avail, null) == 0) break;
+                if (avail > 0) {
+                    var got: u32 = 0;
+                    if (ReadFile(h_read, &buf, @min(avail, buf.len), &got, null) == 0 or got == 0) break;
+                    total += got;
+                    if (total > max_bytes) {
+                        killTree(job, pi.hProcess);
+                        return error.OutputTooLarge;
+                    }
+                    sink.write_fn(sink.ctx, buf[0..got]) catch |e| {
+                        killTree(job, pi.hProcess);
+                        return e;
+                    };
+                    continue;
+                }
+                if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
+                if (GetTickCount64() >= deadline) {
+                    killTree(job, pi.hProcess);
+                    return error.Timeout;
+                }
+                Sleep(10);
+            }
+            const now = GetTickCount64();
+            const wait_ms: u32 = if (deadline > now) @intCast(@min(deadline - now, std.math.maxInt(u32))) else 0;
+            if (WaitForSingleObject(pi.hProcess, wait_ms) == WAIT_TIMEOUT) {
+                killTree(job, pi.hProcess);
+                return error.Timeout;
+            }
+            var code: u32 = 1;
+            _ = GetExitCodeProcess(pi.hProcess, &code);
+            return @truncate(code);
+        }
     },
     else => struct {
         extern "c" fn pipe(fds: *[2]c_int) c_int;
@@ -625,6 +764,92 @@ const sub = switch (builtin.os.tag) {
             // WIFEXITED / WEXITSTATUS espansi a mano (glibc): byte basso = segnale.
             const code: u8 = if ((status & 0x7f) == 0) @intCast((status >> 8) & 0xff) else 1;
             return .{ .stdout = try out.toOwnedSlice(allocator), .exit_code = code };
+        }
+
+        fn runStream(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, max_bytes: u64, cancel: ?*const std.atomic.Value(bool), sink: StreamSink) !u8 {
+            if (argv.len == 0) return error.EmptyArgv;
+            const argvZ = try allocator.allocSentinel(?[*:0]const u8, argv.len, null);
+            defer {
+                for (argvZ[0..argv.len]) |a| if (a) |p| allocator.free(std.mem.span(p));
+                allocator.free(argvZ);
+            }
+            @memset(argvZ[0..argv.len], null);
+            for (argv, 0..) |a, i| argvZ[i] = (try allocator.dupeSentinel(u8, a, 0)).ptr;
+
+            var fds: [2]c_int = undefined;
+            if (pipeCloexec(&fds) != 0) return error.PipeFailed;
+            const read_fd = fds[0];
+            const write_fd = fds[1];
+            var read_fd_open = true;
+            defer if (read_fd_open) {
+                _ = close(read_fd);
+            };
+
+            var fa: [256]u8 align(16) = undefined;
+            if (posix_spawn_file_actions_init(&fa) != 0) {
+                _ = close(write_fd);
+                return error.SpawnInit;
+            }
+            defer _ = posix_spawn_file_actions_destroy(&fa);
+            _ = posix_spawn_file_actions_adddup2(&fa, write_fd, 1);
+            _ = posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", 1, 0);
+            _ = posix_spawn_file_actions_addclose(&fa, read_fd);
+            _ = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", 0, 0);
+
+            var attr: [512]u8 align(16) = undefined;
+            const use_attr = posix_spawnattr_init(&attr) == 0;
+            defer if (use_attr) {
+                _ = posix_spawnattr_destroy(&attr);
+            };
+            if (use_attr) {
+                if (comptime own_session) {
+                    _ = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+                } else {
+                    _ = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+                    _ = posix_spawnattr_setpgroup(&attr, 0);
+                }
+            }
+
+            var pid: c_int = 0;
+            const rc = posix_spawnp(&pid, argvZ[0].?, &fa, if (use_attr) @ptrCast(&attr) else null, argvZ.ptr, environ);
+            _ = close(write_fd);
+            if (rc != 0) return if (rc == 2) error.CommandNotFound else error.SpawnFailed;
+            if (use_attr) noteGroup(pid);
+
+            var reaped = false;
+            errdefer if (!reaped) {
+                if (read_fd_open) {
+                    _ = close(read_fd);
+                    read_fd_open = false;
+                }
+                _ = kill(if (use_attr) -pid else pid, 9);
+                if (use_attr) forgetGroup(pid);
+                _ = waitpid(pid, null, 0);
+            };
+
+            var buf: [65536]u8 = undefined;
+            var total: u64 = 0;
+            const deadline: i64 = nowMs() + timeout_ms;
+            var pfd = [1]PollFd{.{ .fd = read_fd, .events = POLLIN, .revents = 0 }};
+            while (true) {
+                if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
+                const remaining = deadline - nowMs();
+                if (remaining <= 0) return error.Timeout;
+                const slice: i64 = if (cancel != null) @min(remaining, 50) else remaining;
+                const pr = poll(&pfd, 1, @intCast(@min(slice, std.math.maxInt(c_int))));
+                if (pr <= 0) continue;
+                const n = read(read_fd, &buf, buf.len);
+                if (n <= 0) break;
+                total += @intCast(n);
+                if (total > max_bytes) return error.OutputTooLarge;
+                try sink.write_fn(sink.ctx, buf[0..@intCast(n)]);
+            }
+
+            if (use_attr) forgetGroup(pid);
+            var status: c_int = 0;
+            _ = waitpid(pid, &status, 0);
+            reaped = true;
+            return if ((status & 0x7f) == 0) @intCast((status >> 8) & 0xff) else 1;
         }
 
         const WNOHANG: c_int = 1;
