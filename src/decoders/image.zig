@@ -108,8 +108,8 @@ pub fn decodeWithMax(path: []const u8, file_bytes: []const u8, filename: []const
         if (decodeIco(file_bytes, filename, max_dim, allocator)) |img| {
             return .{ .image = img };
         } else |e| last_err = e;
-    } else if (decodeNative(file_bytes, filename, max_dim, allocator)) |img| {
-        return .{ .image = toSrgb(img, file_bytes, filename, allocator) };
+    } else if (decodeNative(file_bytes, filename, max_dim, allocator)) |nat| {
+        return .{ .image = if (nat.color_managed) nat.img else toSrgb(nat.img, file_bytes, filename, allocator) };
     } else |e| {
         last_err = e;
     }
@@ -233,7 +233,7 @@ fn decodeWithRsvg(path: []const u8, filename: []const u8, max_dim: usize, alloca
 
     if (result.exit_code != 0 or result.stdout.len == 0) return error.RsvgFailed;
 
-    return decodeNative(result.stdout, filename, svg_dim, allocator);
+    return (try decodeNative(result.stdout, filename, svg_dim, allocator)).img;
 }
 
 /// La rasterizzazione costa ~col quadrato del lato: a 4096 un SVG complesso può
@@ -403,7 +403,7 @@ fn decodeSystem(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
     } else return error.UnsupportedImageFormat;
 }
 
-fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
+fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !SystemImage {
     if (file_bytes.len == 0 or file_bytes.len > std.math.maxInt(c_int)) return error.UnsupportedImageFormat;
 
     // Fast-path runtime (dlopen su Linux): TurboJPEG con IDCT scale-on-decode e
@@ -418,7 +418,7 @@ fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
         const oh: u32 = @intCast(if (orient >= 5) ow_raw else oh_raw);
         if (raw.channels == 4 and orient <= 1 and raw.width <= max_dim and raw.height <= max_dim) {
             errdefer allocator.free(raw.pixels);
-            return .{
+            return .{ .img = .{
                 .width = raw.width,
                 .height = raw.height,
                 .pixels = raw.pixels,
@@ -426,27 +426,108 @@ fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
                 .has_alpha = false,
                 .orig_width = ow,
                 .orig_height = oh,
-            };
+            }, .color_managed = false };
         }
         defer allocator.free(raw.pixels);
         var img = try resizeToFit(raw.pixels.ptr, raw.channels, raw.has_alpha, raw.width, raw.height, orient, filename, max_dim, allocator);
         img.orig_width = ow;
         img.orig_height = oh;
-        return img;
+        return .{ .img = img, .color_managed = false };
     }
     if (try fast.decodePng(allocator, file_bytes, max_dim, max_source_pixels)) |raw| {
         if (raw.channels == 4 and raw.width <= max_dim and raw.height <= max_dim) {
             errdefer allocator.free(raw.pixels);
-            return .{
+            return .{ .img = .{
                 .width = raw.width,
                 .height = raw.height,
                 .pixels = raw.pixels,
                 .name = try allocator.dupe(u8, filename),
                 .has_alpha = if (raw.has_alpha) fit.hasTransparency(raw.pixels) else false,
-            };
+            }, .color_managed = false };
         }
         defer allocator.free(raw.pixels);
-        return resizeToFit(raw.pixels.ptr, raw.channels, raw.has_alpha, raw.width, raw.height, 1, filename, max_dim, allocator);
+        return .{ .img = try resizeToFit(raw.pixels.ptr, raw.channels, raw.has_alpha, raw.width, raw.height, 1, filename, max_dim, allocator), .color_managed = false };
+    }
+
+    // JPEG grandi su macOS (ImageIO) e Windows (WIC con riduzione DCT): prima
+    // di stb quando il lato lungo supera `max_dim`, escludendo CMYK/YCCK
+    // (`components == 4`). Ogni fallimento o simbolo mancante (JPEG troncato,
+    // Wine senza IWICBitmapSourceTransform, Darling senza Thumbnail) ripiega
+    // su stb_image. `ZUER_IMAGE_SCALED=0` forza il percorso storico.
+    if (comptime (is_macos or is_windows)) {
+        if (scaledDecodeEnabled()) {
+            if (exif.jpegHeader(file_bytes)) |jh| {
+                const src_px = std.math.mul(usize, jh.width, jh.height) catch return error.ImageTooLarge;
+                if (src_px > max_source_pixels) return error.ImageTooLarge;
+                if ((jh.components == 1 or jh.components == 3) and @max(jh.width, jh.height) > max_dim) {
+                    const ow: u32 = @intCast(if (orient >= 5) jh.height else jh.width);
+                    const oh: u32 = @intCast(if (orient >= 5) jh.width else jh.height);
+                    if (comptime is_macos) {
+                        if (try imageio.decodeScaledJpeg(allocator, file_bytes, max_dim, max_source_pixels)) |r| {
+                            // ImageIO applica già orientamento EXIF (`ThumbnailWithTransform`)
+                            // e converte verso `kCGColorSpaceSRGB` (`color_managed = true`).
+                            if (r.width <= max_dim and r.height <= max_dim) {
+                                errdefer allocator.free(r.rgba);
+                                return .{ .img = .{
+                                    .width = r.width,
+                                    .height = r.height,
+                                    .pixels = r.rgba,
+                                    .name = try allocator.dupe(u8, filename),
+                                    .has_alpha = r.has_alpha,
+                                    .orig_width = if (r.orig_width > 0) r.orig_width else ow,
+                                    .orig_height = if (r.orig_height > 0) r.orig_height else oh,
+                                }, .color_managed = true };
+                            }
+                            defer allocator.free(r.rgba);
+                            var img = try resizeToFit(r.rgba.ptr, 4, r.has_alpha, r.width, r.height, 1, filename, max_dim, allocator);
+                            img.orig_width = if (r.orig_width > 0) r.orig_width else ow;
+                            img.orig_height = if (r.orig_height > 0) r.orig_height else oh;
+                            return .{ .img = img, .color_managed = true };
+                        }
+                    } else if (comptime is_windows) {
+                        var px: ?[*]u8 = null;
+                        var w_c: c_int = 0;
+                        var h_c: c_int = 0;
+                        var orig_w_c: c_int = 0;
+                        var orig_h_c: c_int = 0;
+                        var already_srgb: c_int = 0;
+                        const wic_max: c_int = @intCast(@min(max_dim, std.math.maxInt(c_int)));
+                        const rc = wic.zuer_wic_rgba(
+                            file_bytes.ptr,
+                            file_bytes.len,
+                            @intCast(max_source_pixels),
+                            wic_max,
+                            1,
+                            0,
+                            0,
+                            &px,
+                            &w_c,
+                            &h_c,
+                            &orig_w_c,
+                            &orig_h_c,
+                            &already_srgb,
+                        );
+                        switch (rc) {
+                            0 => if (px) |p| {
+                                defer zuer_img_free(p);
+                                if (w_c > 0 and h_c > 0) {
+                                    // WIC non applica EXIF né converte il profilo ICC:
+                                    // `resizeToFit` orienta e riduce una volta sola, e
+                                    // `decodeWithMax` applica `toSrgb` una volta sola.
+                                    var img = try resizeToFit(p, 4, false, @intCast(w_c), @intCast(h_c), orient, filename, max_dim, allocator);
+                                    img.orig_width = ow;
+                                    img.orig_height = oh;
+                                    return .{ .img = img, .color_managed = already_srgb != 0 };
+                                }
+                            },
+                            -2 => return error.OutOfMemory,
+                            -3 => return error.ImageTooLarge,
+                            else => {},
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Dimensioni dall'header PRIMA di decodificare: il tetto vale anche per stb.
@@ -466,7 +547,10 @@ fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
     defer stbi_image_free(data);
 
     if (w <= 0 or h <= 0) return error.InvalidImageSize;
-    return resizeToFit(data, @intCast(want), want == 4, @intCast(w), @intCast(h), exif.orientation(file_bytes), filename, max_dim, allocator);
+    return .{
+        .img = try resizeToFit(data, @intCast(want), want == 4, @intCast(w), @intCast(h), orient, filename, max_dim, allocator),
+        .color_managed = false,
+    };
 }
 
 /// Contenitore ISO-BMFF d'immagine (`....ftyp<brand>`): AVIF o HEIF.
@@ -513,7 +597,7 @@ fn decodeIco(bytes: []const u8, filename: []const u8, max_dim: usize, allocator:
     const b = best orelse return error.UnsupportedImageFormat;
     const entry = bytes[b.off..][0..b.size];
     if (entry.len >= 8 and std.mem.eql(u8, entry[0..8], "\x89PNG\r\n\x1a\n"))
-        return decodeNative(entry, filename, max_dim, allocator);
+        return (try decodeNative(entry, filename, max_dim, allocator)).img;
     return decodeIcoDib(entry, filename, max_dim, allocator);
 }
 

@@ -1,8 +1,50 @@
-//! Orientamento EXIF dei JPEG: il tag Orientation (0x0112) dell'IFD0 nell'APP1
-//! "Exif", e la mappa dal pixel dell'immagine orientata al pixel della sorgente.
+//! Orientamento EXIF e intestazione SOF dei JPEG: il tag Orientation (0x0112)
+//! dell'IFD0 nell'APP1 "Exif", la mappa dal pixel dell'immagine orientata al
+//! pixel della sorgente, e la lettura di dimensioni e componenti dal marker SOF.
 //! Puro Zig, senza dipendenze: testato da `zig build test`.
 
 const std = @import("std");
+
+pub const JpegHeader = struct {
+    width: usize,
+    height: usize,
+    components: u8,
+};
+
+/// Dimensioni e numero di componenti dal marker SOF di un JPEG, senza
+/// decodificare i pixel. Ritorna null se non è un JPEG, se l'header è
+/// incompleto o se l'altezza/larghezza è 0 (es. DNL).
+pub fn jpegHeader(b: []const u8) ?JpegHeader {
+    if (b.len < 4 or b[0] != 0xFF or b[1] != 0xD8) return null;
+    var i: usize = 2;
+    while (i < b.len) {
+        if (b[i] != 0xFF) return null;
+        while (i < b.len and b[i] == 0xFF) i += 1;
+        if (i >= b.len) return null;
+        const marker = b[i];
+        i += 1;
+        if (marker == 0xDA or marker == 0xD9) return null;
+        if (marker == 0x00 or marker == 0x01 or (marker >= 0xD0 and marker <= 0xD8)) continue;
+        if (i + 2 > b.len) return null;
+        const seg_len = std.mem.readInt(u16, b[i..][0..2], .big);
+        if (seg_len < 2 or seg_len > b.len - i) return null;
+        const payload = b[i + 2 .. i + seg_len];
+        const is_sof = switch (marker) {
+            0xC0...0xC3, 0xC5...0xC7, 0xC9...0xCB, 0xCD...0xCF => true,
+            else => false,
+        };
+        if (is_sof) {
+            if (payload.len < 6) return null;
+            const h = std.mem.readInt(u16, payload[1..3], .big);
+            const w = std.mem.readInt(u16, payload[3..5], .big);
+            const comps = payload[5];
+            if (w == 0 or h == 0 or comps == 0) return null;
+            return .{ .width = w, .height = h, .components = comps };
+        }
+        i += seg_len;
+    }
+    return null;
+}
 
 /// Tag Orientation (0x0112) dell'IFD0 dell'APP1 Exif di un JPEG: 1..8, 1 se assente.
 pub fn orientation(b: []const u8) u8 {
@@ -104,4 +146,56 @@ test "mappa dei pixel: ogni orientamento è una permutazione della sorgente" {
     try std.testing.expectEqual([2]usize{ 0, h - 1 }, srcCoord(6, w, h, 0, 0));
     // 8 = antioraria: in alto a sinistra va l'angolo in alto a destra.
     try std.testing.expectEqual([2]usize{ w - 1, 0 }, srcCoord(8, w, h, 0, 0));
+}
+
+test "jpegHeader: SOF0/SOF2, CMYK, padding 0xFF, troncamenti e non-JPEG" {
+    // SOI + APP0 (4 byte) + doppio 0xFF + SOF0 (4800x3200, 3 componenti)
+    const sof0 = [_]u8{
+        0xFF, 0xD8,
+        0xFF, 0xE0,
+        0x00, 0x04,
+        0x00, 0x00,
+        0xFF, 0xFF,
+        0xC0, 0x00,
+        0x11, 0x08,
+        0x0C, 0x80, // h = 3200
+        0x12, 0xC0, // w = 4800
+        0x03, // 3 componenti
+        1,
+        0x22,
+        0,
+        2,
+        0x11,
+        1,
+        3,
+        0x11,
+        1,
+    };
+    const h0 = jpegHeader(&sof0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 4800), h0.width);
+    try std.testing.expectEqual(@as(usize, 3200), h0.height);
+    try std.testing.expectEqual(@as(u8, 3), h0.components);
+
+    // CMYK (4 componenti) con SOF2 (progressivo)
+    const sof2_cmyk = [_]u8{
+        0xFF, 0xD8,
+        0xFF, 0xC2,
+        0x00, 0x08,
+        0x08,
+        0x01, 0x00, // h = 256
+        0x02, 0x00, // w = 512
+        0x04, // 4 componenti (CMYK/YCCK)
+    };
+    const hc = jpegHeader(&sof2_cmyk) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 512), hc.width);
+    try std.testing.expectEqual(@as(usize, 256), hc.height);
+    try std.testing.expectEqual(@as(u8, 4), hc.components);
+
+    // Troncamenti in ogni posizione: mai panic, ritorna null prima della fine di SOF0
+    for (0..sof0.len) |n| {
+        const res = jpegHeader(sof0[0..n]);
+        try std.testing.expect(res == null);
+    }
+    try std.testing.expect(jpegHeader("\x89PNG\r\n\x1a\n") == null);
+    try std.testing.expect(jpegHeader("") == null);
 }
