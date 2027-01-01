@@ -457,7 +457,7 @@ pub fn saveStateToPath(gpa: std.mem.Allocator, path_z: [:0]const u8, st: Persist
 pub fn updateWorkDir(gpa: std.mem.Allocator) ?[:0]u8 {
     const dir = diskcache.cacheDir(gpa, "aggiornamenti") orelse return null;
     defer gpa.free(dir);
-    return gpa.dupeZ(u8, dir) catch null;
+    return gpa.dupeSentinel(u8, dir, 0) catch null;
 }
 
 /// File di stato per riaprire il file corrente dopo il riavvio post-aggiornamento.

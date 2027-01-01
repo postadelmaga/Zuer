@@ -61,9 +61,134 @@ BrandingText "${APP} ${VERSION}"
 ; Estensioni note → macro RegisterAssociations / UnregisterAssociations.
 !include "associations.nsh"
 
+; ── Aggiornamento in-app (/S /UPDATE=<pid>, #90) ───────────────────────────
+Var UpdatePid
+
+; Verifica l'apertura esclusiva in scrittura di un file esistente (fino a 5
+; tentativi distanziati di 300 ms per eventuali scansioni antivirus transitorie).
+; In uscita: $R9 = "ok" oppure "locked".
+Function CheckFileWritable
+  Exch $R8 ; percorso completo del file
+  Push $R7
+  Push $R6
+  StrCpy $R9 "ok"
+  IfFileExists "$R8" 0 _cfw_done
+  StrCpy $R7 0
+_cfw_loop:
+  ; GENERIC_WRITE (0x40000000), share=0, OPEN_EXISTING (3), NORMAL (0x80)
+  System::Call 'kernel32::CreateFileW(w R8, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .R6'
+  ${If} $R6 <> -1
+    System::Call 'kernel32::CloseHandle(p R6)'
+    StrCpy $R9 "ok"
+    Goto _cfw_done
+  ${EndIf}
+  IntOp $R7 $R7 + 1
+  ${If} $R7 >= 5
+    StrCpy $R9 "locked"
+    Goto _cfw_done
+  ${EndIf}
+  Sleep 300
+  Goto _cfw_loop
+_cfw_done:
+  Pop $R6
+  Pop $R7
+  Pop $R8
+FunctionEnd
+
+; Controlla tutti i file corrispondenti a `$INSTDIR\<pattern>` prima di toccare
+; qualsiasi file dell'installazione. Imposta $R9="locked" al primo file bloccato.
+!macro CheckPatternWritable PATTERN
+  Push $0
+  Push $1
+  ClearErrors
+  FindFirst $0 $1 "$INSTDIR\${PATTERN}"
+  ${DoWhile} $1 != ""
+    Push "$INSTDIR\$1"
+    Call CheckFileWritable
+    ${If} $R9 == "locked"
+      ${ExitDo}
+    ${EndIf}
+    FindNext $0 $1
+  ${Loop}
+  FindClose $0
+  ClearErrors
+  Pop $1
+  Pop $0
+!macroend
+
+Function .onInit
+  StrCpy $UpdatePid ""
+  ${GetParameters} $0
+  ${GetOptions} $0 "/UPDATE=" $UpdatePid
+FunctionEnd
+
 ; ── Installazione ───────────────────────────────────────────────────────────
 Section "Install"
   SetOutPath "$INSTDIR"
+
+  ; Modalità aggiornamento in-app (/S /UPDATE=<pid>):
+  ; 1) attende l'uscita del processo Zuer chiamante (timeout 30 s);
+  ; 2) verifica che tutti i file esistenti da sostituire/rimuovere siano scrivibili
+  ;    PRIMA di toccarne alcuno: se uno è bloccato esce con errore e rilancia la
+  ;    versione vecchia intatta (nessuna installazione a metà).
+  ${If} $UpdatePid != ""
+    ; SYNCHRONIZE = 0x00100000
+    System::Call 'kernel32::OpenProcess(i 0x00100000, i 0, i $UpdatePid) p .r1'
+    ${If} $1 <> 0
+      System::Call 'kernel32::WaitForSingleObject(p r1, i 30000) i .r2'
+      System::Call 'kernel32::CloseHandle(p r1)'
+      ${If} $2 <> 0
+        Exec '"$INSTDIR\${APP_EXE}"'
+        SetErrorLevel 2
+        Abort
+      ${EndIf}
+    ${EndIf}
+    Sleep 200
+
+    StrCpy $R9 "ok"
+    Push "$INSTDIR\${APP_EXE}"
+    Call CheckFileWritable
+    ${If} $R9 == "ok"
+      Push "$INSTDIR\pdfium.dll"
+      Call CheckFileWritable
+    ${EndIf}
+    ${If} $R9 == "ok"
+      Push "$INSTDIR\uninstall.exe"
+      Call CheckFileWritable
+    ${EndIf}
+    ${If} $R9 == "ok"
+      !insertmacro CheckPatternWritable "decoder_*.dll"
+    ${EndIf}
+    ${If} $R9 == "ok"
+      !insertmacro CheckPatternWritable "avformat-*.dll"
+    ${EndIf}
+    ${If} $R9 == "ok"
+      !insertmacro CheckPatternWritable "avcodec-*.dll"
+    ${EndIf}
+    ${If} $R9 == "ok"
+      !insertmacro CheckPatternWritable "avutil-*.dll"
+    ${EndIf}
+    ${If} $R9 == "ok"
+      !insertmacro CheckPatternWritable "swscale-*.dll"
+    ${EndIf}
+    ${If} $R9 == "ok"
+      !insertmacro CheckPatternWritable "swresample-*.dll"
+    ${EndIf}
+    ${If} $R9 == "locked"
+      Exec '"$INSTDIR\${APP_EXE}"'
+      SetErrorLevel 3
+      Abort
+    ${EndIf}
+  ${EndIf}
+
+  ; Pulisce le DLL di versioni precedenti (plugin rimossi o FFmpeg con soname diverso)
+  ; prima di estrarre i file della nuova versione.
+  Delete "$INSTDIR\decoder_*.dll"
+  Delete "$INSTDIR\avformat-*.dll"
+  Delete "$INSTDIR\avcodec-*.dll"
+  Delete "$INSTDIR\avutil-*.dll"
+  Delete "$INSTDIR\swscale-*.dll"
+  Delete "$INSTDIR\swresample-*.dll"
 
   File "${STAGE}\zuer-gui.exe"
   File "${STAGE}\decoder_*.dll"
@@ -132,6 +257,12 @@ Section "Install"
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" "$0"
+
+  ; In modalità aggiornamento in-app (/S /UPDATE=<pid>) rilancia subito la nuova versione.
+  ; Le installazioni normali (/S senza /UPDATE e GUI interattiva) non cambiano.
+  ${If} $UpdatePid != ""
+    Exec '"$INSTDIR\${APP_EXE}"'
+  ${EndIf}
 SectionEnd
 
 ; ── Disinstallazione ────────────────────────────────────────────────────────

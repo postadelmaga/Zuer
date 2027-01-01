@@ -48,6 +48,7 @@ test {
     _ = @import("ui_theme.zig");
     _ = @import("unicode_path.zig");
     _ = @import("updater.zig");
+    _ = @import("updater_apply.zig");
     _ = @import("updater_net.zig");
     _ = @import("utf8_lossy.zig");
     _ = @import("vtcache.zig");
