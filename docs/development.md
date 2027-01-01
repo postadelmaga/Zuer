@@ -176,11 +176,11 @@ Rules:
 2. Run `scripts/verifica.sh --rilascio` and the Zicro tests.
 3. Try it without publishing:
    `gh workflow run release.yml --ref main -f tag=main -f dry_run=true`.
-   Add `-f salta_mac_intel=true` to skip the Intel Mac: Homebrew no longer has binaries for
-   it, so that job builds its tools from source and takes hours.
+   Add `-f salta_mac_intel=true` to skip the Intel Mac.
 4. Put an annotated tag on the tested commit: `git tag -a v<version> -m "…"`, then
    `git push origin v<version>`. The workflow builds, signs and publishes.
-5. To redo it on the same tag: `gh workflow run release.yml -f tag=v<version>`.
+5. To redo it on the same tag: `gh workflow run release.yml --ref v<version> -f tag=v<version>`. The signing key
+   is available only to runs started from a `v*` tag.
 
 ### Update signing keys
 

@@ -210,8 +210,7 @@ jobs:
     # nativo sul suo hardware (niente cross-compilazione né Rosetta).
     strategy:
       fail-fast: false
-      # Apple Silicon e Intel. Dal 2026 Homebrew non ha più binari per Intel: lì
-      # `brew install` compila tutto e dura ore, quindi in prova si può saltare.
+      # Apple Silicon e Intel (che in prova si può saltare).
       matrix:
         include: ${{ fromJSON(inputs.salta_mac_intel && '[{"arch":"arm64","runner":"macos-15","zig":"aarch64-macos","zig_sha256":"b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a"}]' || '[{"arch":"arm64","runner":"macos-15","zig":"aarch64-macos","zig_sha256":"b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a"},{"arch":"x86_64","runner":"macos-15-intel","zig":"x86_64-macos","zig_sha256":"4f9a1c5269aa17ebda5e6d3c2b89d6cbf36f7d2b22a0306e9ab98f25f95529c6"}]') }}
     runs-on: ${{ matrix.runner }}
@@ -247,7 +246,27 @@ jobs:
           # shaderc: SPIR-V a build time; molten-vk: Vulkan su Metal, va NEL bundle;
           # ffmpeg (CLI): solo per generare la clip di prova, non entra nel pacchetto.
           # nasm: assembly x86 di FFmpeg e dav1d (serve solo su Intel, innocuo su arm64).
-          brew install --quiet shaderc imagemagick molten-vk ffmpeg meson ninja zstd nasm
+          if [[ "$ARCH" == arm64 ]]; then
+            brew install --quiet shaderc imagemagick molten-vk ffmpeg meson ninja zstd nasm
+          else
+            # Homebrew non ha più binari per Intel (tranne questi due): compilerebbe il resto
+            # da sorgente, per ore. Da conda-forge, e nel PATH solo i programmi che servono:
+            # le altre librerie e strumenti di conda non devono entrare nella build.
+            brew install --quiet molten-vk nasm
+            curl -fsSL --retry 6 --retry-delay 20 --retry-all-errors -o mamba.tar.bz2 https://conda.anaconda.org/conda-forge/osx-64/micromamba-2.10.0-1.tar.bz2
+            echo "535116f6c9ef426f43ca9500615954951fc6f0664f98d43f0d20bc02d6ee8acf  mamba.tar.bz2" | shasum -a 256 -c -
+            mkdir -p "$RUNNER_TEMP/mamba" "$RUNNER_TEMP/tools"
+            tar -xjf mamba.tar.bz2 -C "$RUNNER_TEMP/mamba" bin/micromamba
+            export MAMBA_ROOT_PREFIX="$RUNNER_TEMP/mamba/root"; E="$RUNNER_TEMP/conda"
+            "$RUNNER_TEMP/mamba/bin/micromamba" create -y -q --no-rc -p "$E" -c conda-forge --override-channels \
+              shaderc=2026.5 imagemagick=7.1.2 ffmpeg=9.1.0 meson=1.13.1 ninja=1.13.2 zstd=1.6.0 openssl=3.6
+            for t in glslc magick convert identify ffmpeg ffprobe meson ninja zstd openssl; do
+              [[ -x "$E/bin/$t" ]] || { echo "::error::$t assente in conda"; exit 1; }
+              printf '#!/bin/sh\nexec "%s" "$@"\n' "$E/bin/$t" > "$RUNNER_TEMP/tools/$t"; chmod +x "$RUNNER_TEMP/tools/$t"
+            done
+            echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+            "$RUNNER_TEMP/tools/glslc" --version | head -1; "$RUNNER_TEMP/tools/ffmpeg" -version | head -1
+          fi
           brew info --json=v2 molten-vk | python3 -c 'import json,sys; f=json.load(sys.stdin)["formulae"][0]; print("molten-vk", f["installed"][0]["version"], f["license"])'
       # FFmpeg LGPL per il bundle: ~5 min di compilazione, in cache per commit+flag.
       # Dipendenze Zig (libwebp da GitHub): a volte 503/504, si riprova prima della build.
@@ -496,9 +515,9 @@ jobs:
             ]
           }
           JSON
-          # L'openssl di macOS è LibreSSL, senza `-rawin`: serve quello di Homebrew.
-          OSSL=""; for o in "$(brew --prefix)"/opt/openssl@*/bin/openssl; do [[ -x "$o" ]] && OSSL="$o"; done
-          [[ -n "$OSSL" ]] || { echo "::error::OpenSSL di Homebrew assente"; exit 1; }
+          # L'openssl di macOS è LibreSSL, senza `-rawin`: serve quello di Homebrew o di conda.
+          OSSL=""; for o in "$(brew --prefix)"/opt/openssl@*/bin/openssl "$RUNNER_TEMP/tools/openssl"; do [[ -x "$o" ]] && OSSL="$o"; done
+          [[ -n "$OSSL" ]] || { echo "::error::OpenSSL assente"; exit 1; }
           "$OSSL" pkeyutl -sign -inkey "$E2E/keys/updater-private.pem" -rawin -in "$E2E/srv/manifest.json" -out "$E2E/srv/manifest.json.sig"
           echo ok > "$E2E/mode"
           python3 "$GITHUB_WORKSPACE/Zuer/scripts/update-test-server.py" --root "$E2E/srv" --port-file "$E2E/port" --mode-file "$E2E/mode" > "$E2E/srv.log" 2>&1 &
