@@ -65,6 +65,7 @@ Due frontend usano la stessa decodifica e lo stesso rendering:
 | `yt_state.zig`, `yt_backend.zig`, `yt_search.zig`, `yt_queue.zig`, `yt_vtt.zig`, `ytdlp.zig` | YouTube (`y`): stato puro, piano dati/rete `yt-dlp`, UI overlay, coda, sottotitoli |
 | `clipboard.zig`, `png_encode.zig`, `reveal.zig` | appunti, copia immagine (fino a 64 MP), «Mostra nella cartella» |
 | `print.zig`, `print_pdf.zig` | stampa (Ctrl+P) |
+| `updater_keys.zig`, `updater.zig`, `updater_net.zig`, `updater_apply.zig`, `update_popup.zig` | aggiornamento automatico (#90): chiavi pubbliche Ed25519 (attiva e riserva), verifica stretta (firma sui byte grezzi prima del JSON, `schema: 1`, SemVer anti-downgrade, nome file canonico, size+SHA-256), `curl` HTTPS-only senza telemetria, lock di istanza singola, applicatore Windows (NSIS `/S /UPDATE=<pid>`, handle senza `FILE_SHARE_WRITE`) e macOS (`tar`, `codesign`/`Info.plist`/`lipo`, `renamex_np` con rollback e ripiego `EPERM`), pillola/Home/scheda/toggle nel popup aiuto |
 
 La TUI (`main.zig`) è un documento zicro: stato in `state.zig`, vista in `tui.zig`,
 decodifica su un thread in `loader.zig`.
@@ -81,6 +82,16 @@ nel contenuto, quindi sopravvivono a zoom e ridimensionamento. Tetto: 100.000.
 **Link.** Al browser arrivano solo `http`, `https` e `mailto`: su Windows `ShellExecute`
 eseguirebbe un `.exe`. I file locali si aprono dentro Zuer. Il link sotto il mouse è un
 indice, mai un puntatore nel layout.
+
+**Aggiornamento automatico (#90).** Il controllo parte su un thread dedicato ~10 s dopo
+l'avvio (al più uno ogni 24 ore, o 1 ora dopo un errore; un lock cross-processo evita
+controlli paralleli tra più finestre; i timestamp nel futuro non bloccano i controlli).
+La verifica esegue prima Ed25519 sui byte grezzi di `manifest.json`, poi `schema == 1`,
+`name == "zuer"`, SemVer strettamente maggiore (prerelease ignorate) e nome file esatto
+atteso per `os`/`arch`. Prima di installare si verifica che non ci siano altre finestre
+della stessa installazione aperte (lock condiviso all'avvio promosso a esclusivo prima
+dello scambio/avvio installer); il percorso del file aperto passa da
+`<cache>/aggiornamenti/reopen.txt`, mai da riga di comando.
 
 ## Plugin e formati
 

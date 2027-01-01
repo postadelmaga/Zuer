@@ -67,8 +67,19 @@ più persi: su sway la finestra perdeva le sue regole (per esempio "flottante").
 ## Distribuzione
 
 I pacchetti sono costruiti da GitHub Actions (`.github/workflows/release.yml`) al push
-del tag e allegati alla release con `SHA256SUMS` e `manifest.json` (versione, commit di
-Zuer e Zicro, architettura, sha256).
+del tag e allegati alla release con `SHA256SUMS`, `manifest.json` (`schema: 1`, versione,
+commit di Zuer e Zicro, architettura, dimensione in byte, sha256) e `manifest.json.sig`
+(firma Ed25519 grezza da 64 byte dei byte esatti di `manifest.json`, generata in un job
+isolato nell'environment `release-signing` e verificata prima della pubblicazione).
+
+**Aggiornamento in-app**: `zuer-gui` verifica firma Ed25519, versione SemVer e SHA-256 del
+pacchetto prima di installare. Su Windows l'installer viene avviato con `/S /UPDATE=<pid>`
+solo se la cartella coincide con `HKCU\Software\Zuer\InstallDir`, ripulisce le DLL vecchie
+e si ferma senza toccare i file se un file è bloccato. Su macOS il nuovo `Zuer.app` viene
+estratto sullo stesso volume, verificato (`codesign`, `dev.zuer.viewer`, versione,
+architettura) e scambiato con `renamex_np(RENAME_SWAP)`; se su macOS 13+ «Gestione app»
+nega il permesso in `/Applications` (firma ad-hoc senza Team ID), `Zuer.app` resta intatta
+e la scheda propone «Apri la pagina». Su Linux l'avviso apre la pagina della release.
 
 | Sistema | Architettura | Artefatto |
 |---|---|---|

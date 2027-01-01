@@ -71,6 +71,23 @@ Linux `install.sh`, alla prima installazione, lo rende l'app predefinita per imm
 testo, CSV, Markdown, modelli 3D e ZIP; gli aggiornamenti lasciano le associazioni
 come sono.
 
+## Aggiornamenti automatici
+
+All'avvio (dopo circa 10 secondi e al massimo una volta ogni 24 ore), `zuer-gui` scarica
+in sola lettura `manifest.json` e la sua firma Ed25519 (`manifest.json.sig`) dall'ultima
+release su GitHub. **Non invia alcun dato** (né la versione installata né identificativi;
+nessun token né API GitHub). Se è disponibile una versione stabile più recente, compare
+una piccola pillola accanto al nome del file e una riga nella schermata iniziale:
+
+- su **Windows** (installato tramite setup) e **macOS** (bundle `.app` scrivibile), la
+  scheda permette di scaricare, verificare crittograficamente e installare
+  l'aggiornamento riavviando Zuer sullo stesso file;
+- su **Linux** (e sulle copie spostate a mano o protette da macOS «Gestione app») mostra
+  solo l'avviso con «Apri la pagina».
+
+Per spegnere il controllo: apri la guida (`h`) e clicca su **Controllo aggiornamenti:
+sì/no**, imposta `ZUER_NO_UPDATE_CHECK=1`, oppure compila con `-Dupdate-check=false`.
+
 ## Compilare su Linux
 
 Servono **Zig 0.17**, `glslc` (shaderc) e il framework [Zicro](../Zicro) nella cartella

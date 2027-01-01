@@ -75,6 +75,8 @@ usa. Il commit è quello degli header in `vendor/ffmpeg`, quindi la stessa ABI;
 | `-Dffmpeg` | sì | player FFmpeg |
 | `-Dmpv` | sì, solo Linux | motore mpv |
 | `-Dyt-demo` | no | griglia di YouTube con dati finti (`ZUER_YT_DEMO=1`), per provarla senza rete |
+| `-Dupdate-check` | sì | controllo aggiornamenti in-app (`-Dupdate-check=false` per i packager) |
+| `-Dupdate-test-key`, `-Dupdate-test-url`, `-Dupdate-test-version`, `-Dupdate-test-hooks` | vuoti / no | solo per build di prova dell'updater (mai da env; `release.yml` rifiuta binari con marcatore di prova o segnaposto) |
 
 ## Variabili d'ambiente
 
@@ -96,6 +98,7 @@ usa. Il commit è quello degli header in `vendor/ffmpeg`, quindi la stessa ABI;
 | `ZUER_TRACE=1` | diagnostica su stderr: motore video, contesto GL, ricomposizioni, frame persi, A/V |
 | `ZUER_TEST_STATE=1` | stampa su stderr una riga `[state]` a ogni cambio stato (usata da `scripts/gui-check.sh`) |
 | `ZUER_NO_CRASH_REPORT=1` | niente segnalazione dei crash |
+| `ZUER_NO_UPDATE_CHECK=1` | disattiva il controllo aggiornamenti a runtime (usata da script di test e CI) |
 | `ZUER_CRASH_URL`, `ZUER_CRASH_NO_BROWSER=1` | invio dei crash a un indirizzo proprio; mai il browser |
 
 **Crash.** Il log va in `~/.cache/zuer/crash.log`. All'avvio successivo Zuer apre nel browser
@@ -131,6 +134,8 @@ Gli script di prova, tutti in `scripts/`:
 | `video-check.sh`, `net-check.sh` | video e stream che cadono, in sway senza schermo |
 | `video-sync-check.sh`, `video-bench-gui.sh`, `gpu-reset-check.sh` | video e GPU nella GUI. Aprono finestre: si lanciano dentro uno sway dedicato, o sul desktop con `ZUER_ALLOW_DESKTOP_DISPLAY=1` |
 | `vulkan-fallback-check.sh` | Zuer senza Vulkan |
+| `update-keygen.sh <cartella>` | genera una coppia Ed25519 (`0600`) per firmare `manifest.json` e stampa la sola chiave pubblica |
+| `update-test-server.py` | server HTTP locale con modalità di guasto (`ok`, `bad-sig`, `drop`, `slow`, `silent`) per provare l'updater |
 
 ## Lavorare su una issue
 
@@ -183,6 +188,39 @@ Regole fisse:
 4. Tag annotato sul commit provato: `git tag -a v<versione> -m "…"` e
    `git push origin v<versione>`. Il workflow compila e pubblica.
 5. Per rifarlo sullo stesso tag: `gh workflow run release.yml -f tag=v<versione>`.
+
+### Chiavi di firma degli aggiornamenti (#90)
+
+La firma di `manifest.json` usa una coppia Ed25519. Nel sorgente (`src/updater_keys.zig`)
+ci sono due chiavi pubbliche esadecimali (64 caratteri): `active_hex` e `backup_hex`.
+Il segnaposto iniziale (tutti zeri) spegne gli aggiornamenti e fa fallire una release reale.
+
+- **Creare la prima chiave**:
+  1. `scripts/update-keygen.sh <cartella-privata>` crea `updater-private.pem` (`0600`) e
+     stampa la chiave pubblica in esadecimale (non committare mai il `.pem`!).
+  2. Configurare su GitHub l'environment `release-signing` (con protezione su tag `v*` o
+     approvazione manuale) e salvare il contenuto di `updater-private.pem` nel segreto
+     `UPDATER_SIGNING_KEY`.
+  3. Copiare l'esadecimale pubblico in `active_hex` di `src/updater_keys.zig` (e preparare
+     allo stesso modo una seconda coppia offline di riserva, mettendo la sua pubblica in
+     `backup_hex`).
+- **Rotazione pianificata**:
+  1. Mettere la nuova chiave pubblica in `backup_hex` (se non è già lì) e rilasciare una
+     versione intermedia firmata ancora con la vecchia chiave attiva, così gli utenti
+     ricevono la nuova chiave di riserva.
+  2. Nella release successiva scambiare `active_hex` con la nuova chiave, aggiornare
+     `UPDATER_SIGNING_KEY` su GitHub e togliere la vecchia chiave da `backup_hex` (o
+     generare una nuova riserva).
+- **Se la chiave privata attiva è compromessa**:
+  1. Revocare subito `UPDATER_SIGNING_KEY` nell'environment `release-signing` su GitHub.
+  2. Promuovere la chiave di riserva offline (`backup_hex`) a nuova `active_hex`, mettere
+     una nuova riserva in `backup_hex` e caricare la privata della riserva in
+     `UPDATER_SIGNING_KEY`: le versioni già installate accettano la firma della chiave di
+     riserva e possono aggiornarsi automaticamente a una build che non si fida più della
+     chiave compromessa.
+  3. Se la chiave di riserva non era configurata (o è compromessa anch'essa), sostituire
+     `active_hex` con una chiave nuova e pubblicare l'avviso nelle note di rilascio per
+     l'aggiornamento manuale.
 
 ## Componenti di terze parti
 

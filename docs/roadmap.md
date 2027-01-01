@@ -11,11 +11,11 @@ verificare sulla macchina Linux di sviluppo.
 
 | Tema | Issue | Prova |
 |---|---|---|
-| **Distribuzione** | #90 aggiornamento automatico | in parte: serve provare su Windows e macOS |
 | **Altri sistemi** | #79 scale-on-decode · #23 colori WIC · #24 colori ImageIO · #5 TUI su Windows · #67 Android | no: servono le macchine |
 
 Di alcune issue una parte è già nel codice:
 
+- **#90**: verifica Ed25519, rete, UI, applicatore Windows/macOS, test Linux e prove E2E in `release.yml` pronti; restano la configurazione della chiave reale (`release-signing`) e la prima esecuzione su runner/macchine Windows e macOS.
 - **#67**: il decode passa da `decoder.decode`; manca la prova su un telefono.
 
 Lavori senza issue: Android M2–M4 (Storage Access Framework, griglia di anteprime, media e
@@ -67,10 +67,11 @@ Difetti conosciuti e accettati, senza issue. Chi ne corregge uno toglie la riga.
 - Il ricevitore dei crash (`server/zuer-crash.php`) non distingue un panic vero da uno
   inventato: per questo è solo opt-in (`ZUER_CRASH_URL`).
 
-**Mai provato dal vivo**: l'APK su un telefono dopo le correzioni #58 e #59; ricerca nei
-PDF, percorsi di rete, copia immagine, «Mostra nella cartella» e rilevamento del tema di
-sistema su Windows e macOS veri; una libmpv precedente alla 0.38; i RAW attraverso il coder
-`dng:` di ImageMagick. Le prove da fare su macchine fisiche:
+**Mai provato dal vivo**: l'APK su un telefono dopo le correzioni #58 e #59; l'aggiornamento
+in-app (#90: installer NSIS `/S /UPDATE=<pid>` e scambio bundle macOS / TCC Gestione app),
+ricerca nei PDF, percorsi di rete, copia immagine, «Mostra nella cartella» e rilevamento
+del tema di sistema su Windows e macOS veri; una libmpv precedente alla 0.38; i RAW
+attraverso il coder `dng:` di ImageMagick. Le prove da fare su macchine fisiche:
 [prove-hardware.md](prove-hardware.md).
 
 ## Da non toccare senza motivo
