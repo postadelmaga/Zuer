@@ -183,5 +183,254 @@ done
 must fail "$(W "$TMP/enorme.png")" "troppo grande"
 must doc "$(W "$TMP/grande.png")"
 
+echo "── JPEG grandi (> 4096 px): riduzione, orientamento, colore, troncamento, limite 150 MP"
+"$PY" - "$(W "$IMG")" "$(W "$TMP")" <<'EOF'
+import os, struct, sys
+
+img_dir, tmp_dir = sys.argv[1], sys.argv[2]
+
+QT_LUMA = bytes([1] + [16] * 63)
+QT_CHROMA = bytes([1] + [16] * 63)
+DC_LUMA_BITS = bytes([0,1,5,1,1,1,1,1,1,0,0,0,0,0,0,0])
+DC_LUMA_VALS = bytes([0,1,2,3,4,5,6,7,8,9,10,11])
+DC_CHROMA_BITS = bytes([0,3,1,1,1,1,1,1,1,1,1,0,0,0,0,0])
+DC_CHROMA_VALS = bytes([0,1,2,3,4,5,6,7,8,9,10,11])
+AC_LUMA_BITS = bytes([0,2,1,3,3,2,4,3,5,5,4,4,0,0,1,125])
+AC_LUMA_VALS = bytes([
+    0x01,0x02,0x03,0x00,0x04,0x11,0x05,0x12,0x21,0x31,0x41,0x06,0x13,0x51,0x61,0x07,
+    0x22,0x71,0x14,0x32,0x81,0x91,0xa1,0x08,0x23,0x42,0xb1,0xc1,0x15,0x52,0xd1,0xf0,
+    0x24,0x33,0x62,0x72,0x82,0x09,0x0a,0x16,0x17,0x18,0x19,0x1a,0x25,0x26,0x27,0x28,
+    0x29,0x2a,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,0x49,
+    0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,0x69,
+    0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x83,0x84,0x85,0x86,0x87,0x88,0x89,
+    0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,
+    0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,
+    0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xe1,0xe2,
+    0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+    0xf9,0xfa
+])
+AC_CHROMA_BITS = bytes([0,2,1,2,4,4,3,4,7,5,4,4,0,1,2,119])
+AC_CHROMA_VALS = bytes([
+    0x00,0x01,0x02,0x03,0x11,0x04,0x05,0x21,0x31,0x06,0x12,0x41,0x51,0x07,0x61,0x71,
+    0x13,0x22,0x32,0x81,0x08,0x14,0x42,0x91,0xa1,0xb1,0xc1,0x09,0x23,0x33,0x52,0xf0,
+    0x15,0x62,0x72,0xd1,0x0a,0x16,0x24,0x34,0xe1,0x25,0xf1,0x17,0x18,0x19,0x1a,0x26,
+    0x27,0x28,0x29,0x2a,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,
+    0x49,0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,
+    0x69,0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x82,0x83,0x84,0x85,0x86,0x87,
+    0x88,0x89,0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,
+    0xa6,0xa7,0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,
+    0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,
+    0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+    0xf9,0xfa
+])
+
+def build_codes(bits, vals):
+    codes, code, idx = {}, 0, 0
+    for length in range(1, 17):
+        for _ in range(bits[length - 1]):
+            codes[vals[idx]] = (code, length)
+            code += 1
+            idx += 1
+        code <<= 1
+    return codes
+
+DC_L = build_codes(DC_LUMA_BITS, DC_LUMA_VALS)
+DC_C = build_codes(DC_CHROMA_BITS, DC_CHROMA_VALS)
+AC_L = build_codes(AC_LUMA_BITS, AC_LUMA_VALS)
+AC_C = build_codes(AC_CHROMA_BITS, AC_CHROMA_VALS)
+
+def seg(marker, payload):
+    return b'\xff' + bytes([marker]) + struct.pack('>H', len(payload) + 2) + payload
+
+def rgb_to_ycbcr(r, g, b):
+    y  = max(0, min(255, round(0.299 * r + 0.587 * g + 0.114 * b)))
+    cb = max(0, min(255, round(128 - 0.168736 * r - 0.331264 * g + 0.5 * b)))
+    cr = max(0, min(255, round(128 + 0.5 * r - 0.418688 * g - 0.081312 * b)))
+    return (y, cb, cr)
+
+def exif_orient_seg(orient):
+    body = b'Exif\x00\x00MM' + struct.pack('>HIHHHIHHI', 42, 8, 1, 0x0112, 3, 1, orient, 0, 0)
+    return seg(0xE1, body)
+
+def extract_icc_segs(jpg_path):
+    b = open(jpg_path, 'rb').read()
+    segs, i = bytearray(), 2
+    while i + 4 <= len(b) and b[i] == 0xFF:
+        m = b[i + 1]
+        if m in (0xDA, 0xD9):
+            break
+        n = struct.unpack('>H', b[i + 2:i + 4])[0]
+        if m == 0xE2 and b[i + 4:i + 16] == b'ICC_PROFILE\x00':
+            segs += b[i:i + 2 + n]
+        i += 2 + n
+    assert segs, "ICC_PROFILE assente in prophoto.jpg"
+    return bytes(segs)
+
+def dc_bits(diff, tbl):
+    if diff == 0:
+        return [tbl[0]]
+    cat = abs(diff).bit_length()
+    val = diff if diff > 0 else ((1 << cat) - 1 + diff)
+    return [tbl[cat], (val, cat)]
+
+def build_jpeg_quadrants(w, h, colors_rgb, extra_segs=b''):
+    mw, mh = w // 16, h // 16
+    colors = [rgb_to_ycbcr(*c) for c in colors_rgb]
+
+    def encode_row(left, right):
+        out, buf, nbits = bytearray(), 0, 0
+        def emit(val, length):
+            nonlocal buf, nbits
+            buf = (buf << length) | val
+            nbits += length
+            while nbits >= 8:
+                nbits -= 8
+                byte = (buf >> nbits) & 0xFF
+                out.append(byte)
+                if byte == 0xFF:
+                    out.append(0x00)
+            buf &= (1 << nbits) - 1 if nbits else 0
+
+        ldc = tuple((c - 128) * 8 for c in left)
+        rdc = tuple((c - 128) * 8 for c in right)
+        prev = [0, 0, 0]
+        half = mw // 2
+        for dy in (ldc[0] - prev[0], 0, 0, 0):
+            for v, l in dc_bits(dy, DC_L): emit(v, l)
+            emit(*AC_L[0])
+        prev[0] = ldc[0]
+        for ci, cv in enumerate((ldc[1], ldc[2]), 1):
+            for v, l in dc_bits(cv - prev[ci], DC_C): emit(v, l)
+            emit(*AC_C[0])
+            prev[ci] = cv
+        for _ in range(half - 1):
+            emit(0x28A28A00, 32)
+        for dy in (rdc[0] - prev[0], 0, 0, 0):
+            for v, l in dc_bits(dy, DC_L): emit(v, l)
+            emit(*AC_L[0])
+        prev[0] = rdc[0]
+        for ci, cv in enumerate((rdc[1], rdc[2]), 1):
+            for v, l in dc_bits(cv - prev[ci], DC_C): emit(v, l)
+            emit(*AC_C[0])
+            prev[ci] = cv
+        for _ in range(mw - half - 1):
+            emit(0x28A28A00, 32)
+        if nbits:
+            byte = ((buf << (8 - nbits)) | ((1 << (8 - nbits)) - 1)) & 0xFF
+            out.append(byte)
+            if byte == 0xFF:
+                out.append(0x00)
+        return bytes(out)
+
+    top_row = encode_row(colors[0], colors[1])
+    bot_row = encode_row(colors[2], colors[3])
+    half_h = mh // 2
+    scan = []
+    for ry in range(mh):
+        scan.append(top_row if ry < half_h else bot_row)
+        if ry + 1 < mh:
+            scan.append(b'\xff' + bytes([0xD0 + (ry % 8)]))
+
+    data = bytearray(b'\xff\xd8')
+    data += seg(0xE0, b'JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00')
+    data += extra_segs
+    data += seg(0xDB, b'\x00' + QT_LUMA)
+    data += seg(0xDB, b'\x01' + QT_CHROMA)
+    data += seg(0xC0, struct.pack('>BHHB', 8, h, w, 3) + bytes([1,0x22,0, 2,0x11,1, 3,0x11,1]))
+    data += seg(0xC4, b'\x00' + DC_LUMA_BITS + DC_LUMA_VALS)
+    data += seg(0xC4, b'\x10' + AC_LUMA_BITS + AC_LUMA_VALS)
+    data += seg(0xC4, b'\x01' + DC_CHROMA_BITS + DC_CHROMA_VALS)
+    data += seg(0xC4, b'\x11' + AC_CHROMA_BITS + AC_CHROMA_VALS)
+    data += seg(0xDD, struct.pack('>H', mw))
+    data += seg(0xDA, bytes([3, 1,0x00, 2,0x11, 3,0x11, 0,63,0]))
+    data += b''.join(scan)
+    data += b'\xff\xd9'
+    return bytes(data)
+
+quad_colors = [(220, 30, 30), (30, 200, 40), (30, 50, 220), (230, 210, 30)]
+base_jpg = build_jpeg_quadrants(8192, 4096, quad_colors)
+open(os.path.join(tmp_dir, 'grande4k.jpg'), 'wb').write(base_jpg)
+open(os.path.join(tmp_dir, 'grande4k-o6.jpg'), 'wb').write(
+    build_jpeg_quadrants(8192, 4096, quad_colors, exif_orient_seg(6))
+)
+open(os.path.join(tmp_dir, 'grande4k-o8.jpg'), 'wb').write(
+    build_jpeg_quadrants(8192, 4096, quad_colors, exif_orient_seg(8))
+)
+icc_segs = extract_icc_segs(os.path.join(img_dir, 'prophoto.jpg'))
+open(os.path.join(tmp_dir, 'grande4k-prophoto.jpg'), 'wb').write(
+    build_jpeg_quadrants(8192, 4096, [(70, 140, 190), (60, 150, 60), (70, 140, 190), (60, 150, 60)], icc_segs)
+)
+open(os.path.join(tmp_dir, 'grande4k-troncato.jpg'), 'wb').write(base_jpg[:len(base_jpg) // 2])
+
+# JPEG da 156 MP (13000x12000 > 150 MP): solo intestazione + pochi byte di scan.
+huge = bytearray(b'\xff\xd8')
+huge += seg(0xE0, b'JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00')
+huge += seg(0xDB, b'\x00' + QT_LUMA)
+huge += seg(0xC0, struct.pack('>BHHB', 8, 12000, 13000, 3) + bytes([1,0x22,0, 2,0x11,1, 3,0x11,1]))
+huge += seg(0xC4, b'\x00' + DC_LUMA_BITS + DC_LUMA_VALS)
+huge += seg(0xC4, b'\x10' + AC_LUMA_BITS + AC_LUMA_VALS)
+huge += seg(0xC4, b'\x01' + DC_CHROMA_BITS + DC_CHROMA_VALS)
+huge += seg(0xC4, b'\x11' + AC_CHROMA_BITS + AC_CHROMA_VALS)
+huge += seg(0xDA, bytes([3, 1,0x00, 2,0x11, 3,0x11, 0,63,0]))
+huge += b'\x28\xa2\x8a\x00\xff\xd9'
+open(os.path.join(tmp_dir, 'enorme.jpg'), 'wb').write(huge)
+EOF
+
+run_gui() { ZUER_GUI=1 "$PROBE" "$@" 2>&1 | tr -d '\r'; return "${PIPESTATUS[0]}"; }
+must_gui() { run_gui "$@" || FAIL=1; }
+check_bench() {
+  local f=$1 mode=$2 want=$3
+  local out; out="$(run decode-bench "$(W "$f")" "$mode" 1)"; local rc=$?
+  echo "$out"
+  if [[ $rc != 0 ]] || ! grep -q "$want" <<<"$out"; then
+    echo "FALLITO: $(basename "$f") ($mode): atteso '$want'"
+    FAIL=1
+  fi
+}
+
+# 8192x4096 a 4 angoli: dimensioni ridotte, originali e colori in full (4096) e coarse (512).
+check_bench "$TMP/grande4k.jpg" full   "width=4096 height=2048 orig_width=8192 orig_height=4096"
+check_bench "$TMP/grande4k.jpg" coarse "width=512 height=256 orig_width=8192 orig_height=4096"
+must_gui pixel "$(W "$TMP/grande4k.jpg")" 0.15 0.15 220 30 30 24
+must_gui pixel "$(W "$TMP/grande4k.jpg")" 0.85 0.15 30 200 40 24
+must_gui pixel "$(W "$TMP/grande4k.jpg")" 0.15 0.85 30 50 220 24
+must_gui pixel "$(W "$TMP/grande4k.jpg")" 0.85 0.85 230 210 30 24
+# Anche con ZUER_IMAGE_SCALED=0 (percorso storico forzato) il risultato coincide.
+OUT_NOSCALE="$(ZUER_IMAGE_SCALED=0 "$PROBE" decode-bench "$(W "$TMP/grande4k.jpg")" full 1 2>&1 | tr -d '\r')"
+RC_NOSCALE=$?; echo "$OUT_NOSCALE"
+[[ $RC_NOSCALE == 0 ]] && grep -q "width=4096 height=2048 orig_width=8192 orig_height=4096" <<<"$OUT_NOSCALE" || { echo "FALLITO: ZUER_IMAGE_SCALED=0"; FAIL=1; }
+
+# Orientamento EXIF 6 (90° orario): dimensioni e originali scambiati, angoli ruotati una sola volta.
+check_bench "$TMP/grande4k-o6.jpg" full   "width=2048 height=4096 orig_width=4096 orig_height=8192"
+check_bench "$TMP/grande4k-o6.jpg" coarse "width=256 height=512 orig_width=4096 orig_height=8192"
+must_gui pixel "$(W "$TMP/grande4k-o6.jpg")" 0.15 0.15 30 50 220 24
+must_gui pixel "$(W "$TMP/grande4k-o6.jpg")" 0.85 0.15 220 30 30 24
+must_gui pixel "$(W "$TMP/grande4k-o6.jpg")" 0.15 0.85 230 210 30 24
+must_gui pixel "$(W "$TMP/grande4k-o6.jpg")" 0.85 0.85 30 200 40 24
+
+# Orientamento EXIF 8 (90° antiorario).
+check_bench "$TMP/grande4k-o8.jpg" full   "width=2048 height=4096 orig_width=4096 orig_height=8192"
+check_bench "$TMP/grande4k-o8.jpg" coarse "width=256 height=512 orig_width=4096 orig_height=8192"
+must_gui pixel "$(W "$TMP/grande4k-o8.jpg")" 0.15 0.15 30 200 40 24
+must_gui pixel "$(W "$TMP/grande4k-o8.jpg")" 0.85 0.15 230 210 30 24
+must_gui pixel "$(W "$TMP/grande4k-o8.jpg")" 0.15 0.85 220 30 30 24
+must_gui pixel "$(W "$TMP/grande4k-o8.jpg")" 0.85 0.85 30 50 220 24
+
+# Profilo ICC ProPhoto su JPEG > 4096 px (±12: una doppia conversione sballa il verde di ~30).
+check_bench "$TMP/grande4k-prophoto.jpg" full "width=4096 height=2048 orig_width=8192 orig_height=4096"
+must_gui pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.25 0.5 0 169 208 12
+must_gui pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.75 0.5 0 180 45 12
+must pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.25 0.5 0 169 208 12
+must pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.75 0.5 0 180 45 12
+
+# JPEG grande troncato a metà: si apre ancora fino a dove arriva (ripiego su stb se serve).
+must_gui doc "$(W "$TMP/grande4k-troncato.jpg")"
+must_gui pixel "$(W "$TMP/grande4k-troncato.jpg")" 0.15 0.15 220 30 30 48
+must doc "$(W "$TMP/grande4k-troncato.jpg")"
+
+# JPEG > 150 MP: errore "troppo grande" dall'header prima di decodificare.
+must_gui fail "$(W "$TMP/enorme.jpg")" "troppo grande"
+must fail "$(W "$TMP/enorme.jpg")" "troppo grande"
+
 [[ $FAIL == 0 ]] && echo "image-check: tutto ok" || echo "image-check: FALLITO"
 exit "$FAIL"
