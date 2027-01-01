@@ -599,7 +599,53 @@ pub fn drawCard(state: *GuiAppState, buf: []u8, W: u32, H: u32, raster: *glyph.R
     const wi: i32 = @intCast(W);
     const hi: i32 = @intCast(H);
 
-    const pw: i32 = @min(wi - 32, @max(52 * adv + 2 * pad, 380));
+    // Calcola prima i pulsanti così la larghezza della scheda li contiene sempre tutti.
+    const BtnDef = struct { id: BtnId, label: []const u8, primary: bool };
+    var defs: [3]BtnDef = undefined;
+    var n_defs: usize = 0;
+    switch (u.phase) {
+        .available => {
+            if (u.can_self_update) {
+                defs[n_defs] = .{ .id = .primary_update, .label = "Aggiorna e riavvia", .primary = true };
+                n_defs += 1;
+            } else {
+                defs[n_defs] = .{ .id = .open_page, .label = "Apri la pagina", .primary = true };
+                n_defs += 1;
+            }
+            defs[n_defs] = .{ .id = .release_notes, .label = "Novità", .primary = false };
+            n_defs += 1;
+            defs[n_defs] = .{ .id = .skip_version, .label = "Salta questa versione", .primary = false };
+            n_defs += 1;
+        },
+        .downloading => {
+            defs[n_defs] = .{ .id = .cancel_download, .label = "Annulla", .primary = false };
+            n_defs += 1;
+        },
+        .blocked_instances => {
+            defs[n_defs] = .{ .id = .retry_apply, .label = "Riprova", .primary = true };
+            n_defs += 1;
+            defs[n_defs] = .{ .id = .open_page, .label = "Apri la pagina", .primary = false };
+            n_defs += 1;
+        },
+        .failed => {
+            defs[n_defs] = .{ .id = .open_page, .label = "Apri la pagina", .primary = true };
+            n_defs += 1;
+            if (u.can_self_update) {
+                defs[n_defs] = .{ .id = .retry_apply, .label = "Riprova", .primary = false };
+                n_defs += 1;
+            }
+        },
+        else => {},
+    }
+
+    var btns_total_w: i32 = 0;
+    for (0..n_defs) |i| {
+        const cp_count: i32 = @intCast(std.unicode.utf8CountCodepoints(defs[i].label) catch defs[i].label.len);
+        if (i > 0) btns_total_w += 10;
+        btns_total_w += cp_count * adv + 20;
+    }
+
+    const pw: i32 = @min(wi - 32, @max(@max(btns_total_w, 54 * adv) + 2 * pad, 420));
     const btn_h: i32 = line_h + 10;
     const extra_h: i32 = switch (u.phase) {
         .downloading => line_h + 22,
@@ -607,7 +653,7 @@ pub fn drawCard(state: *GuiAppState, buf: []u8, W: u32, H: u32, raster: *glyph.R
         .verifying, .applying, .restarting => line_h + 8,
         else => 6,
     };
-    const ph: i32 = @min(hi - 32, pad * 2 + line_h * 5 + extra_h + btn_h + 18);
+    const ph: i32 = @min(hi - 32, pad * 2 + line_h * 5 + extra_h + btn_h + 26);
     const px: i32 = @divTrunc(wi - pw, 2);
     const py: i32 = @divTrunc(hi - ph, 2);
     u.card_rect = .{ px, py, pw, ph };
@@ -690,46 +736,7 @@ pub fn drawCard(state: *GuiAppState, buf: []u8, W: u32, H: u32, raster: *glyph.R
         },
     }
 
-    // Pulsanti in basso.
-    const BtnDef = struct { id: BtnId, label: []const u8, primary: bool };
-    var defs: [3]BtnDef = undefined;
-    var n_defs: usize = 0;
-    switch (u.phase) {
-        .available => {
-            if (u.can_self_update) {
-                defs[n_defs] = .{ .id = .primary_update, .label = "Aggiorna e riavvia", .primary = true };
-                n_defs += 1;
-            } else {
-                defs[n_defs] = .{ .id = .open_page, .label = "Apri la pagina", .primary = true };
-                n_defs += 1;
-            }
-            defs[n_defs] = .{ .id = .release_notes, .label = "Novità", .primary = false };
-            n_defs += 1;
-            defs[n_defs] = .{ .id = .skip_version, .label = "Salta questa versione", .primary = false };
-            n_defs += 1;
-        },
-        .downloading => {
-            defs[n_defs] = .{ .id = .cancel_download, .label = "Annulla", .primary = false };
-            n_defs += 1;
-        },
-        .blocked_instances => {
-            defs[n_defs] = .{ .id = .retry_apply, .label = "Riprova", .primary = true };
-            n_defs += 1;
-            defs[n_defs] = .{ .id = .open_page, .label = "Apri la pagina", .primary = false };
-            n_defs += 1;
-        },
-        .failed => {
-            defs[n_defs] = .{ .id = .open_page, .label = "Apri la pagina", .primary = true };
-            n_defs += 1;
-            if (u.can_self_update) {
-                defs[n_defs] = .{ .id = .retry_apply, .label = "Riprova", .primary = false };
-                n_defs += 1;
-            }
-        },
-        else => {},
-    }
-
-    const btn_y = py + ph - pad - line_h - btn_h - 4;
+    const btn_y = py + ph - pad - line_h - btn_h - 10;
     var bx = x;
     for (0..n_defs) |i| {
         const d = defs[i];
