@@ -897,7 +897,8 @@ jobs:
           PKG="zuer-$VERSION-windows-x64-setup.exe"
           cp "$RUNNER_TEMP/dist/$PKG" "$E2E/srv/v$VERSION/$PKG"
           PKG_SZ="$(stat -c %s "$E2E/srv/v$VERSION/$PKG")"
-          PKG_SHA="$(sha256sum "$E2E/srv/v$VERSION/$PKG" | cut -d' ' -f1)"
+          # Da stdin: con un percorso che contiene `\`, sha256sum antepone una `\` al risultato.
+          PKG_SHA="$(sha256sum < "$E2E/srv/v$VERSION/$PKG" | cut -d' ' -f1)"
 
           # Chiave Ed25519 usa e getta (generata con openssl di MSYS2/Git).
           PUB_HEX="$("$GITHUB_WORKSPACE/Zuer/scripts/update-keygen.sh" "$E2E/keys")"
@@ -912,6 +913,7 @@ jobs:
             ]
           }
           JSON
+          python -m json.tool "$(cygpath -w "$E2E/srv/manifest.json")" > /dev/null
           openssl pkeyutl -sign -inkey "$E2E/keys/updater-private.pem" -rawin -in "$E2E/srv/manifest.json" -out "$E2E/srv/manifest.json.sig"
           echo ok > "$E2E/mode"
           python "$(cygpath -w "$GITHUB_WORKSPACE/Zuer/scripts/update-test-server.py")" \
