@@ -80,6 +80,7 @@ every format.
 
 | Variable | Effect |
 |---|---|
+| `ZUER_LANG=it\|en` | interface language (default: the system's, English if it is neither) |
 | `ZUER_GPU=<index\|name>` | choose the GPU |
 | `ZUER_WORKERS=<n>` | scheduler workers (default: logical cores − 1) |
 | `ZUER_THUMB_JOBS=<n>` | thumbnail jobs (default 2) |
@@ -128,6 +129,7 @@ Test scripts, all in `scripts/`:
 | `gui-check.sh [bin] [filter]` | window regressions in headless sway; also runs in CI |
 | `gui-bench.sh [bin] [size] [scenario]` | GUI timings in headless sway (`latenza`, `testo`, `immagine`, `markdown`, `tabella`, `riposo`) |
 | `edge-check.sh` | edge-case files; also runs in CI |
+| `i18n-scan.py` | Italian texts left outside the translations; also runs in CI |
 | `hostile-check.sh` | hostile files: within 60 s and 4 GB, no crash |
 | `image-check.sh`, `office-check.sh`, `pdf-check.sh`, `ffmpeg-check.sh` | one correct result per format; they need `zig build feature-probe` |
 | `video-check.sh`, `net-check.sh` | video and dropped streams, in headless sway |
@@ -167,6 +169,27 @@ Rules:
 - Don't add a shortcut if one with the same meaning exists.
 - Reports say what was **not** tested. Push, tag and change issues only with the maintainer's
   consent.
+
+## Translations
+
+The language is chosen once at startup: `ZUER_LANG`, then the system languages in order, then
+English. Zicro's `locale.zig` only asks the system; texts and rules are here.
+
+- **Window texts** are fields of `Strings` in `src/i18n.zig`, filled in `i18n_it.zig` and
+  `i18n_en.zig`. Use `i18n.tr().field`, or `i18n.bufPrint` / `allocPrint` when the text has
+  values. Values have names (`{[n]d}`), so each language can order them as it needs. A text
+  missing in one language doesn't compile.
+- **Plugins, `decoder.zig`, the updater, TUI and Android** write both texts in place:
+  `decoder.pluginError(a, .{ .it = "…", .en = "…" }, .{…})`, `tr`, `allocTr`. The host sends the
+  language to the plugins in `HostServices.lang`.
+- Translate whole sentences, never pieces to join. Numbers and dates go through
+  `info_format.zig`. Use the `Plural` forms for counts.
+- Code never compares a translated text, and no translated text goes into a saved file.
+- Logs on stderr, panics and compile errors stay in Italian.
+
+To add a language: a value in `Lang` and its tag in `supported_tags` (`src/i18n_core.zig`), a
+new `i18n_xx.zig`, then follow the compile errors. The Windows installer has its own texts in
+`installer/zuer.nsi`.
 
 ## Making a release
 

@@ -27,7 +27,9 @@ variables: [docs/development.md](docs/development.md). What's next:
 - Zig conventions: functions `camelCase`, types `PascalCase`, variables and constants
   `snake_case` (constants also `UPPERCASE`).
 - Always handle errors explicitly (`try`, `catch`, `if (x) |v| … else |err| …`).
-- Documents in English. Code comments, commit messages and the interface in Italian.
+- Documents in English. Code comments, commit messages and logs in Italian. The interface is in
+  Italian and English: every text the user sees goes through the translations, see
+  [docs/development.md](docs/development.md#translations).
 
 ## Code rules
 

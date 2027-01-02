@@ -40,6 +40,10 @@ Two front ends share the same decoding and rendering:
 - **Lock order**: `renderer_mutex` may be taken while holding `shared.mutex`, never the
   other way round.
 
+- **Texts the user sees are translated** (`i18n.zig`, `i18n_core.zig`). The language is fixed
+  before any thread starts, so reading it needs no lock. Each plugin has its own copy, set by
+  the host through `HostServices.lang`. See [Translations](development.md#translations).
+
 ## GUI modules
 
 | File | Role |
