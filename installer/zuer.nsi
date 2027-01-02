@@ -45,7 +45,7 @@ BrandingText "${APP} ${VERSION}"
 !endif
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "Avvia ${APP}"
+!define MUI_FINISHPAGE_RUN_TEXT "$(TXT_RUN)"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -55,8 +55,31 @@ BrandingText "${APP} ${VERSION}"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 
-!insertmacro MUI_LANGUAGE "Italian"
+; La prima è il ripiego quando Windows è in un'altra lingua: inglese, come nell'app.
 !insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "Italian"
+
+LangString TXT_RUN ${LANG_ENGLISH} "Start ${APP}"
+LangString TXT_RUN ${LANG_ITALIAN} "Avvia ${APP}"
+LangString TXT_DOCUMENT ${LANG_ENGLISH} "Zuer document"
+LangString TXT_DOCUMENT ${LANG_ITALIAN} "Documento Zuer"
+LangString TXT_DESCRIPTION ${LANG_ENGLISH} "Universal file viewer (text, images, 3D meshes, video, archives)."
+LangString TXT_DESCRIPTION ${LANG_ITALIAN} "Visualizzatore universale di file (testo, immagini, mesh 3D, video, archivi)."
+LangString TXT_BROWSE ${LANG_ENGLISH} "${APP} (Browse)"
+LangString TXT_BROWSE ${LANG_ITALIAN} "${APP} (Sfoglia)"
+LangString TXT_BROWSE_HOME ${LANG_ENGLISH} "Browse your home folder with ${APP}"
+LangString TXT_BROWSE_HOME ${LANG_ITALIAN} "Sfoglia la home con ${APP}"
+LangString TXT_UNINSTALL ${LANG_ENGLISH} "Uninstall ${APP}"
+LangString TXT_UNINSTALL ${LANG_ITALIAN} "Disinstalla ${APP}"
+
+; I collegamenti col nome tradotto si tolgono in tutte le lingue: quella di Windows può
+; essere cambiata dall'installazione precedente.
+!macro DeleteTranslatedShortcuts
+  Delete "$SMPROGRAMS\${APP}\${APP} (Browse).lnk"
+  Delete "$SMPROGRAMS\${APP}\${APP} (Sfoglia).lnk"
+  Delete "$SMPROGRAMS\${APP}\Uninstall ${APP}.lnk"
+  Delete "$SMPROGRAMS\${APP}\Disinstalla ${APP}.lnk"
+!macroend
 
 ; Estensioni note → macro RegisterAssociations / UnregisterAssociations.
 !include "associations.nsh"
@@ -220,7 +243,7 @@ Section "Install"
 !endif
 
   ; ProgID: come Zuer apre un file (l'exe accetta il path come primo argomento).
-  WriteRegStr HKCU "Software\Classes\${PROGID}" "" "Documento Zuer"
+  WriteRegStr HKCU "Software\Classes\${PROGID}" "" "$(TXT_DOCUMENT)"
 !ifdef HAVE_ICON
   WriteRegStr HKCU "Software\Classes\${PROGID}\DefaultIcon" "" "$INSTDIR\zuer.ico"
 !else
@@ -231,7 +254,7 @@ Section "Install"
 
   ; Capabilities: fa comparire Zuer nel pannello "App predefinite" di Windows.
   WriteRegStr HKCU "Software\${APP}\Capabilities" "ApplicationName" "${APP}"
-  WriteRegStr HKCU "Software\${APP}\Capabilities" "ApplicationDescription" "Visualizzatore universale di file (testo, immagini, mesh 3D, video, archivi)."
+  WriteRegStr HKCU "Software\${APP}\Capabilities" "ApplicationDescription" "$(TXT_DESCRIPTION)"
   WriteRegStr HKCU "Software\RegisteredApplications" "${APP}" "Software\${APP}\Capabilities"
   WriteRegStr HKCU "Software\${APP}" "InstallDir" "$INSTDIR"
 
@@ -243,13 +266,14 @@ Section "Install"
 
   ; Collegamenti nel menu Start.
   CreateDirectory "$SMPROGRAMS\${APP}"
+  !insertmacro DeleteTranslatedShortcuts
   CreateShortcut  "$SMPROGRAMS\${APP}\${APP}.lnk" "$INSTDIR\${APP_EXE}"
   ; "Sfoglia": apre la home in Zuer (con le frecce si naviga la cartella), con
   ; hotkey GLOBALE Ctrl+Alt+Z via .lnk (Windows attiva le hotkey dei collegamenti
   ; solo in Start Menu/Desktop; Win+Z non è assegnabile a un .lnk e Ctrl+Z è
   ; l'Annulla di sistema — Ctrl+Alt+Z è la scelta sicura).
-  CreateShortcut  "$SMPROGRAMS\${APP}\${APP} (Sfoglia).lnk" "$INSTDIR\${APP_EXE}" '"$PROFILE"' "" 0 SW_SHOWNORMAL "CTRL|ALT|Z" "Sfoglia la home con ${APP}"
-  CreateShortcut  "$SMPROGRAMS\${APP}\Disinstalla ${APP}.lnk" "$INSTDIR\uninstall.exe"
+  CreateShortcut  "$SMPROGRAMS\${APP}\$(TXT_BROWSE).lnk" "$INSTDIR\${APP_EXE}" '"$PROFILE"' "" 0 SW_SHOWNORMAL "CTRL|ALT|Z" "$(TXT_BROWSE_HOME)"
+  CreateShortcut  "$SMPROGRAMS\${APP}\$(TXT_UNINSTALL).lnk" "$INSTDIR\uninstall.exe"
 
   ; Uninstaller + voce in "App e funzionalità" (App installate).
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -300,8 +324,7 @@ Section "Uninstall"
   RMDir  "$INSTDIR"
 
   Delete "$SMPROGRAMS\${APP}\${APP}.lnk"
-  Delete "$SMPROGRAMS\${APP}\${APP} (Sfoglia).lnk"
-  Delete "$SMPROGRAMS\${APP}\Disinstalla ${APP}.lnk"
+  !insertmacro DeleteTranslatedShortcuts
   RMDir  "$SMPROGRAMS\${APP}"
 
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
