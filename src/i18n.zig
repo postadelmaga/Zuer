@@ -162,6 +162,49 @@ pub const Strings = struct {
     /// Prefisso della pillola di salto pagina PDF prima delle cifre digitate.
     hud_page_prefix: []const u8,
     video_pitch_semitones: Plural,
+
+    // Stampa (`print.zig`)
+    print_what_pdf: []const u8,
+    print_what_image: []const u8,
+    print_what_text: []const u8,
+    print_what_markdown: []const u8,
+    print_summary_pages: Plural,
+    print_title: []const u8,
+    print_unavailable_title: []const u8,
+    print_unavailable_detail: []const u8,
+    print_choose_printer: []const u8,
+    print_preparing: []const u8,
+    print_failed_title: []const u8,
+    print_spawn_failed: []const u8,
+    print_sent_title: []const u8,
+    print_layout_failed: []const u8,
+    print_cache_unavailable: []const u8,
+    print_pdf_write_failed: []const u8,
+    /// Pulsante di conferma nel dialogo di stampa del portale Linux.
+    print_portal_accept: []const u8,
+    print_portal_no_reply: []const u8,
+    print_pdf_unreadable: []const u8,
+    print_pdf_locked: []const u8,
+    print_portal_failed: []const u8,
+    print_to_chosen: []const u8,
+    print_mac_failed: []const u8,
+    print_to_default: []const u8,
+    print_opened_viewer: []const u8,
+    print_no_pdf_app: []const u8,
+    print_lp_not_started: []const u8,
+    print_lp_missing: []const u8,
+    print_lp_error: []const u8,
+    print_to_printer_job: []const u8,
+    print_hint_enter: []const u8,
+    print_hint_esc: []const u8,
+
+    // Barra di ricerca (`search_bar.zig`)
+    search_placeholder: []const u8,
+    search_no_results: []const u8,
+    /// Stato barra di ricerca quando il backend PDF non supporta la ricerca testo.
+    search_unsupported: []const u8,
+    /// Versione breve di `search_unsupported` su finestra stretta.
+    search_unsupported_short: []const u8,
 };
 
 pub const Field = std.meta.FieldEnum(Strings);

@@ -33,6 +33,7 @@ const decoder_mod = @import("decoder.zig");
 const gui_state_mod = @import("gui_state.zig");
 const nav = @import("nav.zig");
 const input = @import("input.zig");
+const i18n = @import("i18n.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
 
 pub const max_matches: usize = doc_search.default_max_matches;
@@ -1488,6 +1489,7 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State,
     canvas.fillRoundedRect(@floatFromInt(bx - 1), @floatFromInt(by - 1), @floatFromInt(bw + 2), @floatFromInt(bar_h + 2), 11.0, th.bar_border);
     canvas.fillRoundedRect(@floatFromInt(bx), @floatFromInt(by), @floatFromInt(bw), @floatFromInt(bar_h), 10.0, th.bar_bg);
 
+    const tr = i18n.tr();
     // Testo di stato a destra: contatore «k / N», «nessun risultato», o spinner.
     var status_buf: [48]u8 = undefined;
     var status_str: []const u8 = "";
@@ -1495,7 +1497,7 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State,
     const total = s.results.len();
     const busy = s.searching or s.pending_restart;
     if (s.pdf_unsupported) {
-        status_str = if (bw >= 300) "non supportata" else "n/d";
+        status_str = if (bw >= 300) tr.search_unsupported else tr.search_unsupported_short;
         status_rgb = th.warn;
     } else if (busy) {
         status_str = if (total > 0)
@@ -1504,7 +1506,7 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State,
             "";
     } else if (s.query.len > 0 and s.search_done) {
         if (total == 0) {
-            status_str = if (bw >= 280) "nessun risultato" else "0 / 0";
+            status_str = if (bw >= 280) tr.search_no_results else "0 / 0";
             status_rgb = th.warn;
         } else {
             const k = if (s.active_valid and s.active < total) s.active + 1 else 1;
@@ -1536,7 +1538,7 @@ fn drawPillInto(buf: []u8, W: u32, H: u32, bx: i32, by: i32, bw: i32, s: *State,
 
     if (q.len == 0) {
         s.text_shift = 0;
-        _ = ui.text(buf, W, H, body, in_x, in_base, "Cerca…", th.faint, .{ .max_w = in_max });
+        _ = ui.text(buf, W, H, body, in_x, in_base, tr.search_placeholder, th.faint, .{ .max_w = in_max });
         canvas.fillRoundedRect(@floatFromInt(in_x - 2), @floatFromInt(fy + 5), 2.0, @floatFromInt(fh - 10), 1.0, paint.Color.rgba(th.fg[0], th.fg[1], th.fg[2], 0.9));
     } else {
         const caret_px = ui.measure(body, .regular, q.text()[0..q.cursor]);

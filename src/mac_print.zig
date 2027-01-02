@@ -17,6 +17,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const Result = enum { done, cancelled, unavailable, failed };
+pub const FailReason = enum { none, unreadable_pdf, locked_pdf, generic };
 
 const id = ?*anyopaque;
 const SEL = ?*anyopaque;
@@ -109,23 +110,27 @@ const scale_down_to_fit: i64 = 2;
 /// Apre il pannello di stampa di macOS sul PDF in `path` e, se l'utente
 /// conferma, lo stampa. Blocca finché il pannello è aperto e la stampa è stata
 /// consegnata al sistema. Dal thread principale. Con `.failed` il motivo
-/// (se noto) è in `why`.
-pub fn run(path: [:0]const u8, title: [:0]const u8, why: *[]const u8) Result {
+/// (se noto) è in `reason`.
+pub fn run(path: [:0]const u8, title: [:0]const u8, reason: *FailReason) Result {
+    reason.* = .none;
     if (!available()) return .unavailable;
 
     const pool = send0(send0(objc_getClass("NSAutoreleasePool"), "alloc"), "init");
     defer _ = send0(pool, "drain");
 
     const url = send1(objc_getClass("NSURL"), "fileURLWithPath:", nsString(path.ptr));
-    if (url == null) return .failed;
+    if (url == null) {
+        reason.* = .generic;
+        return .failed;
+    }
     const doc = send1(send0(objc_getClass("PDFDocument"), "alloc"), "initWithURL:", url);
     if (doc == null) {
-        why.* = "PDF non leggibile";
+        reason.* = .unreadable_pdf;
         return .failed;
     }
     defer _ = send0(doc, "release");
     if (sendBool(doc, "isLocked")) {
-        why.* = "il PDF è protetto da password";
+        reason.* = .locked_pdf;
         return .failed;
     }
 

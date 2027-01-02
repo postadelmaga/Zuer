@@ -30,6 +30,7 @@ const portal_print = @import("portal_print.zig");
 const mac_print = @import("mac_print.zig");
 const gui_state_mod = @import("gui_state.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
+const i18n = @import("i18n.zig");
 
 const is_win = builtin.os.tag == .windows;
 /// Dialogo di stampa del desktop via portale: solo Linux.
@@ -60,6 +61,34 @@ const Line = struct {
             break :blk self.b[0..n];
         };
         self.len = s.len;
+    }
+
+    fn setText(self: *Line, s: []const u8) void {
+        if (s.len <= self.b.len) {
+            @memcpy(self.b[0..s.len], s);
+            self.len = s.len;
+        } else {
+            @memcpy(&self.b, s[0..self.b.len]);
+            var n = self.b.len;
+            while (n > 0 and (self.b[n - 1] & 0xC0) == 0x80) n -= 1;
+            if (n > 0) n -= 1;
+            self.len = n;
+        }
+    }
+
+    fn setTr(self: *Line, comptime field: i18n.Field, args: anytype) void {
+        switch (i18n.lang()) {
+            inline else => |cl| self.set(comptime @field(i18n.table(cl), @tagName(field)), args),
+        }
+    }
+
+    fn setPlural(self: *Line, comptime field: i18n.Field, n: anytype, args: anytype) void {
+        switch (i18n.lang()) {
+            inline else => |cl| {
+                const p: i18n.Plural = comptime @field(i18n.table(cl), @tagName(field));
+                if (n == 1) self.set(p.one, args) else self.set(p.other, args);
+            },
+        }
     }
 
     fn text(self: *const Line) []const u8 {
@@ -211,6 +240,7 @@ fn prepareLocked(app_state: *GuiAppState) ?Job {
     const name = std.fs.path.basename(clean);
     const printable_kind = printable(app_state);
 
+    const tr = i18n.tr();
     // In UTF-8 valido: va nel pannello, nel titolo del lavoro e nel piè di pagina.
     var job: Job = .{ .name = print_pdf.validUtf8(gpa, if (gui_state_mod.isInsideArchive(path)) std.fs.path.basename(path) else name) catch return null };
     var what: []const u8 = "";
@@ -219,7 +249,7 @@ fn prepareLocked(app_state: *GuiAppState) ?Job {
         if (gui_state_mod.isPdfPath(path) and !gui_state_mod.isInsideArchive(path) and !std.mem.startsWith(u8, path, "http")) {
             job.pdf_path = gpa.dupe(u8, clean) catch break :blk false;
             if (sh.decoded == .image) pages = sh.decoded.image.total_pages;
-            what = "PDF";
+            what = tr.print_what_pdf;
             break :blk true;
         }
         switch (sh.decoded) {
@@ -248,22 +278,22 @@ fn prepareLocked(app_state: *GuiAppState) ?Job {
                 };
                 job.content = .{ .image = .{ .width = w, .height = h, .pixels = px, .name = nm, .has_alpha = sh.static_has_alpha } };
                 job.rotation = rot;
-                what = "immagine";
+                what = tr.print_what_image;
                 break :blk true;
             },
             .text => |t| {
                 job.content = .{ .text = gpa.dupe(u8, t) catch break :blk false };
-                what = "testo";
+                what = tr.print_what_text;
                 break :blk true;
             },
             .text_partial => |t| {
                 job.content = .{ .text = gpa.dupe(u8, t.content) catch break :blk false };
-                what = "testo";
+                what = tr.print_what_text;
                 break :blk true;
             },
             .markdown => |m| {
                 job.content = .{ .markdown = .{ .content = gpa.dupe(u8, m.content) catch break :blk false } };
-                what = "markdown, come è mostrato";
+                what = tr.print_what_markdown;
                 break :blk true;
             },
             else => break :blk false,
@@ -271,20 +301,20 @@ fn prepareLocked(app_state: *GuiAppState) ?Job {
     };
     if (!ok) {
         job.deinit(gpa);
-        showResult(sh, .failed, "Stampa non disponibile", "si stampano PDF, immagini, testi e markdown", .{});
+        showResult(sh, .failed, tr.print_unavailable_title, "{s}", .{tr.print_unavailable_detail});
         return null;
     }
     if (pages > 1)
-        job.summary.set("{s}, {d} pagine", .{ what, pages })
+        job.summary.setPlural(.print_summary_pages, pages, .{ .what = what, .n = pages })
     else
-        job.summary.set("{s}", .{what});
-    sh.print.title.set("Stampa «{s}»", .{job.name});
+        job.summary.setText(what);
+    sh.print.title.setTr(.print_title, .{ .name = job.name });
     if (use_portal and !portal_missing.load(.monotonic)) {
         // Dialogo del desktop: lo apre il thread (D-Bus bloccante), il pannello
         // dice solo dove guardare.
         sh.print.phase = .working;
         sh.print.busy = true;
-        sh.print.detail.set("scegli la stampante nella finestra di stampa", .{});
+        sh.print.detail.setText(tr.print_choose_printer);
         const t = std.Thread.spawn(.{}, runDialog, .{ app_state, job }) catch {
             sh.print.busy = false;
             showConfirm(sh, job);
@@ -298,7 +328,7 @@ fn prepareLocked(app_state: *GuiAppState) ?Job {
         // il render worker deve poter prendere lo stato.
         sh.print.phase = .working;
         sh.print.busy = true;
-        sh.print.detail.set("preparazione…", .{});
+        sh.print.detail.setText(tr.print_preparing);
         return job;
     }
     showConfirm(sh, job);
@@ -328,16 +358,17 @@ pub fn handleKey(app_state: *GuiAppState, key: u32) bool {
                 discardJob(app_state);
                 ui.phase = .none;
             } else if (key == KEY_ENTER or key == KEY_KPENTER) {
+                const tr = i18n.tr();
                 const job = ui.job.?;
                 ui.job = null;
                 ui.phase = .working;
                 ui.busy = true;
-                ui.detail.set("preparazione…", .{});
+                ui.detail.setText(tr.print_preparing);
                 const t = std.Thread.spawn(.{}, run, .{ app_state, job }) catch {
                     var j = job;
                     j.deinit(app_state.gpa);
                     ui.busy = false;
-                    showResult(&app_state.shared, .failed, "Stampa non riuscita", "impossibile avviare il lavoro", .{});
+                    showResult(&app_state.shared, .failed, tr.print_failed_title, "{s}", .{tr.print_spawn_failed});
                     return true;
                 };
                 t.detach();
@@ -395,10 +426,11 @@ fn run(app_state: *GuiAppState, job_in: Job) void {
     app_state.shared.mutex.lockUncancelable(app_state.io);
     defer app_state.shared.mutex.unlock(app_state.io);
     app_state.shared.print.busy = false;
+    const tr = i18n.tr();
     if (ok)
-        showResult(&app_state.shared, .done, "Stampa inviata", "{s}", .{msg.text()})
+        showResult(&app_state.shared, .done, tr.print_sent_title, "{s}", .{msg.text()})
     else
-        showResult(&app_state.shared, .failed, "Stampa non riuscita", "{s}", .{msg.text()});
+        showResult(&app_state.shared, .failed, tr.print_failed_title, "{s}", .{msg.text()});
 }
 
 fn submit(gpa: std.mem.Allocator, io: std.Io, job: *Job, msg: *Line) bool {
@@ -416,12 +448,12 @@ fn submit(gpa: std.mem.Allocator, io: std.Io, job: *Job, msg: *Line) bool {
 /// (del chiamante) o null con il motivo in `msg`.
 fn writePdf(gpa: std.mem.Allocator, io: std.Io, job: *Job, msg: *Line) ?[]u8 {
     const bytes = print_pdf.build(gpa, &job.content, job.name, job.rotation) catch |e| {
-        msg.set("impaginazione fallita ({s})", .{@errorName(e)});
+        msg.setTr(.print_layout_failed, .{ .err = @errorName(e) });
         return null;
     };
     defer gpa.free(bytes);
     const dir = diskcache.cacheDir(gpa, "print") orelse {
-        msg.set("cartella della cache non disponibile", .{});
+        msg.setText(i18n.tr().print_cache_unavailable);
         return null;
     };
     defer gpa.free(dir);
@@ -429,7 +461,7 @@ fn writePdf(gpa: std.mem.Allocator, io: std.Io, job: *Job, msg: *Line) ?[]u8 {
     const path = std.fmt.allocPrint(gpa, "{s}{c}stampa-{d}.pdf", .{ dir, std.fs.path.sep, std.Thread.getCurrentId() }) catch return null;
     writeFile(io, path, bytes) catch |e| {
         gpa.free(path);
-        msg.set("scrittura del PDF fallita ({s})", .{@errorName(e)});
+        msg.setTr(.print_pdf_write_failed, .{ .err = @errorName(e) });
         return null;
     };
     return path;
@@ -456,13 +488,14 @@ fn runDialog(app_state: *GuiAppState, job_in: Job) void {
         return;
     }
     job.deinit(gpa);
+    const tr = i18n.tr();
     switch (res) {
-        .done => showResult(sh, .done, "Stampa inviata", "{s}", .{msg.text()}),
+        .done => showResult(sh, .done, tr.print_sent_title, "{s}", .{msg.text()}),
         .cancelled => {
             sh.print.phase = .none;
             sh.file_changed = true;
         },
-        .failed => showResult(sh, .failed, "Stampa non riuscita", "{s}", .{msg.text()}),
+        .failed => showResult(sh, .failed, tr.print_failed_title, "{s}", .{msg.text()}),
         .unavailable => unreachable,
     }
 }
@@ -471,12 +504,13 @@ const DialogResult = enum { done, cancelled, failed, unavailable };
 
 fn dialogPrint(gpa: std.mem.Allocator, io: std.Io, job: *Job, msg: *Line) DialogResult {
     if (comptime !use_portal) return .unavailable;
+    const tr = i18n.tr();
     var sess = portal_print.Session.open(gpa) catch return .unavailable;
     defer sess.deinit();
-    const chosen = sess.prepare(job.name, "Stampa") catch |e| switch (e) {
+    const chosen = sess.prepare(job.name, tr.print_portal_accept) catch |e| switch (e) {
         error.Unavailable => return .unavailable,
         else => {
-            msg.set("il dialogo di stampa non ha risposto ({s})", .{@errorName(e)});
+            msg.setTr(.print_portal_no_reply, .{ .err = @errorName(e) });
             return .failed;
         },
     };
@@ -492,16 +526,16 @@ fn dialogPrint(gpa: std.mem.Allocator, io: std.Io, job: *Job, msg: *Line) Dialog
     // Aperto: il file temporaneo si può già togliere, il contenuto vive nell'fd.
     if (tmp) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
     if (fd < 0) {
-        msg.set("PDF non leggibile", .{});
+        msg.setText(tr.print_pdf_unreadable);
         return .failed;
     }
     defer _ = std.c.close(fd);
     const sent = sess.print(job.name, fd) catch |e| {
-        msg.set("il portale non ha stampato ({s})", .{@errorName(e)});
+        msg.setTr(.print_portal_failed, .{ .err = @errorName(e) });
         return .failed;
     };
     if (sent == .cancelled) return .cancelled;
-    msg.set("alla stampante scelta", .{});
+    msg.setText(tr.print_to_chosen);
     return .done;
 }
 
@@ -524,13 +558,14 @@ fn macPanel(app_state: *GuiAppState, job_in: Job) void {
         return;
     }
     job.deinit(gpa);
+    const tr = i18n.tr();
     switch (res) {
-        .done => showResult(sh, .done, "Stampa inviata", "{s}", .{msg.text()}),
+        .done => showResult(sh, .done, tr.print_sent_title, "{s}", .{msg.text()}),
         .cancelled => {
             sh.print.phase = .none;
             sh.file_changed = true;
         },
-        .failed => showResult(sh, .failed, "Stampa non riuscita", "{s}", .{msg.text()}),
+        .failed => showResult(sh, .failed, tr.print_failed_title, "{s}", .{msg.text()}),
         .unavailable => unreachable,
     }
 }
@@ -547,11 +582,16 @@ fn macPrint(gpa: std.mem.Allocator, io: std.Io, job: *Job, msg: *Line) mac_print
     defer gpa.free(path_z);
     const title_z = gpa.dupeSentinel(u8, job.name, 0) catch return .failed;
     defer gpa.free(title_z);
-    var why: []const u8 = "il pannello di stampa non ha stampato";
-    const res = mac_print.run(path_z, title_z, &why);
+    const tr = i18n.tr();
+    var reason: mac_print.FailReason = .none;
+    const res = mac_print.run(path_z, title_z, &reason);
     switch (res) {
-        .done => msg.set("alla stampante scelta", .{}),
-        .failed => msg.set("{s}", .{why}),
+        .done => msg.setText(tr.print_to_chosen),
+        .failed => msg.setText(switch (reason) {
+            .unreadable_pdf => tr.print_pdf_unreadable,
+            .locked_pdf => tr.print_pdf_locked,
+            .none, .generic => tr.print_mac_failed,
+        }),
         .cancelled, .unavailable => {},
     }
     return res;
@@ -587,6 +627,7 @@ const shell = struct {
 /// Manda `path` (un PDF) alla stampante predefinita. `fit`: il PDF è nostro, in
 /// A4; CUPS lo adatta al foglio se la stampante ne usa un altro.
 fn send(gpa: std.mem.Allocator, path: []const u8, title: []const u8, fit: bool, msg: *Line) bool {
+    const tr = i18n.tr();
     if (comptime is_win) {
         const path_w = std.unicode.utf8ToUtf16LeAllocZ(gpa, path) catch return false;
         defer gpa.free(path_w);
@@ -594,15 +635,15 @@ fn send(gpa: std.mem.Allocator, path: []const u8, title: []const u8, fit: bool, 
         // predefinita. Senza quel verbo si apre il PDF, da stampare da lì.
         const h = shell.ShellExecuteW(null, std.unicode.utf8ToUtf16LeStringLiteral("print"), path_w, null, null, 0);
         if (@intFromPtr(h) > 32) {
-            msg.set("alla stampante predefinita", .{});
+            msg.setText(tr.print_to_default);
             return true;
         }
         const o = shell.ShellExecuteW(null, std.unicode.utf8ToUtf16LeStringLiteral("open"), path_w, null, null, 1);
         if (@intFromPtr(o) > 32) {
-            msg.set("aperto nel lettore PDF: stampalo da lì", .{});
+            msg.setText(tr.print_opened_viewer);
             return true;
         }
-        msg.set("nessuna applicazione sa stampare i PDF", .{});
+        msg.setText(tr.print_no_pdf_app);
         return false;
     }
     // `sh -c` solo per unire stderr a stdout (il messaggio d'errore di lp):
@@ -612,18 +653,18 @@ fn send(gpa: std.mem.Allocator, path: []const u8, title: []const u8, fit: bool, 
     else
         "exec lp -t \"$1\" -- \"$2\" 2>&1";
     var res = decoder_mod.runCaptureTimeout(gpa, &.{ "sh", "-c", script, "sh", title, path }, 60_000) catch |e| {
-        msg.set("lp non avviato ({s})", .{@errorName(e)});
+        msg.setTr(.print_lp_not_started, .{ .err = @errorName(e) });
         return false;
     };
     defer res.deinit(gpa);
     const out = std.mem.trim(u8, res.stdout, " \t\r\n");
     const first = out[0 .. std.mem.indexOfScalar(u8, out, '\n') orelse out.len];
     if (res.exit_code == 127) {
-        msg.set("comando lp assente: serve CUPS", .{});
+        msg.setText(tr.print_lp_missing);
         return false;
     }
     if (res.exit_code != 0) {
-        msg.set("{s}", .{if (first.len > 0) first else "lp ha restituito un errore"});
+        msg.setText(if (first.len > 0) first else tr.print_lp_error);
         return false;
     }
     // "request id is Stampante-42 (1 file(s))"
@@ -632,9 +673,9 @@ fn send(gpa: std.mem.Allocator, path: []const u8, title: []const u8, fit: bool, 
         const rest = first[i + prefix.len ..];
         const id = rest[0 .. std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len];
         const printer = id[0 .. std.mem.lastIndexOfScalar(u8, id, '-') orelse id.len];
-        msg.set("a {s} (lavoro {s})", .{ printer, id });
+        msg.setTr(.print_to_printer_job, .{ .printer = printer, .id = id });
     } else {
-        msg.set("alla stampante predefinita", .{});
+        msg.setText(tr.print_to_default);
     }
     return true;
 }
@@ -646,6 +687,7 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, ui: *const Ui, th:
     if (adv <= 0) return;
     const line_h = raster.ascent - raster.descent + 4;
     const pad: i32 = 18;
+    const tr = i18n.tr();
 
     var lines: [5]struct { t: []const u8, c: [3]u8 } = undefined;
     var n: usize = 0;
@@ -656,9 +698,9 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, ui: *const Ui, th:
     if (ui.phase == .confirm) {
         lines[n] = .{ .t = "", .c = th.fg };
         n += 1;
-        lines[n] = .{ .t = "Invio  stampa sulla stampante predefinita", .c = th.fg };
+        lines[n] = .{ .t = tr.print_hint_enter, .c = th.fg };
         n += 1;
-        lines[n] = .{ .t = "Esc    annulla", .c = th.fg };
+        lines[n] = .{ .t = tr.print_hint_esc, .c = th.fg };
         n += 1;
     }
 
