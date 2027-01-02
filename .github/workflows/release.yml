@@ -556,17 +556,24 @@ jobs:
             [[ "$v" == "zuer-gui 0.0.1-test" ]] || { echo "::error::vecchia versione corrotta: '$v'"; exit 1; }
           }
 
+          # Attende che il registro $1 contenga $2, al più 40 s: i runner lenti (Mac Intel)
+          # non stanno in un tempo fisso. Giudica poi il grep che segue.
+          attendi() {
+            for _ in $(seq 1 80); do grep -qE "$2" "$1" 2>/dev/null && return 0; sleep 0.5; done
+            echo "attesa scaduta: $2 in $1"
+          }
+
           # 1. Firma falsa rifiutata.
           echo bad-sig > "$E2E/mode"; rm -rf "$E2E/home/.cache"
           HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$OLD_EXE" --test-update-apply "$TEST_FILE" > "$E2E/bad-sig.log" 2>&1 & P=$!
-          sleep 4; kill "$P" 2>/dev/null || true; wait "$P" 2>/dev/null || true
+          attendi "$E2E/bad-sig.log" '\[update-test\] (causa=)'; kill "$P" 2>/dev/null || true; wait "$P" 2>/dev/null || true
           grep -q '\[update-test\] causa=InvalidSignature' "$E2E/bad-sig.log" || { cat "$E2E/bad-sig.log"; echo "::error::firma falsa non rifiutata"; exit 1; }
           check_old_alive
 
           # 2. Download interrotto a metà.
           echo drop > "$E2E/mode"; rm -rf "$E2E/home/.cache"
           HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$OLD_EXE" --test-update-apply "$TEST_FILE" > "$E2E/drop.log" 2>&1 & P=$!
-          sleep 6; kill "$P" 2>/dev/null || true; wait "$P" 2>/dev/null || true
+          attendi "$E2E/drop.log" '\[update-test\] (result=)'; kill "$P" 2>/dev/null || true; wait "$P" 2>/dev/null || true
           grep -q '\[update-test\] result=failed' "$E2E/drop.log" || { cat "$E2E/drop.log"; echo "::error::download interrotto non fallito pulitamente"; exit 1; }
           check_old_alive
 
@@ -574,17 +581,17 @@ jobs:
           echo ok > "$E2E/mode"; rm -rf "$E2E/home/.cache"
           chmod 555 "$E2E/apps"
           HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$OLD_EXE" --test-update-apply "$TEST_FILE" > "$E2E/ro.log" 2>&1 & P=$!
-          sleep 4; kill "$P" 2>/dev/null || true; wait "$P" 2>/dev/null || true
+          attendi "$E2E/ro.log" '\[update-test\] (available version=|check=)'; kill "$P" 2>/dev/null || true; wait "$P" 2>/dev/null || true
           chmod 755 "$E2E/apps"
           grep -q '\[update-test\] available version='"$VERSION"' self=0' "$E2E/ro.log" || { cat "$E2E/ro.log"; echo "::error::cartella non scrivibile non gestita come solo notifica"; exit 1; }
           check_old_alive
 
           # 4. Seconda istanza aperta → bloccato (blocked_instances).
           echo ok > "$E2E/mode"; rm -rf "$E2E/home/.cache"
-          HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_NO_UPDATE_CHECK=1 "$OLD_EXE" "$TEST_FILE" > "$E2E/inst1.log" 2>&1 & P1=$!
-          sleep 2
+          HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_NO_UPDATE_CHECK=1 ZUER_TEST_STATE=1 "$OLD_EXE" "$TEST_FILE" > "$E2E/inst1.log" 2>&1 & P1=$!
+          attendi "$E2E/inst1.log" '\[state\]' # disegna: il lock della finestra è già preso
           HOME="$E2E/home" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$OLD_EXE" --test-update-apply "$TEST_FILE" > "$E2E/inst2.log" 2>&1 & P2=$!
-          sleep 5; kill "$P2" "$P1" 2>/dev/null || true; wait "$P2" "$P1" 2>/dev/null || true
+          attendi "$E2E/inst2.log" '\[update-test\] result='; kill "$P2" "$P1" 2>/dev/null || true; wait "$P2" "$P1" 2>/dev/null || true
           grep -q '\[update-test\] result=blocked_instances' "$E2E/inst2.log" || { cat "$E2E/inst2.log"; echo "::error::seconda istanza non bloccata"; exit 1; }
           check_old_alive
 
@@ -594,7 +601,9 @@ jobs:
           for _ in $(seq 1 60); do kill -0 "$P" 2>/dev/null || break; sleep 0.5; done
           wait "$P" 2>/dev/null || true
           grep -q '\[update-test\] result=restarting' "$E2E/ok.log" || { cat "$E2E/ok.log"; echo "::error::aggiornamento macOS non arrivato a restarting"; exit 1; }
-          sleep 4
+          # Lo consuma solo la versione nuova, riavviata.
+          for _ in $(seq 1 80); do [[ -e "$E2E/home/.cache/zuer/aggiornamenti/reopen.txt" ]] || break; sleep 0.5; done
+          sleep 2
           NEW_V="$("$OLD_EXE" --version 2>&1)"
           [[ "$NEW_V" == "zuer-gui $VERSION" ]] || { echo "::error::versione dopo aggiornamento: '$NEW_V' (attesa $VERSION)"; exit 1; }
           # Il processo riavviato deve aver consumato reopen.txt e aperto TEST_FILE.
@@ -988,33 +997,40 @@ jobs:
             [[ "$v" == "zuer-gui 0.0.1-test" ]] || { echo "::error::vecchia versione corrotta: '$v'"; exit 1; }
           }
 
+          # Attende che il registro $1 contenga $2, al più 40 s: i runner lenti (Mac Intel)
+          # non stanno in un tempo fisso. Giudica poi il grep che segue.
+          attendi() {
+            for _ in $(seq 1 80); do grep -qE "$2" "$1" 2>/dev/null && return 0; sleep 0.5; done
+            echo "attesa scaduta: $2 in $1"
+          }
+
           # 1. Firma falsa rifiutata.
           echo bad-sig > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/bad-sig.log" 2>&1 & P=$!
-          sleep 5; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
+          attendi "$E2E/bad-sig.log" '\[update-test\] (causa=)'; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
           grep -q '\[update-test\] causa=InvalidSignature' "$E2E/bad-sig.log" || { cat "$E2E/bad-sig.log"; echo "--- server"; cat "$E2E/srv.log"; echo "::error::firma falsa non rifiutata"; exit 1; }
           check_old_alive
 
           # 2. Download interrotto a metà.
           echo drop > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/drop.log" 2>&1 & P=$!
-          sleep 7; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
+          attendi "$E2E/drop.log" '\[update-test\] (result=)'; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
           grep -q '\[update-test\] result=failed' "$E2E/drop.log" || { cat "$E2E/drop.log"; echo "--- server"; cat "$E2E/srv.log"; echo "::error::download interrotto non fallito pulitamente"; exit 1; }
           check_old_alive
 
           # 3. Cartella diversa da HKCU\Software\Zuer\InstallDir (copia spostata) → solo notifica (self=0).
           echo ok > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$E2E/moved/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/moved.log" 2>&1 & P=$!
-          sleep 5; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
+          attendi "$E2E/moved.log" '\[update-test\] (available version=|check=)'; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P" 2>/dev/null || true
           grep -q '\[update-test\] available version='"$VERSION"' self=0' "$E2E/moved.log" || { cat "$E2E/moved.log"; echo "--- server"; cat "$E2E/srv.log"; echo "::error::copia spostata non trattata come solo notifica"; exit 1; }
           check_old_alive
 
           # 4. Seconda istanza aperta → bloccato (blocked_instances).
           echo ok > "$E2E/mode"; rm -rf "$E2E/localapp/zuer"
-          LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_NO_UPDATE_CHECK=1 "$UDIR/zuer-gui.exe" "$TEST_FILE" > "$E2E/inst1.log" 2>&1 & P1=$!
-          sleep 2
+          LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_NO_UPDATE_CHECK=1 ZUER_TEST_STATE=1 "$UDIR/zuer-gui.exe" "$TEST_FILE" > "$E2E/inst1.log" 2>&1 & P1=$!
+          attendi "$E2E/inst1.log" '\[state\]' # disegna: il lock della finestra è già preso
           LOCALAPPDATA="$LAPP_W" ZUER_NO_CRASH_REPORT=1 ZUER_TEST_UPDATE_DELAY_MS=100 "$UDIR/zuer-gui.exe" --test-update-apply "$TEST_FILE" > "$E2E/inst2.log" 2>&1 & P2=$!
-          sleep 6; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P2" "$P1" 2>/dev/null || true
+          attendi "$E2E/inst2.log" '\[update-test\] result='; taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true; wait "$P2" "$P1" 2>/dev/null || true
           grep -q '\[update-test\] result=blocked_instances' "$E2E/inst2.log" || { cat "$E2E/inst2.log"; echo "--- server"; cat "$E2E/srv.log"; echo "::error::seconda istanza non bloccata"; exit 1; }
           check_old_alive
 
@@ -1038,7 +1054,9 @@ jobs:
           done
           [[ "$V_NOW" == "zuer-gui $VERSION" ]] || { echo "::error::versione dopo aggiornamento Windows: '$V_NOW' (attesa $VERSION)"; exit 1; }
           [[ ! -e "$UDIR/decoder_obsolete_test.dll" ]] || { echo "::error::vecchia decoder_*.dll non rimossa da NSIS"; exit 1; }
-          sleep 3
+          # Lo consuma solo la versione nuova, riavviata.
+          for _ in $(seq 1 80); do [[ -e "$E2E/localapp/zuer/aggiornamenti/reopen.txt" ]] || break; sleep 0.5; done
+          sleep 2
           [[ ! -e "$E2E/localapp/zuer/aggiornamenti/reopen.txt" ]] || { echo "::error::reopen.txt non consumato dopo il riavvio"; exit 1; }
           taskkill //F //IM zuer-gui.exe > /dev/null 2>&1 || true
           sleep 1
