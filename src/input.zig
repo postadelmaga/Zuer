@@ -1298,7 +1298,7 @@ fn menuOutcome(app_state: *GuiAppState, win: *zrame.Window, out: context_menu.Ou
             .select_all => selectAllText(app_state),
             .find => openSearch(app_state),
             .minimize => win.inner.setMinimized(),
-            .maximize => win.inner.toggleMaximized(),
+            .maximize => if (comptime context_menu.has_maximize) win.inner.toggleMaximized(),
             .fullscreen => win.toggleFullscreen(),
             .close => win.close(),
         },

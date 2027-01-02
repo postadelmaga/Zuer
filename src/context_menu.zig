@@ -16,6 +16,9 @@ const overlay_ui = @import("overlay_ui.zig");
 pub const Action = enum { copy, select_all, find, minimize, maximize, fullscreen, close };
 pub const max_items = @typeInfo(Action).@"enum".field_names.len;
 
+/// Su macOS zicro non ha il comando: lì c'è lo schermo intero.
+pub const has_maximize = builtin.os.tag != .macos;
+
 /// Cosa c'è sotto il puntatore: decide le voci e i loro nomi.
 pub const Target = struct {
     copy_label: []const u8,
@@ -62,7 +65,10 @@ pub const Ui = struct {
         if (target.select_all) self.add(.select_all);
         if (target.find) self.add(.find);
         self.win_from = self.n;
-        for ([_]Action{ .minimize, .maximize, .fullscreen, .close }) |a| self.add(a);
+        self.add(.minimize);
+        if (has_maximize) self.add(.maximize);
+        self.add(.fullscreen);
+        self.add(.close);
     }
 
     fn add(self: *Ui, a: Action) void {
