@@ -1588,7 +1588,13 @@ case_audio_pipewire_no_sink() {
                 "$BIN" "$file_arg" >"$CUR_LOG" 2>&1 &
         fi
         ZUER_PID=$!
-        # Attendi che il player apra PipeWire e riempia l'anello (cap = 1024 frame ≈ 21 ms).
+        # Le frecce durante il caricamento sono ignorate apposta: si aspetta che finisca.
+        if ! wait_state "load=0 file=$(basename "$file_arg" | sed 's/\./\\./') " 10000; then
+            echo "    $step_kind ancora in caricamento dopo 10 s" >&2
+            rc=1
+            break
+        fi
+        # Poi che il player apra PipeWire e riempia l'anello (cap = 1024 frame ≈ 21 ms).
         sleep 1.8
         if ! kill -0 "$ZUER_PID" 2>/dev/null; then
             echo "    zuer-gui terminato prematuramente su $step_kind" >&2

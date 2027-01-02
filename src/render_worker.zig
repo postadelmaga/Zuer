@@ -1337,6 +1337,7 @@ const RenderWorker = struct {
         }
         if (comptime has_video) {
             if (media_active) {
+                if (self.test_state_on) emitTestStateLocked(state, &self.last_state_buf, &self.last_state_len);
                 self.runMediaUnlocking(cur_w, cur_h, label_alpha, label_ch);
                 return;
             }
