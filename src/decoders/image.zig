@@ -84,6 +84,8 @@ pub fn decodeWithMax(path: []const u8, file_bytes: []const u8, filename: []const
     //   2. WebP: libwebp (in processo, ovunque; anche i WebP animati: 1° fotogramma);
     //   3. ICO: parser in Zig, voci PNG/BMP decodificate con stb;
     //   4. stb_image: PNG, JPEG (con orientamento EXIF), GIF, BMP, TGA, PSD, HDR, PIC, PNM;
+    //      i JPEG oltre `max_dim` prima dal codec che li riduce mentre decodifica
+    //      (TurboJPEG su Linux, ImageIO su macOS, WIC su Windows);
     //   5. codec di sistema: ImageIO su macOS, WIC su Windows (TIFF, HEIC/AVIF…);
     //   6. ImageMagick, non su Windows (là `convert.exe` è lo strumento di sistema
     //      che converte i FILESYSTEM FAT in NTFS: mai lanciarlo).

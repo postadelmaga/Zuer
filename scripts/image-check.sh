@@ -362,6 +362,28 @@ open(os.path.join(tmp_dir, 'grande4k-prophoto.jpg'), 'wb').write(
 )
 open(os.path.join(tmp_dir, 'grande4k-troncato.jpg'), 'wb').write(base_jpg[:len(base_jpg) // 2])
 
+# Scala di grigi (un solo componente, blocchi 8x8): metà sinistra 64, destra 160.
+def build_jpeg_gray(w, h, left, right):
+    half = w // 16
+    ldc, rdc = (left - 128) * 8, (right - 128) * 8
+    def block(diff):
+        return ''.join(format(v, '0%db' % l) for v, l in dc_bits(diff, DC_L) + [AC_L[0]])
+    bits = block(ldc) + block(0) * (half - 1) + block(rdc - ldc) + block(0) * (w // 8 - half - 1)
+    bits += '1' * (-len(bits) % 8)
+    row = int(bits, 2).to_bytes(len(bits) // 8, 'big').replace(b'\xff', b'\xff\x00')
+    data = b'\xff\xd8' + seg(0xE0, b'JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00')
+    data += seg(0xDB, b'\x00' + QT_LUMA)
+    data += seg(0xC0, struct.pack('>BHHB', 8, h, w, 1) + bytes([1, 0x11, 0]))
+    data += seg(0xC4, b'\x00' + DC_LUMA_BITS + DC_LUMA_VALS)
+    data += seg(0xC4, b'\x10' + AC_LUMA_BITS + AC_LUMA_VALS)
+    data += seg(0xDD, struct.pack('>H', w // 8))
+    data += seg(0xDA, bytes([1, 1, 0x00, 0, 63, 0]))
+    rows = h // 8
+    for y in range(rows):
+        data += row + (b'\xff' + bytes([0xD0 + y % 8]) if y + 1 < rows else b'\xff\xd9')
+    return data
+open(os.path.join(tmp_dir, 'grande4k-grigio.jpg'), 'wb').write(build_jpeg_gray(8192, 4096, 64, 160))
+
 # JPEG da 156 MP (13000x12000 > 150 MP): solo intestazione + pochi byte di scan.
 huge = bytearray(b'\xff\xd8')
 huge += seg(0xE0, b'JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00')
@@ -430,6 +452,12 @@ else
   must pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.25 0.5 0 169 208 12
   must pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.75 0.5 0 180 45 12
 fi
+
+# Scala di grigi: stessi valori del file, senza la curva di un profilo grigio di sistema.
+check_bench "$TMP/grande4k-grigio.jpg" full "width=4096 height=2048 orig_width=8192 orig_height=4096"
+must_gui pixel "$(W "$TMP/grande4k-grigio.jpg")" 0.25 0.5 64 64 64 12
+must_gui pixel "$(W "$TMP/grande4k-grigio.jpg")" 0.75 0.5 160 160 160 12
+must pixel "$(W "$TMP/grande4k-grigio.jpg")" 0.25 0.5 64 64 64 12
 
 # JPEG grande troncato a metà: si apre ancora fino a dove arriva (ripiego su stb se serve).
 must_gui doc "$(W "$TMP/grande4k-troncato.jpg")"
