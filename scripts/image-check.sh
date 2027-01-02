@@ -417,11 +417,19 @@ must_gui pixel "$(W "$TMP/grande4k-o8.jpg")" 0.15 0.85 220 30 30 24
 must_gui pixel "$(W "$TMP/grande4k-o8.jpg")" 0.85 0.85 30 50 220 24
 
 # Profilo ICC ProPhoto su JPEG > 4096 px (±12: una doppia conversione sballa il verde di ~30).
+# Sotto Darling Onyx2D/CoreGraphics non applica i profili ICC nei CGImage (come per
+# prophoto.tiff sopra): lì si verificano apertura, dimensioni e il ripiego ZUER_IMAGE_SCALED=0.
 check_bench "$TMP/grande4k-prophoto.jpg" full "width=4096 height=2048 orig_width=8192 orig_height=4096"
-must_gui pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.25 0.5 0 169 208 12
-must_gui pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.75 0.5 0 180 45 12
-must pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.25 0.5 0 169 208 12
-must pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.75 0.5 0 180 45 12
+if [[ $DARLING == 1 ]]; then
+  must_gui doc "$(W "$TMP/grande4k-prophoto.jpg")"
+  ZUER_GUI=1 ZUER_IMAGE_SCALED=0 "$PROBE" pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.25 0.5 0 169 208 12 2>&1 | tr -d '\r' || FAIL=1
+  ZUER_GUI=1 ZUER_IMAGE_SCALED=0 "$PROBE" pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.75 0.5 0 180 45 12 2>&1 | tr -d '\r' || FAIL=1
+else
+  must_gui pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.25 0.5 0 169 208 12
+  must_gui pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.75 0.5 0 180 45 12
+  must pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.25 0.5 0 169 208 12
+  must pixel "$(W "$TMP/grande4k-prophoto.jpg")" 0.75 0.5 0 180 45 12
+fi
 
 # JPEG grande troncato a metà: si apre ancora fino a dove arriva (ripiego su stb se serve).
 must_gui doc "$(W "$TMP/grande4k-troncato.jpg")"
