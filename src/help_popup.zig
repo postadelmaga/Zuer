@@ -34,6 +34,7 @@ pub const sections = [_]Section{
         .{ .k = "e   y", .d = "esplora file / cerca su YouTube" },
         .{ .k = mod ++ "C  " ++ mod ++ "P", .d = "copia testo/PNG / stampa" },
         .{ .k = "clic sul nome", .d = "mostra nella cartella" },
+        .{ .k = "destro", .d = "menu (trascina: sposta)" },
         .{ .k = "Esc", .d = "chiudi" },
     } },
     .{ .title = "Video e audio", .entries = &.{

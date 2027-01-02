@@ -84,6 +84,8 @@ With the mouse:
 - Click the file name at the top right to show the file in its folder.
 - Click the page number of a PDF to jump to a page.
 - Click links in Markdown to open web pages, local files and sections.
+- Right-click for a menu: copy, select all, find, and the window commands (minimize,
+  maximize, full screen, close).
 - Hold the right button and drag to move the window.
 
 ## Updates

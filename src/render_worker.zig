@@ -29,6 +29,7 @@ const yt_backend = @import("yt_backend.zig");
 const yt_search = @import("yt_search.zig");
 const help_popup = @import("help_popup.zig");
 const info_popup = @import("info_popup.zig");
+const context_menu = @import("context_menu.zig");
 const update_popup = @import("update_popup.zig");
 const print_mod = @import("print.zig");
 const file_explorer = @import("file_explorer.zig");
@@ -709,6 +710,7 @@ fn drawPopups(state: *GuiAppState, buf: []u8, W: u32, H: u32, raster: *glyph.Ras
     } else if (state.shared.info) {
         info_popup.draw(buf, W, H, raster, &state.shared.info_card, th);
     }
+    context_menu.draw(buf, W, H, raster, &state.shared.menu, th);
     print_mod.draw(buf, W, H, raster, &state.shared.print, th);
 }
 
@@ -737,7 +739,7 @@ fn recomputeMdHoverLocked(state: *GuiAppState, W: u32, H: u32) bool {
     const new: ?u32 = blk: {
         if (!sh.is_text or sh.loading or sh.sel_selecting) break :blk null;
         if (sh.mouse_x < 0 or sh.mouse_y < 0) break :blk null;
-        if (sh.fx.isActive() or sh.yt.isActive() or sh.help or sh.info or sh.update.card_open or sh.print.phase != .none) break :blk null;
+        if (sh.fx.isActive() or sh.yt.isActive() or sh.help or sh.info or sh.menu.open or sh.update.card_open or sh.print.phase != .none) break :blk null;
         if (sh.search.open and sh.search.last_rect.hit(sh.mouse_x, sh.mouse_y)) break :blk null;
         if (print_mod.buttonHit(sh.mouse_x, sh.mouse_y)) break :blk null;
         if (gui_state_mod.labelRectHit(sh.mouse_x, sh.mouse_y)) break :blk null;
@@ -795,7 +797,7 @@ pub fn drawOverlaysLocked(
     in_video: bool,
 ) void {
     if (state.shared.search.open or state.shared.fx.isActive() or state.shared.yt.isActive() or state.shared.home.isActive() or
-        (draw_popups and (state.shared.help or state.shared.info or state.shared.update.card_open or state.shared.print.phase != .none)))
+        (draw_popups and (state.shared.help or state.shared.info or state.shared.menu.open or state.shared.update.card_open or state.shared.print.phase != .none)))
     {
         // Barra di ricerca, overlay o popup coprono l'etichetta in alto a destra:
         // le aree cliccabili dell'icona di stampa, del nome e dei badge non restano attive sotto.
@@ -806,7 +808,7 @@ pub fn drawOverlaysLocked(
     }
     if (!state.shared.home.isActive()) update_popup.home_rect.clear();
     if (!state.shared.fx.isActive() and !state.shared.yt.isActive() and !state.shared.home.isActive() and
-        !(draw_popups and (state.shared.help or state.shared.info or state.shared.update.card_open or state.shared.print.phase != .none)))
+        !(draw_popups and (state.shared.help or state.shared.info or state.shared.menu.open or state.shared.update.card_open or state.shared.print.phase != .none)))
     {
         if (ui_small.*) |*sm| _ = drawLinkPillLocked(state, buf, W, H, sm, in_video);
     } else {
@@ -907,7 +909,7 @@ fn emitTestStateLocked(state: *const GuiAppState, prev: *[1536]u8, prev_len: *us
     const hud_raw = gui_state_mod.pdf_hud_rect.raw.load(.monotonic);
     const sb = sh.search.last_rect;
 
-    var hit_buf: [256]u8 = undefined;
+    var hit_buf: [384]u8 = undefined;
     var hit_w: std.Io.Writer = .fixed(&hit_buf);
     if (lbl_raw != 0) {
         const cx = (lbl_raw & 0xFFFF) + ((lbl_raw >> 32) & 0xFFFF) / 2;
@@ -955,6 +957,10 @@ fn emitTestStateLocked(state: *const GuiAppState, prev: *[1536]u8, prev_len: *us
             hit_w.print(";ub{d}={d},{d}", .{ bi, r[0] + @divTrunc(r[2], 2), r[1] + @divTrunc(r[3], 2) }) catch {};
         }
     }
+    if (sh.menu.open and sh.menu.item_h > 0) for (0..sh.menu.n) |mi| {
+        const c = sh.menu.itemCenter(mi);
+        hit_w.print(";cm{d}={d},{d}", .{ mi, c[0], c[1] }) catch {};
+    };
     const hit_str = hit_buf[0..hit_w.end];
     const upd_ver: []const u8 = if (sh.update.info) |*inf| inf.version() else "-";
 
@@ -1374,7 +1380,7 @@ const RenderWorker = struct {
 
             if (!f.non_label_render and f.label_ch and self.full_frame_w == cur_w and self.full_frame_h == cur_h and
                 !self.last_mesh_dmabuf and !self.img_gpu.active and !state.shared.fx.isActive() and !state.shared.yt.isActive() and !state.shared.home.isActive() and
-                !state.shared.search.open and !state.shared.help and !state.shared.info and !state.shared.update.card_open and state.shared.print.phase == .none)
+                !state.shared.search.open and !state.shared.help and !state.shared.info and !state.shared.menu.open and !state.shared.update.card_open and state.shared.print.phase == .none)
             {
                 if (self.name_raster) |*r| {
                     f.frame_dirty = filenameLabelRect(cur_w, cur_h, r, gui_state_mod.labelName(state), !state.shared.is_mesh and print_mod.printable(state), state.shared.truncation_reason.len > 0, state.shared.update.hasNotice());
@@ -1615,9 +1621,9 @@ const RenderWorker = struct {
         }
         const do_present = new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch or ovl_tick or vid_hud_ch;
         const only_tick = ovl_tick and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or label_ch or gpu_ch or vid_hud_ch);
-        const band_only = only_tick and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info and !state.shared.update.card_open;
+        const band_only = only_tick and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info and !state.shared.menu.open and !state.shared.update.card_open;
         const only_label = label_ch and !(new_frame or size_ch or ctrl_ch or vs.scrubbing or yt_ch or yt_anim or gpu_ch or ovl_tick or vid_hud_ch);
-        const label_only_vid = gpu_video and only_label and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info and !state.shared.update.card_open and state.shared.print.phase == .none and state.shared.hud_kind == .none;
+        const label_only_vid = gpu_video and only_label and !yt_active and !state.shared.yt.subs_on and !state.shared.fx.isActive() and !state.shared.help and !state.shared.info and !state.shared.menu.open and !state.shared.update.card_open and state.shared.print.phase == .none and state.shared.hud_kind == .none;
         var pres_dirty: ?zrame.Rect = null;
         if (do_present) self.last_label_alpha = label_alpha;
         var pres_w: u32 = 0;

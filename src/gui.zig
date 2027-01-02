@@ -592,6 +592,8 @@ pub fn main(init: std.process.Init) !void {
         // Esc lo gestisce Zuer (`input.keyCallback`): chiude prima popup, overlay,
         // schermo intero e voce d'archivio, e solo alla fine la finestra.
         .close_on_esc = false,
+        // Il menu del tasto destro lo disegna Zuer (`context_menu.zig`).
+        .context_menu = false,
         // Il piano video (dmabuf) è scalato dal compositor al fit-rect, centrato:
         // coincide col frame che la GUI compone sopra (controlli, overlay) anche
         // quando la sua taglia di render è minore (sorgente piccola a schermo intero).

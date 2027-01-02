@@ -28,6 +28,7 @@ const home_mod = @import("home.zig");
 const search_bar = @import("search_bar.zig");
 const hud_mod = @import("hud.zig");
 const info_popup = @import("info_popup.zig");
+const context_menu = @import("context_menu.zig");
 const update_popup = @import("update_popup.zig");
 const ui_theme = @import("ui_theme.zig");
 const wake_mod = @import("wake.zig");
@@ -222,6 +223,8 @@ pub const GuiAppState = struct {
         /// Contenuto della scheda: il render worker la ricostruisce quando cambia
         /// il contenuto (`info_card.seq != load_seq`).
         info_card: info_popup.Card = .{},
+        /// Menu del tasto destro.
+        menu: context_menu.Ui = .{},
         /// Pannello della stampa (Ctrl+P): conferma, avanzamento, esito.
         print: print_mod.Ui = .{},
         /// Stato interfaccia dell'aggiornamento automatico (#90).
@@ -599,6 +602,9 @@ pub const GuiAppState = struct {
     /// invece arrivare a chi lo ha cominciato, o resta attaccato al puntatore.
     chrome_press: bool = false,
     last_x: f32 = -1,
+    /// Dove è stato premuto il destro, finché non si sa se è un clic (menu)
+    /// o un trascinamento (sposta la finestra). Solo thread finestra.
+    right_press: ?[2]f32 = null,
     last_y: f32 = -1,
     // Stato pressione/trascinamento su un link Markdown (solo thread finestra).
     md_link_down_id: ?u32 = null,

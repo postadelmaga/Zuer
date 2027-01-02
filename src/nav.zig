@@ -1100,6 +1100,7 @@ pub fn commitInstallLocked(state: *GuiAppState, install: *PreparedInstall, gen: 
     resetScroll(&state.shared.sc);
     state.shared.sel_active = false;
     state.shared.sel_selecting = false;
+    state.shared.menu.close();
     state.shared.load_seq +%= 1;
     state.shared.ui_idle_s = 0;
     state.shared.loading = false;

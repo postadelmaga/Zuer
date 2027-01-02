@@ -14,6 +14,7 @@ const md_layout = @import("md_layout.zig");
 const md_link = @import("md_link.zig");
 const crash_report = @import("crash_report.zig");
 const clipboard = @import("clipboard.zig");
+const context_menu = @import("context_menu.zig");
 const png_encode = @import("png_encode.zig");
 const reveal = @import("reveal.zig");
 // Player video nativo: hit-test dei controlli overlay e seek da tastiera/mouse.
@@ -891,6 +892,7 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
         return;
     }
     if (!pressed) return;
+    if (menuKey(app_state, win, key)) return;
     const ctrl = app_state.ctrl_down;
     const shift = app_state.shift_down;
 
@@ -963,14 +965,7 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     // Ctrl+F (⌘F su macOS): apre la barra di ricerca su testo/codice/Markdown/tabelle/PDF
     // (o seleziona tutto il campo se già aperta). No-op su immagini, video e 3D.
     if (ctrl and key == KEY_F) {
-        app_state.shared.mutex.lockUncancelable(app_state.io);
-        if (search_bar.isSearchableLocked(app_state)) {
-            app_state.shared.help = false;
-            app_state.shared.info = false;
-            gui_state_mod.closePageJumpLocked(app_state);
-            search_bar.openLocked(app_state);
-        }
-        app_state.shared.mutex.unlock(app_state.io);
+        openSearch(app_state);
         return;
     }
 
@@ -1061,48 +1056,8 @@ pub fn keyCallback(win: *zrame.Window, key: u32, state: u32, user: ?*anyopaque) 
     }
     // Ctrl+A seleziona tutto il testo; Ctrl+C copia la selezione (o tutto il
     // testo), e fuori dai testi il percorso del file.
-    if (ctrl and key == KEY_A and is_text) {
-        app_state.shared.mutex.lockUncancelable(app_state.io);
-        const nrows = selectableRowCount(app_state);
-        if (nrows > 0) {
-            const last_col = selectableRowCpLen(app_state, nrows - 1);
-            app_state.shared.sel_a = .{ 0, 0 };
-            app_state.shared.sel_b = .{ nrows - 1, last_col };
-            app_state.shared.sel_active = true;
-            app_state.shared.file_changed = true;
-        }
-        app_state.shared.mutex.unlock(app_state.io);
-        return;
-    }
-    if (ctrl and key == KEY_C) {
-        var copy_img = false;
-        var txt: ?[]u8 = null;
-        {
-            app_state.shared.mutex.lockUncancelable(app_state.io);
-            defer app_state.shared.mutex.unlock(app_state.io);
-            const sh = &app_state.shared;
-            if (is_text and selectableRowCount(app_state) > 0) {
-                txt = buildSelectedText(app_state, app_state.gpa);
-            } else if (yt_backend.currentLink(app_state)) |link| {
-                txt = link; // uno stream non ha un percorso: si copia il suo indirizzo
-            } else if (sh.decoded == .image and !video_active and !sh.source.isMessage()) {
-                copy_img = true;
-            } else {
-                txt = app_state.gpa.dupe(u8, stripFragment(sh.current_file_path)) catch null;
-            }
-        }
-        if (copy_img) {
-            startCopyImage(app_state);
-        } else if (txt) |t| {
-            // Non `copy`: lancia un processo e lo aspetta, e questo è il thread finestra.
-            clipboard.copyAsync(t);
-            app_state.gpa.free(t);
-            app_state.shared.mutex.lockUncancelable(app_state.io);
-            gui_state_mod.setStatusMsgLocked(app_state, "Copiato", false, 1.8);
-            app_state.shared.mutex.unlock(app_state.io);
-        }
-        return;
-    }
+    if (ctrl and key == KEY_A and is_text) return selectAllText(app_state);
+    if (ctrl and key == KEY_C) return copyContent(app_state);
     if (ctrl) return; // le altre combinazioni col Ctrl non sono scorciatoie
     // Navigazione archivio: nel listato ↑/↓ spostano la riga e Invio apre la
     // voce; dentro una voce Esc torna al listato. Ha priorità sul resto (il
@@ -1280,6 +1235,152 @@ fn toggleTheme(app_state: *GuiAppState, win: *zrame.Window) void {
     app_state.shared.mutex.unlock(app_state.io);
 }
 
+/// Ctrl+A: seleziona tutto il testo (no-op fuori dai testi).
+fn selectAllText(app_state: *GuiAppState) void {
+    app_state.shared.mutex.lockUncancelable(app_state.io);
+    defer app_state.shared.mutex.unlock(app_state.io);
+    const sh = &app_state.shared;
+    if (!sh.is_text) return;
+    const nrows = selectableRowCount(app_state);
+    if (nrows == 0) return;
+    sh.sel_a = .{ 0, 0 };
+    sh.sel_b = .{ nrows - 1, selectableRowCpLen(app_state, nrows - 1) };
+    sh.sel_active = true;
+    sh.file_changed = true;
+}
+
+/// Ctrl+C: copia la selezione (o tutto il testo), l'immagine, il link o il percorso.
+fn copyContent(app_state: *GuiAppState) void {
+    var copy_img = false;
+    var txt: ?[]u8 = null;
+    {
+        app_state.shared.mutex.lockUncancelable(app_state.io);
+        defer app_state.shared.mutex.unlock(app_state.io);
+        const sh = &app_state.shared;
+        if (sh.is_text and selectableRowCount(app_state) > 0) {
+            txt = buildSelectedText(app_state, app_state.gpa);
+        } else if (yt_backend.currentLink(app_state)) |link| {
+            txt = link; // uno stream non ha un percorso: si copia il suo indirizzo
+        } else if (sh.decoded == .image and !app_state.video.isActive() and !sh.source.isMessage()) {
+            copy_img = true;
+        } else {
+            txt = app_state.gpa.dupe(u8, stripFragment(sh.current_file_path)) catch null;
+        }
+    }
+    if (copy_img) return startCopyImage(app_state);
+    const t = txt orelse return;
+    // Non `copy`: lancia un processo e lo aspetta, e questo è il thread finestra.
+    clipboard.copyAsync(t);
+    app_state.gpa.free(t);
+    app_state.shared.mutex.lockUncancelable(app_state.io);
+    gui_state_mod.setStatusMsgLocked(app_state, "Copiato", false, 1.8);
+    app_state.shared.mutex.unlock(app_state.io);
+}
+
+/// Ctrl+F: apre la barra di ricerca, dove il contenuto si può cercare.
+fn openSearch(app_state: *GuiAppState) void {
+    app_state.shared.mutex.lockUncancelable(app_state.io);
+    defer app_state.shared.mutex.unlock(app_state.io);
+    if (!search_bar.isSearchableLocked(app_state)) return;
+    app_state.shared.help = false;
+    app_state.shared.info = false;
+    gui_state_mod.closePageJumpLocked(app_state);
+    search_bar.openLocked(app_state);
+}
+
+/// Consegna al menu del tasto destro un evento; true se era suo.
+fn menuOutcome(app_state: *GuiAppState, win: *zrame.Window, out: context_menu.Outcome) bool {
+    switch (out) {
+        .pass => return false,
+        .consumed => {},
+        .run => |action| switch (action) {
+            .copy => copyContent(app_state),
+            .select_all => selectAllText(app_state),
+            .find => openSearch(app_state),
+            .minimize => win.inner.setMinimized(),
+            .maximize => win.inner.toggleMaximized(),
+            .fullscreen => win.toggleFullscreen(),
+            .close => win.close(),
+        },
+    }
+    return true;
+}
+
+fn menuMouse(app_state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEvent) bool {
+    app_state.shared.mutex.lockUncancelable(app_state.io);
+    const menu = &app_state.shared.menu;
+    const was_open = menu.open;
+    const was_hover = menu.hover;
+    const out = menu.onMouse(event, app_state.last_x, app_state.last_y);
+    if (menu.open != was_open or menu.hover != was_hover) app_state.shared.file_changed = true;
+    if (was_open and event.kind == .motion) {
+        app_state.last_x = event.x;
+        app_state.last_y = event.y;
+    }
+    app_state.shared.mutex.unlock(app_state.io);
+    return menuOutcome(app_state, win, out);
+}
+
+fn menuKey(app_state: *GuiAppState, win: *zrame.Window, key: u32) bool {
+    app_state.shared.mutex.lockUncancelable(app_state.io);
+    const was_open = app_state.shared.menu.open;
+    const out = app_state.shared.menu.onKey(key);
+    if (was_open) app_state.shared.file_changed = true;
+    app_state.shared.mutex.unlock(app_state.io);
+    return menuOutcome(app_state, win, out);
+}
+
+/// Il tasto destro tenuto premuto: oltre una piccola soglia sposta la finestra, lasciato
+/// da fermo apre il menu. Ritorna true se l'evento era suo.
+fn rightPressMouse(app_state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEvent) bool {
+    const at = app_state.right_press orelse return false;
+    switch (event.kind) {
+        .motion => {
+            const dx = event.x - at[0];
+            const dy = event.y - at[1];
+            if (dx * dx + dy * dy > 25.0) {
+                app_state.right_press = null;
+                win.beginMove();
+            }
+            return true;
+        },
+        .release => {
+            if (event.button != 0x111) return false;
+            app_state.right_press = null;
+            app_state.shared.mutex.lockUncancelable(app_state.io);
+            defer app_state.shared.mutex.unlock(app_state.io);
+            const sh = &app_state.shared;
+            if (sh.loading or sh.help or sh.info or sh.update.card_open or sh.print.phase != .none) return true;
+            const is_sel_text = sh.is_text and selectableRowCount(app_state) > 0;
+            const sel = sh.sel_active and (sh.sel_a[0] != sh.sel_b[0] or sh.sel_a[1] != sh.sel_b[1]);
+            const video = app_state.video.isActive();
+            sh.menu.show(at[0], at[1], .{
+                // Gli stessi casi di `copyContent`.
+                .copy_label = if (is_sel_text)
+                    (if (sel) "Copia" else "Copia tutto")
+                else if (sh.source.streamTitle().len > 0)
+                    "Copia link"
+                else if (sh.decoded == .image and !video and !sh.source.isMessage())
+                    (if (isPdfPath(sh.current_file_path)) "Copia pagina" else "Copia immagine")
+                else
+                    "Copia percorso",
+                .select_all = is_sel_text,
+                .find = search_bar.isSearchableLocked(app_state),
+                .maximized = win.maximized,
+                .fullscreen = win.fullscreen,
+            });
+            sh.md_hover_link = null;
+            sh.file_changed = true;
+            return true;
+        },
+        .leave => {
+            app_state.right_press = null;
+            return false;
+        },
+        .press, .scroll => return false,
+    }
+}
+
 const Popup = enum { help, info };
 
 /// Apre il popup chiesto (chiudendo l'altro) o lo chiude se è già aperto.
@@ -1409,6 +1510,8 @@ fn pressChrome(app_state: *GuiAppState) bool {
 /// Così un click sulla scrollbar afferra il thumb invece di spostare la finestra.
 pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopaque) bool {
     const app_state: *GuiAppState = @ptrCast(@alignCast(user orelse return false));
+    if (rightPressMouse(app_state, win, event)) return true;
+    if (menuMouse(app_state, win, event)) return true;
     // Scheda aggiornamento o interruttore nel popup di aiuto (#90).
     if (update_popup.handleMouse(app_state, event)) return true;
     if (event.kind == .scroll) {
@@ -1454,7 +1557,10 @@ pub fn mouseCallback(win: *zrame.Window, event: zrame.MouseEvent, user: ?*anyopa
             // continua a fare pan/selezione/controlli; gli overlay (esploratore,
             // ricerca YouTube) hanno già consumato il loro destro qui sopra.
             if (event.button == 0x111) {
-                if (down) win.beginMove();
+                if (!down) return true;
+                // Un clic fermo apre il menu: si decide al primo movimento o al
+                // rilascio (`rightPressMouse`).
+                app_state.right_press = .{ app_state.last_x, app_state.last_y };
                 return true;
             }
             // Pulsanti a schermo (stampa, nome del file, pagina PDF): agiscono alla

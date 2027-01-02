@@ -892,6 +892,84 @@ case_copy_image_then_esc() {
     return 0
 }
 
+# 3a-bis. Menu del tasto destro: copia della selezione, seleziona tutto, cerca, chiusura;
+# il destro trascinato sposta la finestra e non apre il menu.
+right_click() { ptr "m $1 $2"; sleep 0.06; ptr "rd"; sleep 0.05; ptr "ru"; }
+menu_click() {
+    wait_state "cm$1=[0-9]+,[0-9]+" 2000 || { echo "    menu non aperto" >&2; return 1; }
+    local mx my
+    read -r mx my < <(get_hit_xy "cm$1") || return 1
+    ptr "m $mx $my"; sleep 0.06; ptr "d"; sleep 0.04; ptr "u"
+}
+menu_gone() {
+    for _ in $(seq 1 40); do grep -q 'cm0=' <<<"$(last_state_line)" || return 0; sleep 0.05; done
+    echo "    il menu non si è chiuso" >&2; return 1
+}
+case_context_menu() {
+    rm -f "$WORK/clip.bin"
+    start_app context_menu "$WORK/fixtures/long.txt" || return 1
+    wait_state 'load=0 file=long\.txt .*static=1000x' 4000 || return 1
+    # Selezione col mouse, poi destro e «Copia»: la selezione resta e finisce negli appunti.
+    ptr "m 200 220"; sleep 0.06; ptr "d"; sleep 0.06; ptr "m 360 260"; sleep 0.06; ptr "u"
+    wait_state 'sel=1:0:' 2000 || return 1
+    right_click 300 240
+    menu_click 0 || return 1
+    for _ in $(seq 1 40); do [[ -s "$WORK/clip.bin" ]] && break; sleep 0.05; done
+    if ! grep -q 'Riga' "$WORK/clip.bin" 2>/dev/null || (( $(wc -l < "$WORK/clip.bin") > 5 )); then
+        echo "    «Copia» non ha copiato la selezione" >&2; return 1
+    fi
+    wait_state 'sel=1:0:' 2000 || { echo "    «Copia» ha tolto la selezione" >&2; return 1; }
+    # Clic fuori: chiude il menu senza toccare la selezione.
+    right_click 300 240
+    wait_state 'cm0=' 2000 || return 1
+    ptr "m 700 600"; sleep 0.06; ptr "d"; sleep 0.04; ptr "u"
+    menu_gone || return 1
+    if ! grep -q 'sel=1:0:' <<<"$(last_state_line)"; then
+        echo "    clic fuori dal menu: selezione persa" >&2; return 1
+    fi
+    # Nell'angolo il menu resta dentro la finestra; «Seleziona tutto» da tastiera, poi Esc.
+    right_click 960 680
+    wait_state 'cm0=' 2000 || return 1
+    local mx my
+    read -r mx my < <(get_hit_xy cm6) || return 1
+    if (( mx >= 1000 || my >= 700 )); then echo "    menu fuori dalla finestra: $mx,$my" >&2; return 1; fi
+    kb "k 108"; kb "k 108"; kb "k 28"
+    rm -f "$WORK/clip.bin"; sleep 0.15
+    ctrl_key 46
+    for _ in $(seq 1 40); do [[ -s "$WORK/clip.bin" ]] && break; sleep 0.05; done
+    grep -q 'Riga 259:' "$WORK/clip.bin" 2>/dev/null || { echo "    «Seleziona tutto» non ha selezionato tutto" >&2; return 1; }
+    right_click 300 240
+    wait_state 'cm0=' 2000 || return 1
+    kb "k 1"
+    menu_gone || return 1
+    if ! kill -0 "$ZUER_PID" 2>/dev/null; then echo "    Esc sul menu ha chiuso la finestra" >&2; return 1; fi
+    # Destro trascinato: sposta la finestra, niente menu.
+    ptr "m 300 300"; sleep 0.06; ptr "rd"; sleep 0.06; ptr "m 340 330"; sleep 0.1; ptr "ru"; sleep 0.25
+    if grep -q 'cm0=' <<<"$(last_state_line)"; then echo "    il trascinamento ha aperto il menu" >&2; return 1; fi
+    # «Cerca» apre la barra.
+    right_click 300 240
+    menu_click 2 || return 1
+    wait_state 'srch=1:' 2000 || { echo "    «Cerca» non ha aperto la barra" >&2; return 1; }
+    kb "k 1"; sleep 0.2
+    finish_app 2 || return 1
+
+    # Su un'immagine: «Copia immagine», poi le voci della finestra («Chiudi» è l'ultima).
+    rm -f "$WORK/clip.bin" "$WORK/clip.mime"
+    start_app context_menu "$WORK/fixtures/img.png" || return 1
+    wait_state 'static=1200x800' 5000 || return 1
+    right_click 300 240
+    menu_click 0 || return 1
+    for _ in $(seq 1 80); do [[ -s "$WORK/clip.bin" ]] && break; sleep 0.05; done
+    [[ "$(cat "$WORK/clip.mime" 2>/dev/null)" == image/png ]] || { echo "    «Copia immagine» non ha copiato un PNG" >&2; return 1; }
+    right_click 300 240
+    menu_click 4 || return 1
+    for _ in $(seq 1 60); do kill -0 "$ZUER_PID" 2>/dev/null || break; sleep 0.05; done
+    if kill -0 "$ZUER_PID" 2>/dev/null; then echo "    «Chiudi» non ha chiuso la finestra" >&2; return 1; fi
+    local rc=0; wait "$ZUER_PID" || rc=$?
+    ZUER_PID=""
+    (( rc == 0 )) || { echo "    rc=$rc dopo «Chiudi»" >&2; return 1; }
+}
+
 # 3b. Ctrl+C e subito Esc con testo selezionato
 case_copy_text_then_esc() {
     start_app copy_text_then_esc "$WORK/fixtures/long.txt" || return 1
@@ -1398,6 +1476,7 @@ run_case "drag_release_print"          case_drag_release_print
 run_case "drag_release_pdf_hud"        case_drag_release_pdf_hud
 run_case "click_filename_twice"        case_click_filename_twice
 run_case "copy_image_then_esc"         case_copy_image_then_esc
+run_case "context_menu"                case_context_menu
 run_case "copy_text_then_esc"          case_copy_text_then_esc
 run_case "md_links_and_anchor"         case_md_links_and_anchor
 run_case "pdf_search_zebra_slow"       case_pdf_search_zebra_slow

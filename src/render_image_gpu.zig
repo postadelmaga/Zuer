@@ -910,14 +910,14 @@ pub const ImageGpuWorker = struct {
         const pdf_hud_clickable = (sh.page_jump_open or (sh.hud_kind == .pdf_page and hud_mod.fadeAlpha(sh.link_msg_s) > 0.05)) and
             sh.decoded == .image and sh.decoded.image.total_pages > 1 and gui_state_mod.isPdfPath(sh.current_file_path);
         if (!pdf_hud_clickable) gui_state_mod.pdf_hud_rect.clear();
-        if (sh.search.open or sh.help or sh.info or sh.update.card_open or sh.print.phase != .none) {
+        if (sh.search.open or sh.help or sh.info or sh.menu.open or sh.update.card_open or sh.print.phase != .none) {
             print_mod.button.store(0, .monotonic);
             gui_state_mod.label_rect.store(0, .monotonic);
             gui_state_mod.trunc_badge_rect.clear();
             update_popup.pill_rect.clear();
         }
 
-        const simple_overlays = !sh.help and !sh.info and !sh.update.card_open and sh.print.phase == .none;
+        const simple_overlays = !sh.help and !sh.info and !sh.menu.open and !sh.update.card_open and sh.print.phase == .none;
         const size_same = self.parent_w == cur_w and self.parent_h == cur_h;
 
         var need_parent_present = false;
