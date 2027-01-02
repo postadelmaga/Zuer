@@ -8,7 +8,7 @@ documents, spreadsheets, images, video, audio, 3D models and archives.
 Zuer runs on **Linux**, **Windows** and **macOS** (Apple Silicon and Intel). Its interface is
 in Italian or English, following the system language.
 
-The current release is **0.5.0** ([release notes](RELEASE.md)).
+The current release is **0.5.1** ([release notes](RELEASE.md)).
 
 ## What it opens
 

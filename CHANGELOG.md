@@ -7,6 +7,24 @@ Full notes for the current release are in [RELEASE.md](RELEASE.md). The numberin
 The original notes, in Italian, are in the git history:
 `git show 2d746b2:docs/rilasci/RELEASE-1.1.0.md`.
 
+## 0.5.1 — 2027-01-02
+
+**New**
+
+- The interface is in English or Italian, following the system language. Every other language
+  gets English.
+- Right-click menu: copy, select all, find and the window commands.
+
+**Better**
+
+- Large JPEGs open with less memory on macOS and Windows.
+- The Windows installer speaks English too.
+
+**Fixed**
+
+- On Windows, right colors for HEIC and AVIF images, HDR included.
+- In the list of an archive, files whose name starts with "TOTALE" or "…" can be opened.
+
 ## 0.5.0 — 2027-01-01
 
 **New**

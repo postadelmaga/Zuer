@@ -1,48 +1,34 @@
-# Zuer 0.5.0
+# Zuer 0.5.1
 
-## What's new since 0.4.0
+## What's new since 0.5.0
 
 **New**
 
-- Start screen with recent files, when Zuer starts without a file.
-- Find with `Ctrl+F` in text, code, Markdown, tables and PDFs (not in PDFs on macOS).
-- Light and dark theme: follows the system, `t` switches.
-- Animated GIF, WebP and APNG, with pause.
-- Transparent images, with a choice of backgrounds (`v`).
-- Links in Markdown, and `Backspace` to go back.
-- `Ctrl+C` copies images and PDF pages as PNG; clicking the file name shows the file in its
-  folder.
-- Pitch control by semitones (`+` `-` `0` in audio and video).
-- Opening single entries from 7z, RAR and other archives; PLY and `.gltf` models.
-- File browser: filter, sorting and up to 100,000 entries.
-- PDF page jump, and a badge when content is incomplete.
-- Automatic updates: on Windows and macOS Zuer can install them, on Linux it tells you.
+- The interface is in English or Italian, following the system language. Every other language
+  gets English.
+- Right-click menu: copy, select all, find and the window commands.
 
 **Better**
 
-- Images are converted to sRGB from their color profile, HEIC and AVIF included.
-- Sharp images and PDFs at deep zoom; on Linux, zooming uses the GPU.
-- Faster opening, PDF page changes and thumbnails; quicker response to the first key.
-- `-f` reacts at once to file changes and follows log rotation.
-- `install.sh` leaves your file associations alone when updating.
+- Large JPEGs open with less memory on macOS and Windows.
+- The Windows installer speaks English too.
 
 **Fixed**
 
-- Many crashes, freezes and memory leaks, especially with damaged or hostile files.
-- Files and folders with `#` in the name.
-- On Linux, leaving a track no longer freezes the window when there is no audio output.
+- On Windows, right colors for HEIC and AVIF images, HDR included.
+- In the list of an archive, files whose name starts with "TOTALE" or "…" can be opened.
 
-Updates inside Zuer work from this version on: to move from 0.4.0 to 0.5.0, download the package
-below.
+On Windows and macOS, Zuer 0.5.0 offers this update by itself within a day. From 0.4.0 or
+earlier, download the package below.
 
 ## Packages
 
 | System | File |
 |---|---|
-| macOS 13 or later, Apple Silicon | `zuer-0.5.0-macos-arm64.tar.gz` |
-| macOS 13 or later, Intel | `zuer-0.5.0-macos-x86_64.tar.gz` |
-| Windows 10/11, x64 | `zuer-0.5.0-windows-x64-setup.exe` |
-| Ubuntu 26.04 LTS, x64 | `zuer-0.5.0-ubuntu26.04-amd64.deb` |
+| macOS 13 or later, Apple Silicon | `zuer-0.5.1-macos-arm64.tar.gz` |
+| macOS 13 or later, Intel | `zuer-0.5.1-macos-x86_64.tar.gz` |
+| Windows 10/11, x64 | `zuer-0.5.1-windows-x64-setup.exe` |
+| Ubuntu 26.04 LTS, x64 | `zuer-0.5.1-ubuntu26.04-amd64.deb` |
 
 For other Linux distributions, build from
 [source](https://github.com/postadelmaga/Zuer#building-on-linux).
@@ -76,7 +62,7 @@ To uninstall, go to Settings → Installed apps.
 
 ### Ubuntu
 
-Run `sudo apt install ./zuer-0.5.0-ubuntu26.04-amd64.deb`. It works only on Ubuntu 26.04. To
+Run `sudo apt install ./zuer-0.5.1-ubuntu26.04-amd64.deb`. It works only on Ubuntu 26.04. To
 uninstall, run `sudo apt remove zuer`.
 
 ### Checking the download
@@ -85,14 +71,14 @@ In the folder with the files:
 
 - Linux: `sha256sum -c SHA256SUMS --ignore-missing`
 - macOS: `shasum -a 256 -c SHA256SUMS`
-- Windows: compare with `Get-FileHash .\zuer-0.5.0-windows-x64-setup.exe`
+- Windows: compare with `Get-FileHash .\zuer-0.5.1-windows-x64-setup.exe`
 
 ### Cache and licenses
 
 Zuer keeps a cache in `~/.cache/zuer` (`%LOCALAPPDATA%\zuer` on Windows). You can delete it at
 any time.
 
-Zuer is licensed under AGPL-3.0-or-later. Its source is the `v0.5.0` tag. Every package
+Zuer is licensed under AGPL-3.0-or-later. Its source is the `v0.5.1` tag. Every package
 includes the license texts of the third-party components, also listed in
-[THIRD-PARTY-NOTICES.txt](https://github.com/postadelmaga/Zuer/blob/v0.5.0/THIRD-PARTY-NOTICES.txt).
+[THIRD-PARTY-NOTICES.txt](https://github.com/postadelmaga/Zuer/blob/v0.5.1/THIRD-PARTY-NOTICES.txt).
 FFmpeg comes with its exact commit and build options in `FFmpeg-SOURCE.txt`.
