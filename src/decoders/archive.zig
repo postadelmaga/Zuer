@@ -17,7 +17,7 @@ const max_cd_bytes: u64 = 256 * 1024 * 1024;
 pub fn decode(path: []const u8, io: std.Io, allocator: std.mem.Allocator) Decoded {
     const clean_path = decoder.stripFragment(path);
     return decodeZip(clean_path, io, allocator) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "Errore lettura archivio ZIP: {s}", .{@errorName(err)}) catch "";
+        const msg = decoder.allocTr(allocator, .{ .it = "Errore lettura archivio ZIP: {s}", .en = "Error reading ZIP archive: {s}" }, .{@errorName(err)}) catch "";
         return .{ .err = msg };
     };
 }
@@ -124,15 +124,15 @@ fn listFromCd(cd: []const u8, entry_count: u64, allocator: std.mem.Allocator) !D
     var trunc_reason: []const u8 = &.{};
     errdefer if (trunc_reason.len > 0) allocator.free(trunc_reason);
     if (entry_count > listed) {
-        trunc_reason = try std.fmt.allocPrint(allocator, "mostrate {d} di {d} voci", .{ listed, entry_count });
-        const note = try std.fmt.allocPrint(allocator, "… altre {d} voci", .{entry_count - listed});
+        trunc_reason = try decoder.allocTr(allocator, .{ .it = "mostrate {d} di {d} voci", .en = "showing {d} of {d} entries" }, .{ listed, entry_count });
+        const note = try decoder.allocTrN(allocator, entry_count - listed, .{ .it = "… un'altra voce ({d})", .en = "… {d} more entry" }, .{ .it = "… altre {d} voci", .en = "… {d} more entries" }, .{entry_count - listed});
         errdefer allocator.free(note);
         const row = try makeRawRow(allocator, note, "", "", "");
         try rows.append(allocator, row);
     }
 
     {
-        const label = try std.fmt.allocPrint(allocator, "TOTALE ({d} voci)", .{entry_count});
+        const label = try decoder.allocTrN(allocator, entry_count, .{ .it = "TOTALE ({d} voce)", .en = "TOTAL ({d} entry)" }, .{ .it = "TOTALE ({d} voci)", .en = "TOTAL ({d} entries)" }, .{entry_count});
         errdefer allocator.free(label);
         const size_str = try formatSize(allocator, total_size);
         errdefer allocator.free(size_str);
@@ -144,15 +144,16 @@ fn listFromCd(cd: []const u8, entry_count: u64, allocator: std.mem.Allocator) !D
 
     var headers = try allocator.alloc([]const u8, 4);
     errdefer allocator.free(headers);
-    headers[0] = try allocator.dupe(u8, "Nome");
-    headers[1] = try allocator.dupe(u8, "Dimensione");
-    headers[2] = try allocator.dupe(u8, "Compressa");
-    headers[3] = try allocator.dupe(u8, "Metodo");
+    headers[0] = try allocator.dupe(u8, decoder.tr(.{ .it = "Nome", .en = "Name" }));
+    headers[1] = try allocator.dupe(u8, decoder.tr(.{ .it = "Dimensione", .en = "Size" }));
+    headers[2] = try allocator.dupe(u8, decoder.tr(.{ .it = "Compressa", .en = "Compressed" }));
+    headers[3] = try allocator.dupe(u8, decoder.tr(.{ .it = "Metodo", .en = "Method" }));
 
     return .{ .csv = .{
         .headers = headers,
         .rows = try rows.toOwnedSlice(allocator),
         .truncated = trunc_reason,
+        .summary_rows = if (entry_count > listed) 2 else 1,
     } };
 }
 
@@ -195,7 +196,7 @@ fn freeRow(allocator: std.mem.Allocator, row: [][]const u8) void {
 }
 
 fn methodName(method: u16, name: []const u8) []const u8 {
-    if (name.len > 0 and name[name.len - 1] == '/') return "cartella";
+    if (name.len > 0 and name[name.len - 1] == '/') return decoder.tr(.{ .it = "cartella", .en = "folder" });
     return switch (method) {
         0 => "store",
         8 => "deflate",

@@ -13,6 +13,7 @@
 //!   conferma a una al secondo.
 
 const std = @import("std");
+const i18n = @import("i18n.zig");
 const builtin = @import("builtin");
 const anim = @import("anim_image.zig");
 const wake_mod = @import("wake.zig");
@@ -127,7 +128,7 @@ pub fn togglePause(state: *GuiAppState) void {
 
     state.shared.mutex.lockUncancelable(state.io);
     state.shared.anim_paused = now_paused;
-    gui_state_mod.setStatusMsgLocked(state, if (now_paused) "In pausa" else "In riproduzione", false, hud_mod.status_dur_s);
+    gui_state_mod.setStatusMsgLocked(state, if (now_paused) i18n.tr().msg_paused else i18n.tr().msg_playing, false, hud_mod.status_dur_s);
     state.shared.mutex.unlock(state.io);
 }
 

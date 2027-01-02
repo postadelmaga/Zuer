@@ -7,6 +7,7 @@
 //! righe visibili con header ancorato, zebra e gridline.
 
 const std = @import("std");
+const i18n = @import("i18n.zig");
 const utf8_lossy = @import("utf8_lossy.zig");
 const decoder_mod = @import("decoder.zig");
 const glyph = @import("glyph.zig");
@@ -214,7 +215,7 @@ pub fn paintViewport(
 
     if (tl.col_w.len == 0) {
         const lut = glyph.RunLut.init(th.table_bg, th.doc_fg, true);
-        try drawTextRgbaClip(raster, buf, Wi, cx0, cx1, 0, Hi, pad_x + dx, pad_y + raster.ascent, .regular, "(tabella vuota)", th.doc_fg, Wi, &lut);
+        try drawTextRgbaClip(raster, buf, Wi, cx0, cx1, 0, Hi, pad_x + dx, pad_y + raster.ascent, .regular, i18n.tr().doc_empty_table, th.doc_fg, Wi, &lut);
         return;
     }
 

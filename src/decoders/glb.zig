@@ -701,40 +701,61 @@ pub fn decodeAt(bytes: []const u8, filename: []const u8, base_dir: []const u8, a
 
     // GLB binario (magic "glTF") vs glTF JSON (.gltf) con buffer esterni o data-URI.
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "glTF")) {
-        if (bytes.len < 20) return decoder.pluginError(allocator, "File GLB troppo piccolo", .{});
+        if (bytes.len < 20) return decoder.pluginError(allocator, .{ .it = "File GLB troppo piccolo", .en = "GLB file too small" }, .{});
         const version = std.mem.readInt(u32, bytes[4..8], .little);
-        if (version != 2) return decoder.pluginError(allocator, "Versione glTF non supportata (solo v2)", .{});
+        if (version != 2) return decoder.pluginError(allocator, .{
+            .it = "Versione glTF non supportata (solo v2)",
+            .en = "Unsupported glTF version (v2 only)",
+        }, .{});
 
         // Chunk 0: JSON. Le lunghezze arrivano dal file (u32 ostili): tutta
         // l'aritmetica degli offset si fa in usize con controlli espliciti, così un
         // GLB corrotto produce un errore e mai un overflow/OOB.
         const chunk0_len: usize = std.mem.readInt(u32, bytes[12..16], .little);
         const chunk0_type = std.mem.readInt(u32, bytes[16..20], .little);
-        if (chunk0_type != 0x4E4F534A) return decoder.pluginError(allocator, "Il primo chunk GLB deve essere JSON", .{});
-        const json_end = std.math.add(usize, 20, chunk0_len) catch return decoder.pluginError(allocator, "JSON chunk fuori dai limiti del file", .{});
-        if (json_end > bytes.len) return decoder.pluginError(allocator, "JSON chunk fuori dai limiti del file", .{});
+        if (chunk0_type != 0x4E4F534A) return decoder.pluginError(allocator, .{ .it = "Il primo chunk GLB deve essere JSON", .en = "The first GLB chunk must be JSON" }, .{});
+        const json_end = std.math.add(usize, 20, chunk0_len) catch return decoder.pluginError(allocator, .{
+            .it = "JSON chunk fuori dai limiti del file",
+            .en = "JSON chunk outside the file bounds",
+        }, .{});
+        if (json_end > bytes.len) return decoder.pluginError(allocator, .{
+            .it = "JSON chunk fuori dai limiti del file",
+            .en = "JSON chunk outside the file bounds",
+        }, .{});
         const json_str = bytes[20..json_end];
 
         // Chunk 1: BIN
         const chunk1_offset = json_end;
-        const chunk1_hdr_end = std.math.add(usize, chunk1_offset, 8) catch return decoder.pluginError(allocator, "Nessun chunk BIN trovato", .{});
-        if (chunk1_hdr_end > bytes.len) return decoder.pluginError(allocator, "Nessun chunk BIN trovato", .{});
+        const chunk1_hdr_end = std.math.add(usize, chunk1_offset, 8) catch return decoder.pluginError(allocator, .{ .it = "Nessun chunk BIN trovato", .en = "No BIN chunk found" }, .{});
+        if (chunk1_hdr_end > bytes.len) return decoder.pluginError(allocator, .{ .it = "Nessun chunk BIN trovato", .en = "No BIN chunk found" }, .{});
         const chunk1_len: usize = std.mem.readInt(u32, bytes[chunk1_offset..][0..4], .little);
         const chunk1_type = std.mem.readInt(u32, bytes[chunk1_offset + 4 ..][0..4], .little);
-        if (chunk1_type != 0x004E4942) return decoder.pluginError(allocator, "Il secondo chunk GLB deve essere BIN", .{});
-        const bin_end = std.math.add(usize, chunk1_hdr_end, chunk1_len) catch return decoder.pluginError(allocator, "BIN chunk fuori dai limiti del file", .{});
-        if (bin_end > bytes.len) return decoder.pluginError(allocator, "BIN chunk fuori dai limiti del file", .{});
+        if (chunk1_type != 0x004E4942) return decoder.pluginError(allocator, .{
+            .it = "Il secondo chunk GLB deve essere BIN",
+            .en = "The second GLB chunk must be BIN",
+        }, .{});
+        const bin_end = std.math.add(usize, chunk1_hdr_end, chunk1_len) catch return decoder.pluginError(allocator, .{
+            .it = "BIN chunk fuori dai limiti del file",
+            .en = "BIN chunk outside the file bounds",
+        }, .{});
+        if (bin_end > bytes.len) return decoder.pluginError(allocator, .{
+            .it = "BIN chunk fuori dai limiti del file",
+            .en = "BIN chunk outside the file bounds",
+        }, .{});
         const bin_data = bytes[chunk1_hdr_end..bin_end];
 
         var parsed = std.json.parseFromSlice(GltfStructure, allocator, json_str, .{ .ignore_unknown_fields = true }) catch |err| {
-            const msg = std.fmt.allocPrint(allocator, "Errore parsing JSON glTF: {s}", .{@errorName(err)}) catch "";
+            const msg = decoder.allocTr(allocator, .{ .it = "Errore parsing JSON glTF: {s}", .en = "Error parsing glTF JSON: {s}" }, .{@errorName(err)}) catch "";
             return .{ .err = msg };
         };
         defer parsed.deinit();
 
         const bufs = [_][]const u8{bin_data};
         const mesh_data = decodeGltfScene(parsed.value, &bufs, "", filename, allocator, coarse) catch |err| {
-            const msg = std.fmt.allocPrint(allocator, "Errore decodifica modello 3D GLB: {s}", .{@errorName(err)}) catch "";
+            const msg = decoder.allocTr(allocator, .{
+                .it = "Errore decodifica modello 3D GLB: {s}",
+                .en = "Error decoding GLB 3D model: {s}",
+            }, .{@errorName(err)}) catch "";
             return .{ .err = msg };
         };
         return .{ .mesh = mesh_data };
@@ -743,17 +764,17 @@ pub fn decodeAt(bytes: []const u8, filename: []const u8, base_dir: []const u8, a
     // glTF JSON (.gltf): parsa il JSON e carica i buffer (data-URI o file .bin relativi).
     const trimmed = std.mem.trimStart(u8, bytes, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '{') {
-        return decoder.pluginError(allocator, "Formato glTF/GLB non valido", .{});
+        return decoder.pluginError(allocator, .{ .it = "Formato glTF/GLB non valido", .en = "Invalid glTF/GLB format" }, .{});
     }
     var parsed = std.json.parseFromSlice(GltfStructure, allocator, bytes, .{ .ignore_unknown_fields = true }) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "Errore parsing JSON glTF: {s}", .{@errorName(err)}) catch "";
+        const msg = decoder.allocTr(allocator, .{ .it = "Errore parsing JSON glTF: {s}", .en = "Error parsing glTF JSON: {s}" }, .{@errorName(err)}) catch "";
         return .{ .err = msg };
     };
     defer parsed.deinit();
     const gltf = parsed.value;
 
-    const buf_defs = gltf.buffers orelse return decoder.pluginError(allocator, "File glTF senza buffer", .{});
-    if (buf_defs.len == 0 or buf_defs.len > 256) return decoder.pluginError(allocator, "Numero buffer glTF non valido", .{});
+    const buf_defs = gltf.buffers orelse return decoder.pluginError(allocator, .{ .it = "File glTF senza buffer", .en = "glTF file without buffers" }, .{});
+    if (buf_defs.len == 0 or buf_defs.len > 256) return decoder.pluginError(allocator, .{ .it = "Numero buffer glTF non valido", .en = "Invalid number of glTF buffers" }, .{});
     const owned_bufs = allocator.alloc([]u8, buf_defs.len) catch return .{ .err = "" };
     var loaded_count: usize = 0;
     defer {
@@ -761,10 +782,10 @@ pub fn decodeAt(bytes: []const u8, filename: []const u8, base_dir: []const u8, a
         allocator.free(owned_bufs);
     }
     for (buf_defs, 0..) |bd, i| {
-        if (bd.byteLength > max_gltf_resource_bytes) return decoder.pluginError(allocator, "Buffer glTF troppo grande", .{});
-        const uri = bd.uri orelse return decoder.pluginError(allocator, "Buffer glTF senza URI", .{});
+        if (bd.byteLength > max_gltf_resource_bytes) return decoder.pluginError(allocator, .{ .it = "Buffer glTF troppo grande", .en = "glTF buffer too large" }, .{});
+        const uri = bd.uri orelse return decoder.pluginError(allocator, .{ .it = "Buffer glTF senza URI", .en = "glTF buffer without a URI" }, .{});
         owned_bufs[i] = loadGltfUri(allocator, base_dir, uri) catch |err| {
-            const msg = std.fmt.allocPrint(allocator, "Errore caricamento buffer glTF: {s}", .{@errorName(err)}) catch "";
+            const msg = decoder.allocTr(allocator, .{ .it = "Errore caricamento buffer glTF: {s}", .en = "Error loading glTF buffer: {s}" }, .{@errorName(err)}) catch "";
             return .{ .err = msg };
         };
         loaded_count += 1;
@@ -774,7 +795,10 @@ pub fn decodeAt(bytes: []const u8, filename: []const u8, base_dir: []const u8, a
     for (owned_bufs, 0..) |ob, i| buf_views[i] = ob;
 
     const mesh_data = decodeGltfScene(gltf, buf_views, base_dir, filename, allocator, coarse) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "Errore decodifica modello 3D glTF: {s}", .{@errorName(err)}) catch "";
+        const msg = decoder.allocTr(allocator, .{
+            .it = "Errore decodifica modello 3D glTF: {s}",
+            .en = "Error decoding glTF 3D model: {s}",
+        }, .{@errorName(err)}) catch "";
         return .{ .err = msg };
     };
     return .{ .mesh = mesh_data };
@@ -1122,7 +1146,10 @@ fn decodeGltfScene(gltf: GltfStructure, buffers: []const []const u8, base_dir: [
     // Ultima: dopo questa niente fallisce più (le texture restano dei submesh).
     const submeshes_slice = try b.submeshes.toOwnedSlice(allocator);
     const trunc_owned: []const u8 = if (tex_dropped)
-        (allocator.dupe(u8, "alcune texture omesse per limite memoria") catch "")
+        (allocator.dupe(u8, decoder.tr(.{
+            .it = "alcune texture omesse per limite memoria",
+            .en = "some textures omitted due to the memory limit",
+        })) catch "")
     else
         &.{};
 

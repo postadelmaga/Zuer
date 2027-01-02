@@ -10,6 +10,7 @@
 //! base è corta (BMP, PE, bzip2) si verifica anche un campo strutturale.
 
 const std = @import("std");
+const i18n_core = @import("i18n_core");
 
 /// Byte di prefisso sufficienti per tutte le firme riconosciute (`%PDF-` può
 /// stare entro i primi 1024 byte, `ustar` a offset 257).
@@ -72,8 +73,8 @@ pub const Detection = struct {
     /// decoder (o `.unknown`).
     plugin: ?[]const u8 = null,
     mime: []const u8 = "application/octet-stream",
-    /// Nome leggibile per i messaggi all'utente.
-    label: []const u8 = "sconosciuto",
+    /// Nome leggibile per i messaggi all'utente, nella lingua attiva; lo riempie `info`.
+    label: []const u8 = "",
     /// La firma da sola non basta a garantire che il plugin lo apra (es. gzip:
     /// può essere un tar compresso come no).
     ambiguous: bool = false,
@@ -90,7 +91,7 @@ const Info = struct { plugin: ?[]const u8, mime: []const u8, label: []const u8, 
 
 fn info(f: Format) Info {
     return switch (f) {
-        .unknown => .{ .plugin = null, .mime = "application/octet-stream", .label = "sconosciuto" },
+        .unknown => .{ .plugin = null, .mime = "application/octet-stream", .label = i18n_core.tr(.{ .it = "sconosciuto", .en = "unknown" }) },
         .png => .{ .plugin = "image", .mime = "image/png", .label = "PNG", .min_len = 33 },
         .jpeg => .{ .plugin = "image", .mime = "image/jpeg", .label = "JPEG", .min_len = 4 },
         .gif => .{ .plugin = "image", .mime = "image/gif", .label = "GIF", .min_len = 13 },
@@ -121,7 +122,7 @@ fn info(f: Format) Info {
         .xz => .{ .plugin = "tar", .mime = "application/x-xz", .label = "xz" },
         .zstd => .{ .plugin = "tar", .mime = "application/zstd", .label = "Zstandard" },
         .bzip2 => .{ .plugin = "tar", .mime = "application/x-bzip2", .label = "bzip2" },
-        .glb => .{ .plugin = "glb", .mime = "model/gltf-binary", .label = "glTF binario", .min_len = 20 },
+        .glb => .{ .plugin = "glb", .mime = "model/gltf-binary", .label = i18n_core.tr(.{ .it = "glTF binario", .en = "binary glTF" }), .min_len = 20 },
         .ply => .{ .plugin = "mesh", .mime = "application/octet-stream", .label = "PLY", .min_len = 16 },
         .mp4 => .{ .plugin = "media", .mime = "video/mp4", .label = "MP4/QuickTime" },
         .matroska => .{ .plugin = "media", .mime = "video/x-matroska", .label = "Matroska/WebM" },
@@ -132,11 +133,11 @@ fn info(f: Format) Info {
         .flac => .{ .plugin = "media", .mime = "audio/flac", .label = "FLAC" },
         .ogg => .{ .plugin = "media", .mime = "audio/ogg", .label = "Ogg" },
         .midi => .{ .plugin = "media", .mime = "audio/midi", .label = "MIDI", .min_len = 14 },
-        .elf => .{ .plugin = null, .mime = "application/x-executable", .label = "eseguibile ELF" },
-        .pe => .{ .plugin = null, .mime = "application/vnd.microsoft.portable-executable", .label = "eseguibile Windows (PE)" },
-        .macho => .{ .plugin = null, .mime = "application/x-mach-binary", .label = "eseguibile Mach-O" },
+        .elf => .{ .plugin = null, .mime = "application/x-executable", .label = i18n_core.tr(.{ .it = "eseguibile ELF", .en = "ELF executable" }) },
+        .pe => .{ .plugin = null, .mime = "application/vnd.microsoft.portable-executable", .label = i18n_core.tr(.{ .it = "eseguibile Windows (PE)", .en = "Windows executable (PE)" }) },
+        .macho => .{ .plugin = null, .mime = "application/x-mach-binary", .label = i18n_core.tr(.{ .it = "eseguibile Mach-O", .en = "Mach-O executable" }) },
         .wasm => .{ .plugin = null, .mime = "application/wasm", .label = "WebAssembly" },
-        .sqlite => .{ .plugin = null, .mime = "application/vnd.sqlite3", .label = "database SQLite" },
+        .sqlite => .{ .plugin = null, .mime = "application/vnd.sqlite3", .label = i18n_core.tr(.{ .it = "database SQLite", .en = "SQLite database" }) },
     };
 }
 

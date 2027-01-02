@@ -132,7 +132,10 @@ pub fn decodeWithMax(path: []const u8, file_bytes: []const u8, filename: []const
         // il messaggio dice quale manca invece di "formato non riconosciuto".
         if (isoBrand(file_bytes)) |brand| {
             const ext = if (brand == .avif) "AV1 Video Extension" else "HEIF Image Extensions + HEVC Video Extensions";
-            const msg = std.fmt.allocPrint(allocator, "Errore caricamento immagine: {s} richiede il codec di Windows «{s}» (Microsoft Store)", .{ if (brand == .avif) "AVIF" else "HEIC/HEIF", ext }) catch "";
+            const msg = decoder.allocTr(allocator, .{
+                .it = "Errore caricamento immagine: {s} richiede il codec di Windows «{s}» (Microsoft Store)",
+                .en = "Error loading image: {s} requires the Windows codec “{s}” (Microsoft Store)",
+            }, .{ if (brand == .avif) "AVIF" else "HEIC/HEIF", ext }) catch "";
             return .{ .err = msg };
         }
         return errResult(allocator, last_err, null);
@@ -192,15 +195,21 @@ pub const max_source_pixels: usize = 150_000_000;
 
 fn errResult(allocator: std.mem.Allocator, err: anyerror, im_err: ?anyerror) Decoded {
     const reason: []const u8 = switch (err) {
-        error.UnsupportedImageFormat => if (stbi_failure_reason()) |r| std.mem.span(r) else "formato non riconosciuto",
-        error.ImageTooLarge => "immagine troppo grande (oltre 150 megapixel)",
-        error.OutOfMemory => "memoria esaurita",
+        error.UnsupportedImageFormat => if (stbi_failure_reason()) |r| std.mem.span(r) else decoder.tr(.{ .it = "formato non riconosciuto", .en = "unrecognized format" }),
+        error.ImageTooLarge => decoder.tr(.{
+            .it = "immagine troppo grande (oltre 150 megapixel)",
+            .en = "image too large (over 150 megapixels)",
+        }),
+        error.OutOfMemory => decoder.tr(.{ .it = "memoria esaurita", .en = "out of memory" }),
         else => @errorName(err),
     };
     const msg = if (im_err) |e|
-        std.fmt.allocPrint(allocator, "Errore caricamento immagine: {s} (fallback ImageMagick: {s})", .{ reason, @errorName(e) }) catch ""
+        decoder.allocTr(allocator, .{
+            .it = "Errore caricamento immagine: {s} (fallback ImageMagick: {s})",
+            .en = "Error loading image: {s} (ImageMagick fallback: {s})",
+        }, .{ reason, @errorName(e) }) catch ""
     else
-        std.fmt.allocPrint(allocator, "Errore caricamento immagine: {s}", .{reason}) catch "";
+        decoder.allocTr(allocator, .{ .it = "Errore caricamento immagine: {s}", .en = "Error loading image: {s}" }, .{reason}) catch "";
     return .{ .err = msg };
 }
 

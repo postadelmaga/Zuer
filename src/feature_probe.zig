@@ -18,6 +18,8 @@
 //!                                       ogni secondo: la CI intanto disattiva e riattiva il
 //!                                       dispositivo; la riproduzione deve riprendere (ultimi
 //!                                       3 s: l'orologio avanza di almeno 2 s)
+//!   feature-probe lang [it|en]          lingue chieste dal sistema e lingua scelta; con
+//!                                       l'argomento, fallisce se la scelta è un'altra
 //!   feature-probe gpu                   init renderer + render offscreen di un cubo
 //!   feature-probe pixel <file> <fx> <fy> <r> <g> <b> [toll]
 //!                                       colore del pixel in (fx, fy) ∈ [0,1]² entro
@@ -48,6 +50,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const decoder = @import("decoder.zig");
+const i18n = @import("i18n.zig");
 const player = @import("decoders/player.zig");
 const audio_player = @import("audio_player.zig");
 const gpu = @import("gpu_renderer.zig");
@@ -63,6 +66,7 @@ fn report(ok: bool, comptime fmt: []const u8, args: anytype) void {
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
+    i18n.init(); // come zuer-gui: anche i messaggi dei plugin seguono la lingua
     var threaded: std.Io.Threaded = .init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -72,7 +76,9 @@ pub fn main(init: std.process.Init) !u8 {
     _ = args.skip();
     const cmd = args.next() orelse return usage();
 
-    if (std.mem.eql(u8, cmd, "doc")) {
+    if (std.mem.eql(u8, cmd, "lang")) {
+        probeLang(args.next());
+    } else if (std.mem.eql(u8, cmd, "doc")) {
         while (args.next()) |path| probeDoc(io, gpa, path, null);
     } else if (std.mem.eql(u8, cmd, "page")) {
         const path = args.next() orelse return usage();
@@ -142,6 +148,20 @@ pub fn main(init: std.process.Init) !u8 {
 fn usage() u8 {
     std.debug.print("uso: feature-probe doc <file>... | page <pdf> <N> | video <file> | audio <file> | gpu | pixel <file> <fx> <fy> <r> <g> <b> [toll] | fail <file> <testo> | dump <file> <out.ppm> | decode-bench <file> <coarse|full> [giri]\n", .{});
     return 2;
+}
+
+fn probeLang(want: ?[]const u8) void {
+    var tag_slots: [16][]const u8 = undefined;
+    var buf: [256]u8 = undefined;
+    const asked = zicro.locale.preferred(&tag_slots, &buf);
+    std.debug.print("lingue del sistema:", .{});
+    for (asked) |tag| std.debug.print(" {s}", .{tag});
+    std.debug.print("{s}\n", .{if (asked.len == 0) " (nessuna)" else ""});
+    const got = @tagName(i18n.lang());
+    if (want) |w|
+        report(std.mem.eql(u8, got, w), "lingua scelta: {s} (attesa {s})", .{ got, w })
+    else
+        report(true, "lingua scelta: {s}", .{got});
 }
 
 fn probeDoc(io: std.Io, gpa: std.mem.Allocator, path: []const u8, page: ?usize) void {

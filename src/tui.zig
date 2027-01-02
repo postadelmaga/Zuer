@@ -1,4 +1,5 @@
 const std = @import("std");
+const i18n_core = @import("i18n_core");
 const builtin = @import("builtin");
 const zicro = @import("zicro");
 const state_mod = @import("state.zig");
@@ -130,10 +131,13 @@ pub const TuiSink = struct {
         try writer.print("\x1B[{d};1H", .{rows - 2});
         try writer.writeAll("\x1B[90m────────────────────────────────────────────────────────────────────────────────\x1B[0m\r\n");
 
-        const path_str = if (state.file_path.len > 0) state.file_path else "Nessuno";
-        const filter_str = if (state.filter_text.len > 0) state.filter_text else "Nessuno";
+        const path_str = if (state.file_path.len > 0) state.file_path else i18n_core.tr(.{ .it = "Nessuno", .en = "None" });
+        const filter_str = if (state.filter_text.len > 0) state.filter_text else i18n_core.tr(.{ .it = "Nessuno", .en = "None" });
 
-        try writer.print("\x1B[1;30;47m FILE \x1B[0m \x1B[1m{s:<25}\x1B[0m │ \x1B[1;30;47m FILTRO \x1B[0m \x1B[1m{s:<15}\x1B[0m │ ", .{
+        try i18n_core.printTr(writer, .{
+            .it = "\x1B[1;30;47m FILE \x1B[0m \x1B[1m{s:<25}\x1B[0m │ \x1B[1;30;47m FILTRO \x1B[0m \x1B[1m{s:<15}\x1B[0m │ ",
+            .en = "\x1B[1;30;47m FILE \x1B[0m \x1B[1m{s:<25}\x1B[0m │ \x1B[1;30;47m FILTER \x1B[0m \x1B[1m{s:<15}\x1B[0m │ ",
+        }, .{
             std.fs.path.basename(path_str),
             filter_str,
         });
@@ -155,7 +159,10 @@ pub const TuiSink = struct {
             }
         }
 
-        try writer.writeAll("\x1B[1m↑/↓\x1B[0m: Scorrimento │ \x1B[1mo\x1B[0m: Apri │ \x1B[1mf\x1B[0m: Filtra │ \x1B[1mq\x1B[0m: Esci");
+        try writer.writeAll(i18n_core.tr(.{
+            .it = "\x1B[1m↑/↓\x1B[0m: Scorrimento │ \x1B[1mo\x1B[0m: Apri │ \x1B[1mf\x1B[0m: Filtra │ \x1B[1mq\x1B[0m: Esci",
+            .en = "\x1B[1m↑/↓\x1B[0m: Scroll │ \x1B[1mo\x1B[0m: Open │ \x1B[1mf\x1B[0m: Filter │ \x1B[1mq\x1B[0m: Quit",
+        }));
     }
 
     fn renderWithSpinner(self: *TuiSink, io: std.Io, state: *const AppState, frame: usize) !void {
@@ -171,7 +178,10 @@ pub const TuiSink = struct {
         const sym = spinner[frame % spinner.len];
 
         try writer.writeAll("\r\n\r\n");
-        try writer.print("   \x1B[1;33m{s}\x1B[0m  Caricamento in corso di \x1B[1;37m{s}\x1B[0m...\r\n", .{
+        try i18n_core.printTr(writer, .{
+            .it = "   \x1B[1;33m{s}\x1B[0m  Caricamento in corso di \x1B[1;37m{s}\x1B[0m...\r\n",
+            .en = "   \x1B[1;33m{s}\x1B[0m  Loading \x1B[1;37m{s}\x1B[0m...\r\n",
+        }, .{
             sym,
             std.fs.path.basename(state.file_path),
         });
@@ -327,9 +337,15 @@ pub const TuiSink = struct {
         const content_height = if (size.rows > 7) size.rows - 7 else 10;
 
         if (state.loading) {
-            try writer.writeAll("\r\n\r\n   \x1B[5;33mCaricamento in corso...\x1B[0m\r\n");
+            try writer.writeAll(i18n_core.tr(.{
+                .it = "\r\n\r\n   \x1B[5;33mCaricamento in corso...\x1B[0m\r\n",
+                .en = "\r\n\r\n   \x1B[5;33mLoading...\x1B[0m\r\n",
+            }));
         } else if (state.error_msg) |err| {
-            try writer.writeAll("\r\n\r\n   \x1B[1;31mErrore di apertura:\x1B[0m\r\n");
+            try writer.writeAll(i18n_core.tr(.{
+                .it = "\r\n\r\n   \x1B[1;31mErrore di apertura:\x1B[0m\r\n",
+                .en = "\r\n\r\n   \x1B[1;31mCannot open the file:\x1B[0m\r\n",
+            }));
             try writer.print("   \x1B[31m{s}\x1B[0m\r\n", .{err});
         } else if (self.loaded) |loaded| {
             switch (loaded.decoded) {
@@ -356,12 +372,21 @@ pub const TuiSink = struct {
                     try self.renderImage(writer, img, content_height, size.cols);
                 },
                 .err => |err| {
-                    try writer.print("\r\n   \x1B[1;31mErrore di decodifica:\x1B[0m\r\n   {s}\r\n", .{err});
+                    try i18n_core.printTr(writer, .{
+                        .it = "\r\n   \x1B[1;31mErrore di decodifica:\x1B[0m\r\n   {s}\r\n",
+                        .en = "\r\n   \x1B[1;31mDecoding error:\x1B[0m\r\n   {s}\r\n",
+                    }, .{err});
                 },
             }
         } else {
-            try writer.writeAll("\r\n\r\n   \x1B[90mNessun file aperto.\x1B[0m\r\n");
-            try writer.writeAll("   Premi \x1B[1;32mo\x1B[0m per aprire un file, o inseriscilo come argomento.\r\n");
+            try writer.writeAll(i18n_core.tr(.{
+                .it = "\r\n\r\n   \x1B[90mNessun file aperto.\x1B[0m\r\n",
+                .en = "\r\n\r\n   \x1B[90mNo file open.\x1B[0m\r\n",
+            }));
+            try writer.writeAll(i18n_core.tr(.{
+                .it = "   Premi \x1B[1;32mo\x1B[0m per aprire un file, o inseriscilo come argomento.\r\n",
+                .en = "   Press \x1B[1;32mo\x1B[0m to open a file, or pass it as an argument.\r\n",
+            }));
         }
 
         try self.drawFooter(writer, size.rows, state);
@@ -488,7 +513,10 @@ pub const TuiSink = struct {
         }
 
         if (printed == 0) {
-            try writer.writeAll("\r\n   \x1B[90m(Nessuna riga corrispondente al filtro)\x1B[0m\r\n");
+            try writer.writeAll(i18n_core.tr(.{
+                .it = "\r\n   \x1B[90m(Nessuna riga corrispondente al filtro)\x1B[0m\r\n",
+                .en = "\r\n   \x1B[90m(No rows match the filter)\x1B[0m\r\n",
+            }));
         }
     }
 
@@ -553,7 +581,7 @@ pub const TuiSink = struct {
         const H = height;
         if (W == 0 or H == 0) return;
         if (mesh.num_vertices == 0) {
-            try writer.writeAll("\r\n   Modello 3D vuoto.\r\n");
+            try writer.writeAll(i18n_core.tr(.{ .it = "\r\n   Modello 3D vuoto.\r\n", .en = "\r\n   Empty 3D model.\r\n" }));
             return;
         }
 

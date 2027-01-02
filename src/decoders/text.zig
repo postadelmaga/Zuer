@@ -40,7 +40,10 @@ const sanitizeToUtf8 = decoder.text_sanitize.sanitizeToUtf8;
 pub fn decode(bytes: []const u8, allocator: std.mem.Allocator) Decoded {
     if (isBinary(bytes)) {
         allocator.free(bytes);
-        return decoder.pluginError(allocator, "Formato non riconosciuto o file binario non UTF-8.", .{});
+        return decoder.pluginError(allocator, .{
+            .it = "Formato non riconosciuto o file binario non UTF-8.",
+            .en = "Unrecognized format, or binary file that is not UTF-8.",
+        }, .{});
     }
 
     // Se è già pulito (senza ANSI, senza controlli non stampabili, UTF-8 valido), ritorna senza allocare
@@ -51,7 +54,10 @@ pub fn decode(bytes: []const u8, allocator: std.mem.Allocator) Decoded {
     // Altrimenti sanifica in UTF-8 (rimuove ANSI/controlli, converte ISO-8859-1/non-UTF8 in UTF-8)
     const sanitized = sanitizeToUtf8(bytes, allocator) catch {
         allocator.free(bytes);
-        return decoder.pluginError(allocator, "Impossibile allocare memoria per la sanificazione del testo.", .{});
+        return decoder.pluginError(allocator, .{
+            .it = "Impossibile allocare memoria per la sanificazione del testo.",
+            .en = "Cannot allocate memory to sanitize the text.",
+        }, .{});
     };
 
     allocator.free(bytes);

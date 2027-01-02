@@ -31,6 +31,62 @@ comptime {
     }
 }
 
+/// Lingua attiva di questo binario. L'host la decide una volta all'avvio (`i18n.init`),
+/// prima di creare thread. Un plugin ha una copia sua di questa variabile: la riceve
+/// dall'host con `HostServices.lang`, prima di qualunque decodifica.
+pub var active: Lang = default_lang;
+
+/// Un testo nelle due lingue, scritto dove serve. Lo usano i decoder, la TUI e gli errori
+/// lontani dall'interfaccia; i testi della GUI stanno nelle tabelle `i18n_it.zig` e
+/// `i18n_en.zig`. Un campo per lingua, col nome di `Lang`: una lingua che manca è un
+/// errore di compilazione. In un formato, se l'ordine dei valori cambia da una lingua
+/// all'altra servono i segnaposto con nome.
+pub const Msg = struct {
+    it: []const u8,
+    en: []const u8,
+
+    pub fn in(comptime m: Msg, comptime l: Lang) []const u8 {
+        return @field(m, @tagName(l));
+    }
+
+    /// Nella lingua attiva, per un testo scelto durante l'esecuzione (elementi di tabelle).
+    pub fn text(m: Msg) []const u8 {
+        return switch (active) {
+            inline else => |l| @field(m, @tagName(l)),
+        };
+    }
+};
+
+/// `m` nella lingua attiva.
+pub fn tr(comptime m: Msg) []const u8 {
+    return switch (active) {
+        inline else => |l| comptime m.in(l),
+    };
+}
+
+pub fn allocTr(allocator: std.mem.Allocator, comptime m: Msg, args: anytype) std.mem.Allocator.Error![]u8 {
+    return switch (active) {
+        inline else => |l| std.fmt.allocPrint(allocator, comptime m.in(l), args),
+    };
+}
+
+/// Come `allocTr`, scegliendo fra singolare e plurale.
+pub fn allocTrN(allocator: std.mem.Allocator, n: u64, comptime one: Msg, comptime other: Msg, args: anytype) std.mem.Allocator.Error![]u8 {
+    return if (n == 1) allocTr(allocator, one, args) else allocTr(allocator, other, args);
+}
+
+pub fn bufTr(buf: []u8, comptime m: Msg, args: anytype) std.fmt.BufPrintError![]u8 {
+    return switch (active) {
+        inline else => |l| std.fmt.bufPrint(buf, comptime m.in(l), args),
+    };
+}
+
+pub fn printTr(w: *std.Io.Writer, comptime m: Msg, args: anytype) std.Io.Writer.Error!void {
+    return switch (active) {
+        inline else => |l| w.print(comptime m.in(l), args),
+    };
+}
+
 /// Coppia di testi per i plurali (uno / molti): niente frasi montate a pezzi.
 /// Nessun valore predefinito: omettere `one` o `other` rompe la compilazione.
 pub const Plural = struct {
@@ -81,19 +137,6 @@ pub fn fmtAllocPlural(comptime tableFn: anytype, l: Lang, allocator: std.mem.All
     };
 }
 
-pub fn fmtPluginError(
-    comptime tableFn: anytype,
-    comptime pluginErrorFn: anytype,
-    l: Lang,
-    allocator: std.mem.Allocator,
-    comptime field: anytype,
-    args: anytype,
-) @TypeOf(pluginErrorFn(allocator, "", .{})) {
-    return switch (l) {
-        inline else => |cl| pluginErrorFn(allocator, @field(comptime tableFn(cl), @tagName(field)), args),
-    };
-}
-
 test "Lang.fromByte e helper di formattazione con inline else, segnaposto con nome e plurali" {
     try std.testing.expectEqual(Lang.it, Lang.fromByte(0));
     try std.testing.expectEqual(Lang.en, Lang.fromByte(1));
@@ -111,12 +154,10 @@ test "Lang.fromByte e helper di formattazione con inline else, segnaposto con no
                 .it => .{
                     .reordered = "Pagina {[cur]d} di {[tot]d} ({[name]s})",
                     .pages = .{ .one = "{d} pagina", .other = "{d} pagine" },
-                    .err_msg = "Impossibile aprire {s}",
                 },
                 .en => .{
                     .reordered = "{[name]s}: {[cur]d}/{[tot]d}",
                     .pages = .{ .one = "{d} page", .other = "{d} pages" },
-                    .err_msg = "Cannot open {s}",
                 },
             };
         }
@@ -140,14 +181,4 @@ test "Lang.fromByte e helper di formattazione con inline else, segnaposto con no
     const s = try fmtAlloc(demoTable, .en, alloc, .reordered, .{ .cur = @as(u32, 1), .tot = @as(u32, 4), .name = "a.txt" });
     defer alloc.free(s);
     try std.testing.expectEqualStrings("a.txt: 1/4", s);
-
-    const FakeDecoded = struct { err: []const u8 };
-    const fakePluginError = struct {
-        fn make(a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) FakeDecoded {
-            return .{ .err = std.fmt.allocPrint(a, fmt, args) catch "" };
-        }
-    }.make;
-    const dec_err = fmtPluginError(demoTable, fakePluginError, .en, alloc, .err_msg, .{"x.bin"});
-    defer alloc.free(dec_err.err);
-    try std.testing.expectEqualStrings("Cannot open x.bin", dec_err.err);
 }

@@ -13,6 +13,7 @@
 //! Nessuna dipendenza dalla GUI: modulo testabile direttamente in `zig build test`.
 
 const std = @import("std");
+const i18n = @import("i18n.zig");
 const doc_search = @import("doc_search.zig");
 const fragment = @import("fragment.zig");
 const unicode_path = @import("unicode_path.zig");
@@ -44,11 +45,11 @@ pub const BlockReason = enum {
 
     pub fn message(self: BlockReason) []const u8 {
         return switch (self) {
-            .empty => "Link vuoto",
-            .control_chars => "Indirizzo non valido",
-            .network_path => "Percorso di rete non consentito",
-            .disallowed_scheme => "Schema del link non consentito",
-            .invalid_external => "Indirizzo web non valido",
+            .empty => i18n.tr().link_empty,
+            .control_chars => i18n.tr().link_bad_address,
+            .network_path => i18n.tr().link_network_path,
+            .disallowed_scheme => i18n.tr().link_bad_scheme,
+            .invalid_external => i18n.tr().link_bad_web,
         };
     }
 };

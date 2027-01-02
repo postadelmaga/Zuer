@@ -121,20 +121,26 @@ fn decodeTier(path: []const u8, io: std.Io, filename: []const u8, allocator: std
         // anyerror: l'insieme degli errori cambia col motore (poppler/CoreGraphics).
         const e: anyerror = err;
         const hint = if (e == error.CommandNotFound)
-            "pdftoppm/pdfinfo non trovati: installa poppler-utils"
+            decoder.tr(.{
+                .it = "pdftoppm/pdfinfo non trovati: installa poppler-utils",
+                .en = "pdftoppm/pdfinfo not found: install poppler-utils",
+            })
         else if (e == error.PdfEncrypted)
-            "documento protetto da password"
+            decoder.tr(.{ .it = "documento protetto da password", .en = "password-protected document" })
         else if (e == error.CoreGraphicsUnavailable)
-            "CoreGraphics non disponibile"
+            decoder.tr(.{ .it = "CoreGraphics non disponibile", .en = "CoreGraphics not available" })
         else if (e == error.PdfiumUnavailable)
-            "pdfium.dll assente o non valida: reinstalla Zuer"
+            decoder.tr(.{
+                .it = "pdfium.dll assente o non valida: reinstalla Zuer",
+                .en = "pdfium.dll missing or invalid: reinstall Zuer",
+            })
         else if (e == error.PdfOpenFailed or e == error.PdfToPpmFailed)
-            "file PDF danneggiato o non valido"
+            decoder.tr(.{ .it = "file PDF danneggiato o non valido", .en = "damaged or invalid PDF file" })
         else if (e == error.PdfPageTooLarge)
-            "pagina troppo grande"
+            decoder.tr(.{ .it = "pagina troppo grande", .en = "page too large" })
         else
             @errorName(err);
-        const msg = std.fmt.allocPrint(allocator, "Errore rendering PDF: {s}", .{hint}) catch "";
+        const msg = decoder.allocTr(allocator, .{ .it = "Errore rendering PDF: {s}", .en = "Error rendering PDF: {s}" }, .{hint}) catch "";
         return .{ .err = msg };
     };
 }
@@ -179,7 +185,7 @@ fn decodeInner(clean_path: []const u8, filename: []const u8, dpi: []const u8, pa
         const p = try renderPage(allocator, abs_path, stamp, key, "-scale-to", coarse_scale, page);
         errdefer allocator.free(p.pixels);
         if (!p.from_cache) cacheWrite(allocator, key, p, 0);
-        const name = try std.fmt.allocPrint(allocator, "{s} (pagina {d})", .{ filename, page });
+        const name = try decoder.allocTr(allocator, .{ .it = "{s} (pagina {d})", .en = "{s} (page {d})" }, .{ filename, page });
         return .{
             .image = .{
                 .width = p.width,
@@ -229,7 +235,7 @@ fn decodeInner(clean_path: []const u8, filename: []const u8, dpi: []const u8, pa
 
     // La label testuale resta per la UI; il conteggio pagine viaggia anche nel
     // campo strutturato `total_pages`, così l'host non deve parsare la stringa.
-    const name = try std.fmt.allocPrint(allocator, "{s} (pagina {d} di {d})", .{ filename, page, total_pages });
+    const name = try decoder.allocTr(allocator, .{ .it = "{s} (pagina {d} di {d})", .en = "{s} (page {d} of {d})" }, .{ filename, page, total_pages });
 
     return .{ .image = .{
         .width = p.width,
@@ -768,12 +774,15 @@ pub fn pluginPdfSearchPage(
     if (query.len == 0 or page_1based == 0) return .{ .ok = &.{} };
     const clean_path = decoder.stripFragment(path);
     const abs_path = absPath(allocator, clean_path) catch |err| {
-        return .{ .err = decoder.pluginError(allocator, "Errore ricerca PDF: {s}", .{@errorName(err)}).err };
+        return .{ .err = decoder.pluginError(allocator, .{ .it = "Errore ricerca PDF: {s}", .en = "PDF search error: {s}" }, .{@errorName(err)}).err };
     };
     defer allocator.free(abs_path);
     const stamp = fileStamp(abs_path);
     if (!stamp.valid) {
-        return .{ .err = decoder.pluginError(allocator, "Errore ricerca PDF: file non accessibile", .{}).err };
+        return .{ .err = decoder.pluginError(allocator, .{
+            .it = "Errore ricerca PDF: file non accessibile",
+            .en = "PDF search error: file not accessible",
+        }, .{}).err };
     }
     const res = switch (engine) {
         .poppler => pop_inproc.searchPage(allocator, abs_path, stamp, page_1based, query, case_sensitive),
@@ -786,14 +795,14 @@ pub fn pluginPdfSearchPage(
         const e: anyerror = err;
         if (e == error.Unsupported) break :blk .unsupported;
         const hint = if (e == error.PdfEncrypted)
-            "documento protetto da password"
+            decoder.tr(.{ .it = "documento protetto da password", .en = "password-protected document" })
         else if (e == error.PdfiumUnavailable)
-            "pdfium.dll assente o non valida"
+            decoder.tr(.{ .it = "pdfium.dll assente o non valida", .en = "pdfium.dll missing or invalid" })
         else if (e == error.PdfOpenFailed)
-            "file PDF danneggiato o non valido"
+            decoder.tr(.{ .it = "file PDF danneggiato o non valido", .en = "damaged or invalid PDF file" })
         else
             @errorName(err);
-        break :blk .{ .err = decoder.pluginError(allocator, "Errore ricerca PDF: {s}", .{hint}).err };
+        break :blk .{ .err = decoder.pluginError(allocator, .{ .it = "Errore ricerca PDF: {s}", .en = "PDF search error: {s}" }, .{hint}).err };
     };
 }
 
@@ -807,7 +816,7 @@ pub fn pluginDecodeHiRes(req: decoder.PluginRequest, target_dpi: u32) decoder.De
     const clean_filename = std.fs.path.basename(clean_path);
 
     const abs_path = absPath(req.allocator, clean_path) catch |err|
-        return decoder.pluginError(req.allocator, "Errore PDF hi-res: {s}", .{@errorName(err)});
+        return decoder.pluginError(req.allocator, .{ .it = "Errore PDF hi-res: {s}", .en = "High-resolution PDF error: {s}" }, .{@errorName(err)});
     defer req.allocator.free(abs_path);
     const stamp = fileStamp(abs_path);
     const fkey = fileKey(abs_path, stamp);
@@ -818,11 +827,11 @@ pub fn pluginDecodeHiRes(req: decoder.PluginRequest, target_dpi: u32) decoder.De
     var dpi: u32 = std.math.clamp(target_dpi, 200, 600);
     while (dpi >= 200) {
         var dpi_buf: [16]u8 = undefined;
-        const dpi_str = std.fmt.bufPrint(&dpi_buf, "{d}", .{dpi}) catch return decoder.pluginError(req.allocator, "DPI non valido", .{});
+        const dpi_str = std.fmt.bufPrint(&dpi_buf, "{d}", .{dpi}) catch return decoder.pluginError(req.allocator, .{ .it = "DPI non valido", .en = "Invalid DPI" }, .{});
         if (renderPageDirect(req.allocator, abs_path, stamp, "-r", dpi_str, page, hires_max_bytes)) |p| {
             errdefer req.allocator.free(p.pixels);
             const total = if (known_pages > 0) known_pages else p.pages;
-            const name = std.fmt.allocPrint(req.allocator, "{s} (pagina {d} di {d})", .{ clean_filename, page, total }) catch {
+            const name = decoder.allocTr(req.allocator, .{ .it = "{s} (pagina {d} di {d})", .en = "{s} (page {d} of {d})" }, .{ clean_filename, page, total }) catch {
                 req.allocator.free(p.pixels);
                 return .{ .err = "" };
             };
@@ -838,10 +847,13 @@ pub fn pluginDecodeHiRes(req: decoder.PluginRequest, target_dpi: u32) decoder.De
                 dpi = @max(200, dpi - 100);
                 continue;
             }
-            return decoder.pluginError(req.allocator, "Errore PDF hi-res: {s}", .{@errorName(err)});
+            return decoder.pluginError(req.allocator, .{ .it = "Errore PDF hi-res: {s}", .en = "High-resolution PDF error: {s}" }, .{@errorName(err)});
         }
     }
-    return decoder.pluginError(req.allocator, "Pagina PDF troppo grande per il limite hi-res (128 MiB)", .{});
+    return decoder.pluginError(req.allocator, .{
+        .it = "Pagina PDF troppo grande per il limite hi-res (128 MiB)",
+        .en = "PDF page too large for the high-resolution limit (128 MiB)",
+    }, .{});
 }
 
 comptime {

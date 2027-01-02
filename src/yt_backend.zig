@@ -830,6 +830,7 @@ fn populateDemoIfEnabledLocked(state: *GuiAppState) void {
     if (std.c.getenv("ZUER_YT_DEMO") == null) return;
     const yt = &state.shared.yt;
     if (yt.results.len > 0) return;
+    // i18n-scan: no
     const demo_items = [_][4][]const u8{
         .{ "demo0000001", "Architettura dei compositori Wayland in Zig", "18:42", "Canale Sistemi" },
         .{ "demo0000002", "Ottimizzare il compositing CPU con vettori SIMD", "24:15", "Dev Lab" },
@@ -844,6 +845,7 @@ fn populateDemoIfEnabledLocked(state: *GuiAppState) void {
         .{ "demo0000011", "Parser Markdown leggero con link e ancore", "16:02", "Testo & Web" },
         .{ "demo0000012", "Streaming DASH e sincronizzazione audio/video", "22:37", "Media Stack" },
     };
+    // i18n-scan: sì
     var list: std.ArrayList(Result) = .empty;
     for (demo_items, 0..) |it, idx| {
         const rid = state.gpa.dupe(u8, it[0]) catch break;

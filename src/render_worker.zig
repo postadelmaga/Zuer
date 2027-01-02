@@ -5,6 +5,7 @@
 //! consegna del fotogramma, traccia e attesa di fine giro.
 
 const std = @import("std");
+const i18n = @import("i18n.zig");
 const builtin = @import("builtin");
 const gpu = @import("gpu_renderer.zig");
 const render_image_gpu = @import("render_image_gpu.zig");
@@ -258,7 +259,7 @@ fn applyFollowEvent(
             state.shared.decoded = .{ .text = fresh };
             gui_state_mod.setTruncationReasonLocked(
                 state,
-                if (r.truncated_head) "log tagliato in testa (limite memoria)" else "",
+                if (r.truncated_head) i18n.tr().doc_log_cut else "",
             );
             state.shared.load_seq +%= 1;
             state.shared.file_changed = true;
@@ -308,7 +309,7 @@ fn applyFollowEvent(
                     };
                 }
                 state.shared.decoded = .{ .text = kept };
-                gui_state_mod.setTruncationReasonLocked(state, "log tagliato in testa (limite memoria)");
+                gui_state_mod.setTruncationReasonLocked(state, i18n.tr().doc_log_cut);
                 state.shared.load_seq +%= 1;
                 state.shared.file_changed = true;
                 search_bar.onFollowResetLocked(state);
@@ -682,7 +683,7 @@ pub fn drawFilenameLabel(
     }
     // Pillola discreta «Aggiorna» accanto al nome file (#90): appare e svanisce con l'etichetta.
     if (update_badge) {
-        const utxt = "Aggiorna";
+        const utxt = i18n.tr().upd_pill;
         const uw = @as(i32, @intCast(utxt.len)) * cell + pad_x * 2;
         const ux = left_edge - 6 - uw;
         if (ux >= margin) {
@@ -2020,7 +2021,7 @@ const RenderWorker = struct {
                                         state.shared.sc.vel[1] = 0;
                                         state.shared.sc.unprocessed[1] = 0;
                                     } else {
-                                        gui_state_mod.setLinkMsgLocked(state, "Sezione non trovata");
+                                        gui_state_mod.setLinkMsgLocked(state, i18n.tr().link_section_missing);
                                     }
                                 } else |_| {}
                             }

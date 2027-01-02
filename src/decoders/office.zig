@@ -29,15 +29,21 @@ const textutil_exts = [_][]const u8{ ".doc", ".dot", ".rtf", ".webarchive", ".wo
 /// l'ultimo argomento: un nome che inizia per `-` passa come `./-nome`.
 fn decodeTextutil(path: []const u8, allocator: std.mem.Allocator) Decoded {
     const arg = if (std.mem.startsWith(u8, path, "-"))
-        std.mem.concat(allocator, u8, &.{ "./", path }) catch return errMsg(allocator, "Memoria esaurita", .{})
+        std.mem.concat(allocator, u8, &.{ "./", path }) catch return errMsg(allocator, .{ .it = "Memoria esaurita", .en = "Out of memory" }, .{})
     else
         path;
     defer if (arg.ptr != path.ptr) allocator.free(arg);
     var run = decoder.runCapture(allocator, &.{ "/usr/bin/textutil", "-convert", "txt", "-encoding", "UTF-8", "-stdout", arg }) catch |err|
-        return errMsg(allocator, "Conversione con textutil fallita: {s}", .{@errorName(err)});
+        return errMsg(allocator, .{
+            .it = "Conversione con textutil fallita: {s}",
+            .en = "Conversion with textutil failed: {s}",
+        }, .{@errorName(err)});
     if (run.exit_code != 0 or std.mem.trim(u8, run.stdout, " \t\r\n").len == 0) {
         run.deinit(allocator);
-        return errMsg(allocator, "Documento non convertibile da textutil (danneggiato, cifrato o formato non riconosciuto)", .{});
+        return errMsg(allocator, .{
+            .it = "Documento non convertibile da textutil (danneggiato, cifrato o formato non riconosciuto)",
+            .en = "textutil cannot convert this document (damaged, encrypted or in an unrecognized format)",
+        }, .{});
     }
     return .{ .text = run.stdout };
 }
@@ -56,13 +62,16 @@ pub fn decode(bytes: []const u8, filename: []const u8, want_sheet: ?usize, alloc
     // Contenitore OLE/CFB invece di ZIP: un docx/xlsx/pptx cifrato con password
     // (Office lo incapsula così) o un vecchio formato binario rinominato.
     if (bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")) {
-        return errMsg(allocator, "Documento Office protetto da password o in formato binario (DOC/XLS/PPT): non supportato", .{});
+        return errMsg(allocator, .{
+            .it = "Documento Office protetto da password o in formato binario (DOC/XLS/PPT): non supportato",
+            .en = "Office document protected by a password or in a binary format (DOC/XLS/PPT): not supported",
+        }, .{});
     }
 
     // Central directory parsata una volta sola: tutte le letture di entry
     // successive sono lookup in memoria sulla stessa lista.
     const entries = parseCentralDirectory(bytes, allocator) catch |err| {
-        return errMsg(allocator, "Archivio ZIP non valido: {s}", .{@errorName(err)});
+        return errMsg(allocator, .{ .it = "Archivio ZIP non valido: {s}", .en = "Invalid ZIP archive: {s}" }, .{@errorName(err)});
     };
     defer allocator.free(entries);
 
@@ -83,13 +92,19 @@ pub fn decode(bytes: []const u8, filename: []const u8, want_sheet: ?usize, alloc
     if (result) {
         const text = out.toOwnedSlice() catch {
             if (trunc_reason.len > 0) allocator.free(trunc_reason);
-            const msg = allocator.dupe(u8, "Memoria esaurita durante l'estrazione.") catch "";
+            const msg = allocator.dupe(u8, decoder.tr(.{
+                .it = "Memoria esaurita durante l'estrazione.",
+                .en = "Out of memory during extraction.",
+            })) catch "";
             return .{ .err = msg };
         };
         if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
             allocator.free(text);
             if (trunc_reason.len > 0) allocator.free(trunc_reason);
-            const msg = allocator.dupe(u8, "Il documento non contiene testo estraibile.") catch "";
+            const msg = allocator.dupe(u8, decoder.tr(.{
+                .it = "Il documento non contiene testo estraibile.",
+                .en = "The document contains no extractable text.",
+            })) catch "";
             return .{ .err = msg };
         }
         if (trunc_reason.len > 0) {
@@ -98,7 +113,10 @@ pub fn decode(bytes: []const u8, filename: []const u8, want_sheet: ?usize, alloc
         return .{ .text = text };
     } else |err| {
         if (trunc_reason.len > 0) allocator.free(trunc_reason);
-        const msg = std.fmt.allocPrint(allocator, "Impossibile estrarre il documento: {s}", .{@errorName(err)}) catch "";
+        const msg = decoder.allocTr(allocator, .{
+            .it = "Impossibile estrarre il documento: {s}",
+            .en = "Cannot extract the document: {s}",
+        }, .{@errorName(err)}) catch "";
         return .{ .err = msg };
     }
 }
@@ -133,8 +151,14 @@ fn extract(bytes: []const u8, entries: []const ZipEntry, filename: []const u8, a
             var name_buf: [48]u8 = undefined;
             const next_name = try std.fmt.bufPrint(&name_buf, "ppt/slides/slide{d}.xml", .{max_pptx_slides + 1});
             if (findEntry(entries, next_name) != null) {
-                try w.print("— (oltre la slide {d}: contenuto non estratto) —\n", .{max_pptx_slides});
-                trunc_out.* = try std.fmt.allocPrint(allocator, "presentazione troncata a {d} slide", .{max_pptx_slides});
+                try decoder.printTr(w, .{
+                    .it = "— (oltre la slide {d}: contenuto non estratto) —\n",
+                    .en = "— (past slide {d}: content not extracted) —\n",
+                }, .{max_pptx_slides});
+                trunc_out.* = try decoder.allocTr(allocator, .{
+                    .it = "presentazione troncata a {d} slide",
+                    .en = "presentation truncated at {d} slides",
+                }, .{max_pptx_slides});
             }
         }
     } else {
@@ -366,10 +390,7 @@ fn xmlToText(xml: []const u8, w: *std.Io.Writer) !void {
 const max_sheet_rows = 100_000;
 const max_sheet_cols = 1024;
 
-fn errMsg(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) Decoded {
-    const msg = std.fmt.allocPrint(allocator, fmt, args) catch "";
-    return .{ .err = msg };
-}
+const errMsg = decoder.pluginError;
 
 const Span = struct { off: usize, len: usize };
 
@@ -406,22 +427,22 @@ const RowsBuilder = struct {
     fn toCsv(self: *RowsBuilder, allocator: std.mem.Allocator, trunc_reason: ?[]const u8) Decoded {
         if (self.rows.items.len == 0) {
             self.deinitAll(allocator);
-            const msg = allocator.dupe(u8, "Foglio di calcolo vuoto.") catch "";
+            const msg = allocator.dupe(u8, decoder.tr(.{ .it = "Foglio di calcolo vuoto.", .en = "Empty spreadsheet." })) catch "";
             return .{ .err = msg };
         }
         self.ensureSentinel(allocator) catch {
             self.deinitAll(allocator);
-            return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
+            return .{ .err = allocator.dupe(u8, decoder.tr(.{ .it = "Memoria esaurita.", .en = "Out of memory." })) catch "" };
         };
         const backing = self.backing.toOwnedSlice(allocator) catch {
             self.deinitAll(allocator);
-            return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
+            return .{ .err = allocator.dupe(u8, decoder.tr(.{ .it = "Memoria esaurita.", .en = "Out of memory." })) catch "" };
         };
         const h_spans = self.rows.items[0];
         const headers = allocator.alloc([]const u8, h_spans.len) catch {
             allocator.free(backing);
             self.deinitAll(allocator);
-            return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
+            return .{ .err = allocator.dupe(u8, decoder.tr(.{ .it = "Memoria esaurita.", .en = "Out of memory." })) catch "" };
         };
         for (h_spans, 0..) |sp, i| headers[i] = backing[sp.off .. sp.off + sp.len];
 
@@ -429,7 +450,7 @@ const RowsBuilder = struct {
             allocator.free(headers);
             allocator.free(backing);
             self.deinitAll(allocator);
-            return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
+            return .{ .err = allocator.dupe(u8, decoder.tr(.{ .it = "Memoria esaurita.", .en = "Out of memory." })) catch "" };
         };
         var built: usize = 0;
         for (self.rows.items[1..], 0..) |r_spans, ri| {
@@ -439,7 +460,7 @@ const RowsBuilder = struct {
                 allocator.free(headers);
                 allocator.free(backing);
                 self.deinitAll(allocator);
-                return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
+                return .{ .err = allocator.dupe(u8, decoder.tr(.{ .it = "Memoria esaurita.", .en = "Out of memory." })) catch "" };
             };
             for (r_spans, 0..) |sp, ci| row[ci] = backing[sp.off .. sp.off + sp.len];
             final_rows[ri] = row;
@@ -810,7 +831,10 @@ fn decodeXlsx(bytes: []const u8, entries: []const ZipEntry, want_sheet: ?usize, 
     }
 
     if (slots.items.len == 0) {
-        return .{ .err = allocator.dupe(u8, "Nessun foglio leggibile nel file xlsx.") catch "" };
+        return .{ .err = allocator.dupe(u8, decoder.tr(.{
+            .it = "Nessun foglio leggibile nel file xlsx.",
+            .en = "No readable sheet in the xlsx file.",
+        })) catch "" };
     }
 
     // Foglio da decodificare per intero: 1-based nel frammento, clampato al
@@ -831,7 +855,7 @@ fn decodeXlsx(bytes: []const u8, entries: []const ZipEntry, want_sheet: ?usize, 
     }
     if (shared_xml) |sx| {
         parseSharedStrings(sx, allocator, &shared) catch {
-            return .{ .err = allocator.dupe(u8, "sharedStrings.xml non valido.") catch "" };
+            return .{ .err = allocator.dupe(u8, decoder.tr(.{ .it = "sharedStrings.xml non valido.", .en = "Invalid sharedStrings.xml." })) catch "" };
         };
     }
 
@@ -840,7 +864,10 @@ fn decodeXlsx(bytes: []const u8, entries: []const ZipEntry, want_sheet: ?usize, 
         // foglio vuoto resta un ERRORE come prima — non c'è nessun'altra
         // linguetta da raggiungere, quindi non serve una tabella vuota.
         const sheet_xml = readZipEntry(bytes, entries, slots.items[0].target, allocator) catch {
-            return .{ .err = allocator.dupe(u8, "Nessun foglio leggibile nel file xlsx.") catch "" };
+            return .{ .err = allocator.dupe(u8, decoder.tr(.{
+                .it = "Nessun foglio leggibile nel file xlsx.",
+                .en = "No readable sheet in the xlsx file.",
+            })) catch "" };
         };
         defer allocator.free(sheet_xml);
         return parseSheetRows(sheet_xml, shared.items, allocator);
@@ -855,14 +882,14 @@ fn decodeXlsx(bytes: []const u8, entries: []const ZipEntry, want_sheet: ?usize, 
         sheets.deinit(allocator);
     };
     sheets.ensureTotalCapacityPrecise(allocator, slots.items.len) catch {
-        return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
+        return .{ .err = allocator.dupe(u8, decoder.tr(.{ .it = "Memoria esaurita.", .en = "Out of memory." })) catch "" };
     };
 
     for (slots.items, 0..) |slot, i| {
         const nm = if (slot.name) |src|
             (allocator.dupe(u8, src) catch break)
         else
-            (std.fmt.allocPrint(allocator, "Foglio {d}", .{i + 1}) catch break);
+            (decoder.allocTr(allocator, .{ .it = "Foglio {d}", .en = "Sheet {d}" }, .{i + 1}) catch break);
         // Porta dati solo il foglio attivo; degli altri resta il nome, e i loro
         // slice vuoti dicono alla GUI "non ancora caricato" (vedi input.zig).
         const data: decoder.CsvData = if (i == active or decode_all)
@@ -873,14 +900,14 @@ fn decodeXlsx(bytes: []const u8, entries: []const ZipEntry, want_sheet: ?usize, 
     }
 
     if (sheets.items.len == 0) {
-        return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
+        return .{ .err = allocator.dupe(u8, decoder.tr(.{ .it = "Memoria esaurita.", .en = "Out of memory." })) catch "" };
     }
 
     const owned = sheets.toOwnedSlice(allocator) catch {
-        return .{ .err = allocator.dupe(u8, "Memoria esaurita.") catch "" };
+        return .{ .err = allocator.dupe(u8, decoder.tr(.{ .it = "Memoria esaurita.", .en = "Out of memory." })) catch "" };
     };
     const wb_trunc: []const u8 = if (sheets_truncated)
-        (std.fmt.allocPrint(allocator, "troncato a {d} fogli", .{max_sheets}) catch "")
+        (decoder.allocTr(allocator, .{ .it = "troncato a {d} fogli", .en = "truncated at {d} sheets" }, .{max_sheets}) catch "")
     else
         &.{};
     handed_over = true;
@@ -1007,11 +1034,11 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
     var pos: usize = 0;
     while (ns.tag(sheet_xml, pos, "row")) |r_at| {
         if (budget.cellsExhausted()) {
-            trunc_reason = trunc_reason orelse "budget celle esaurito";
+            trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "budget celle esaurito", .en = "cell limit reached" });
             break;
         }
         if (builder.rows.items.len >= max_sheet_rows) {
-            trunc_reason = trunc_reason orelse "foglio troncato a 100000 righe";
+            trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "foglio troncato a 100000 righe", .en = "sheet truncated at 100000 rows" });
             break;
         }
         const open_end = std.mem.indexOfScalarPos(u8, sheet_xml, r_at, '>') orelse break;
@@ -1030,7 +1057,7 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
         var cpos: usize = 0;
         while (ns.tag(inner, cpos, "c")) |c_at| {
             if (cells.items.len >= max_sheet_cols) {
-                trunc_reason = trunc_reason orelse "foglio troncato a 1024 colonne";
+                trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "foglio troncato a 1024 colonne", .en = "sheet truncated at 1024 columns" });
                 break;
             }
             const c_open_end = std.mem.indexOfScalarPos(u8, inner, c_at, '>') orelse break;
@@ -1042,7 +1069,7 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
             else
                 cells.items.len;
             if (col >= max_sheet_cols) {
-                trunc_reason = trunc_reason orelse "foglio troncato a 1024 colonne";
+                trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "foglio troncato a 1024 colonne", .en = "sheet truncated at 1024 columns" });
                 break;
             }
 
@@ -1052,7 +1079,7 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
                 cells.append(allocator, .{ .off = 0, .len = 0 }) catch break;
             }
             if (budget.cellsExhausted()) {
-                trunc_reason = trunc_reason orelse "budget celle esaurito";
+                trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "budget celle esaurito", .en = "cell limit reached" });
                 break;
             }
 
@@ -1102,12 +1129,12 @@ fn parseSheetRows(sheet_xml: []const u8, shared: []const []const u8, allocator: 
             // Il budget conta la cella col suo testo: una stringa condivisa enorme
             // ripetuta in ogni cella è l'amplificazione che deve fermare.
             if (!budget.takeCell(span.len)) {
-                trunc_reason = trunc_reason orelse "budget celle esaurito";
+                trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "budget celle esaurito", .en = "cell limit reached" });
                 break;
             }
             cells.append(allocator, span) catch break;
         }
-        if (budget.cellsExhausted()) trunc_reason = trunc_reason orelse "budget celle esaurito";
+        if (budget.cellsExhausted()) trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "budget celle esaurito", .en = "cell limit reached" });
 
         if (!builder.pushRow(allocator, &cells)) break;
         pos = r_close[1];
@@ -1137,7 +1164,7 @@ fn parseSharedStrings(xml: []const u8, allocator: std.mem.Allocator, out: *std.A
 /// ods: prima <table:table> di content.xml.
 fn decodeOds(bytes: []const u8, entries: []const ZipEntry, allocator: std.mem.Allocator) Decoded {
     const content = readZipEntry(bytes, entries, "content.xml", allocator) catch |err| {
-        return errMsg(allocator, "Impossibile leggere content.xml: {s}", .{@errorName(err)});
+        return errMsg(allocator, .{ .it = "Impossibile leggere content.xml: {s}", .en = "Cannot read content.xml: {s}" }, .{@errorName(err)});
     };
     defer allocator.free(content);
 
@@ -1147,7 +1174,7 @@ fn decodeOds(bytes: []const u8, entries: []const ZipEntry, allocator: std.mem.Al
 /// La prima `<table:table>` di un `content.xml` già decompresso, in `.csv`.
 fn parseOdsTable(content: []const u8, allocator: std.mem.Allocator) Decoded {
     const table_at = findTag(content, 0, "table:table") orelse {
-        return .{ .err = allocator.dupe(u8, "Nessuna tabella nel documento ODS.") catch "" };
+        return .{ .err = allocator.dupe(u8, decoder.tr(.{ .it = "Nessuna tabella nel documento ODS.", .en = "No table in the ODS document." })) catch "" };
     };
     const table_end = std.mem.indexOfPos(u8, content, table_at, "</table:table>") orelse content.len;
     const table = content[table_at..table_end];
@@ -1159,17 +1186,17 @@ fn parseOdsTable(content: []const u8, allocator: std.mem.Allocator) Decoded {
 
     var trunc_reason: ?[]const u8 = null;
     if (table_end < content.len and findTag(content, table_end + "</table:table>".len, "table:table") != null) {
-        trunc_reason = "mostrato solo il primo foglio";
+        trunc_reason = decoder.tr(.{ .it = "mostrato solo il primo foglio", .en = "only the first sheet is shown" });
     }
 
     var pos: usize = 0;
     while (findTag(table, pos, "table:table-row")) |r_at| {
         if (budget.cellsExhausted()) {
-            trunc_reason = trunc_reason orelse "budget celle esaurito";
+            trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "budget celle esaurito", .en = "cell limit reached" });
             break;
         }
         if (builder.rows.items.len >= max_sheet_rows) {
-            trunc_reason = trunc_reason orelse "foglio troncato a 100000 righe";
+            trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "foglio troncato a 100000 righe", .en = "sheet truncated at 100000 rows" });
             break;
         }
         const open_end = std.mem.indexOfScalarPos(u8, table, r_at, '>') orelse break;
@@ -1187,7 +1214,7 @@ fn parseOdsTable(content: []const u8, allocator: std.mem.Allocator) Decoded {
         while (nextOdsCell(inner, cpos, &scratch)) |cell| {
             cpos = cell.next_pos;
             if (cells.items.len >= max_sheet_cols) {
-                if (cell.text.len > 0) trunc_reason = trunc_reason orelse "foglio troncato a 1024 colonne";
+                if (cell.text.len > 0) trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "foglio troncato a 1024 colonne", .en = "sheet truncated at 1024 columns" });
                 break;
             }
 
@@ -1201,26 +1228,26 @@ fn parseOdsTable(content: []const u8, allocator: std.mem.Allocator) Decoded {
             if (cell.text.len == 0 and repeat > 8) repeat = 1;
             const room = max_sheet_cols - cells.items.len;
             if (cell.text.len > 0 and repeat > room) {
-                trunc_reason = trunc_reason orelse "foglio troncato a 1024 colonne";
+                trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "foglio troncato a 1024 colonne", .en = "sheet truncated at 1024 columns" });
             }
             repeat = @min(repeat, room);
             if (repeat == 0) continue;
 
             if (!budget.fits(cell.text.len)) {
-                trunc_reason = trunc_reason orelse "budget celle esaurito";
+                trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "budget celle esaurito", .en = "cell limit reached" });
                 break;
             }
             const span = builder.appendBytes(allocator, cell.text) catch break;
             var r: usize = 0;
             while (r < repeat) : (r += 1) {
                 if (!budget.takeCell(span.len)) {
-                    trunc_reason = trunc_reason orelse "budget celle esaurito";
+                    trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "budget celle esaurito", .en = "cell limit reached" });
                     break;
                 }
                 cells.append(allocator, span) catch break;
             }
         }
-        if (budget.cellsExhausted()) trunc_reason = trunc_reason orelse "budget celle esaurito";
+        if (budget.cellsExhausted()) trunc_reason = trunc_reason orelse decoder.tr(.{ .it = "budget celle esaurito", .en = "cell limit reached" });
 
         // Le celle vuote in coda non portano informazione
         while (cells.items.len > 0 and cells.items[cells.items.len - 1].len == 0) {

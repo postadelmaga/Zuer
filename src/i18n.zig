@@ -14,7 +14,7 @@
 
 const std = @import("std");
 const zicro = @import("zicro");
-const core = @import("i18n_core");
+pub const core = @import("i18n_core");
 
 pub const Lang = core.Lang;
 pub const default_lang = core.default_lang;
@@ -25,7 +25,6 @@ pub const fmtBuf = core.fmtBuf;
 pub const fmtAlloc = core.fmtAlloc;
 pub const fmtBufPlural = core.fmtBufPlural;
 pub const fmtAllocPlural = core.fmtAllocPlural;
-pub const fmtPluginError = core.fmtPluginError;
 
 /// Tutti i testi dell'interfaccia. Nessun campo ha un valore predefinito:
 /// omettere un testo in `i18n_it.zig` o `i18n_en.zig` è un errore di compilazione.
@@ -265,6 +264,69 @@ pub const Strings = struct {
     yt_err_resolve_canceled: []const u8,
     yt_err_not_playable: []const u8,
     yt_err_no_url: []const u8,
+
+    // Avvisi della finestra (`input.zig`, `anim_ctrl.zig`, `render_worker.zig`)
+    msg_copied: []const u8,
+    msg_waiting_full_image: []const u8,
+    msg_image_too_large_copy: []const u8,
+    msg_copying_full_res: []const u8,
+    msg_copy_no_memory: []const u8,
+    msg_wl_copy_missing: []const u8,
+    msg_xclip_missing: []const u8,
+    msg_copy_image_failed: []const u8,
+    msg_png_failed: []const u8,
+    msg_full_res_failed: []const u8,
+    msg_open_folder_failed: []const u8,
+    msg_paused: []const u8,
+    msg_playing: []const u8,
+
+    // Link nei documenti (`input.zig`, `render_worker.zig`, `md_link.zig`)
+    link_section_missing: []const u8,
+    link_local_in_archive: []const u8,
+    link_unresolved: []const u8,
+    link_folder_denied: []const u8,
+    link_empty: []const u8,
+    link_bad_address: []const u8,
+    link_network_path: []const u8,
+    link_bad_scheme: []const u8,
+    link_bad_web: []const u8,
+
+    // Documento al posto del file, o aperto solo in parte (`nav.zig`, `md_parse.zig`, `table_render.zig`)
+    doc_load_error: []const u8,
+    doc_show_error: []const u8,
+    doc_3d_no_gpu: []const u8,
+    doc_unknown_reason: []const u8,
+    doc_3d_no_faces: []const u8,
+    doc_3d_no_vertices: []const u8,
+    doc_log_cut: []const u8,
+    doc_md_nesting: []const u8,
+    doc_md_columns: []const u8,
+    doc_empty_table: []const u8,
+
+    // Scheda aggiornamento (`update_popup.zig`)
+    upd_pill: []const u8,
+    upd_title: []const u8,
+    upd_title_waiting: []const u8,
+    upd_title_failed: []const u8,
+    upd_title_available: []const u8,
+    upd_current_version: []const u8,
+    upd_new_version: []const u8,
+    upd_btn_update: []const u8,
+    upd_btn_page: []const u8,
+    upd_btn_notes: []const u8,
+    upd_btn_skip: []const u8,
+    upd_btn_cancel: []const u8,
+    upd_btn_retry: []const u8,
+    upd_downloading: []const u8,
+    upd_downloading_short: []const u8,
+    upd_verifying: []const u8,
+    upd_installing: []const u8,
+    upd_restarting: []const u8,
+    upd_close_others: []const u8,
+    upd_failed_generic: []const u8,
+    upd_start_failed: []const u8,
+    upd_hint_close: []const u8,
+    upd_hint_wait: []const u8,
 };
 
 pub const Field = std.meta.FieldEnum(Strings);
@@ -287,7 +349,6 @@ comptime {
 
 extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
-var current_lang: Lang = default_lang;
 var initialized: bool = false;
 
 /// Interpreta il valore di `ZUER_LANG` (`it`, `en`, o un tag come `it-IT`).
@@ -319,17 +380,17 @@ pub fn init() void {
     var tag_slots: [16][]const u8 = undefined;
     var buf: [256]u8 = undefined;
     const sys = zicro.locale.preferred(&tag_slots, &buf);
-    current_lang = resolve(env_val, sys);
+    core.active = resolve(env_val, sys);
 }
 
 /// Lingua attiva (immutabile dopo `init`).
 pub fn lang() Lang {
-    return current_lang;
+    return core.active;
 }
 
 /// Tabella testi della lingua attiva (per stringhe senza segnaposto).
 pub fn tr() *const Strings {
-    return trLang(current_lang);
+    return trLang(core.active);
 }
 
 pub fn trLang(l: Lang) *const Strings {
@@ -339,7 +400,7 @@ pub fn trLang(l: Lang) *const Strings {
 }
 
 pub fn bufPrint(buf: []u8, comptime field: Field, args: anytype) std.fmt.BufPrintError![]u8 {
-    return fmtBuf(table, current_lang, buf, field, args);
+    return fmtBuf(table, core.active, buf, field, args);
 }
 
 pub fn bufPrintLang(l: Lang, buf: []u8, comptime field: Field, args: anytype) std.fmt.BufPrintError![]u8 {
@@ -347,7 +408,7 @@ pub fn bufPrintLang(l: Lang, buf: []u8, comptime field: Field, args: anytype) st
 }
 
 pub fn allocPrint(allocator: std.mem.Allocator, comptime field: Field, args: anytype) std.mem.Allocator.Error![]u8 {
-    return fmtAlloc(table, current_lang, allocator, field, args);
+    return fmtAlloc(table, core.active, allocator, field, args);
 }
 
 pub fn allocPrintLang(l: Lang, allocator: std.mem.Allocator, comptime field: Field, args: anytype) std.mem.Allocator.Error![]u8 {
@@ -355,7 +416,7 @@ pub fn allocPrintLang(l: Lang, allocator: std.mem.Allocator, comptime field: Fie
 }
 
 pub fn bufPrintPlural(buf: []u8, comptime field: Field, n: anytype, args: anytype) std.fmt.BufPrintError![]u8 {
-    return fmtBufPlural(table, current_lang, buf, field, n, args);
+    return fmtBufPlural(table, core.active, buf, field, n, args);
 }
 
 pub fn bufPrintPluralLang(l: Lang, buf: []u8, comptime field: Field, n: anytype, args: anytype) std.fmt.BufPrintError![]u8 {
@@ -363,30 +424,11 @@ pub fn bufPrintPluralLang(l: Lang, buf: []u8, comptime field: Field, n: anytype,
 }
 
 pub fn allocPrintPlural(allocator: std.mem.Allocator, comptime field: Field, n: anytype, args: anytype) std.mem.Allocator.Error![]u8 {
-    return fmtAllocPlural(table, current_lang, allocator, field, n, args);
+    return fmtAllocPlural(table, core.active, allocator, field, n, args);
 }
 
 pub fn allocPrintPluralLang(l: Lang, allocator: std.mem.Allocator, comptime field: Field, n: anytype, args: anytype) std.mem.Allocator.Error![]u8 {
     return fmtAllocPlural(table, l, allocator, field, n, args);
-}
-
-pub fn pluginError(
-    comptime pluginErrorFn: anytype,
-    allocator: std.mem.Allocator,
-    comptime field: Field,
-    args: anytype,
-) @TypeOf(pluginErrorFn(allocator, "", .{})) {
-    return fmtPluginError(table, pluginErrorFn, current_lang, allocator, field, args);
-}
-
-pub fn pluginErrorLang(
-    comptime pluginErrorFn: anytype,
-    l: Lang,
-    allocator: std.mem.Allocator,
-    comptime field: Field,
-    args: anytype,
-) @TypeOf(pluginErrorFn(allocator, "", .{})) {
-    return fmtPluginError(table, pluginErrorFn, l, allocator, field, args);
 }
 
 // ── Test unitari ────────────────────────────────────────────────────────────

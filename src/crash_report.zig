@@ -16,6 +16,7 @@
 //! ZUER_CRASH_NO_BROWSER=1 (utile in CI/headless).
 
 const std = @import("std");
+const i18n = @import("i18n.zig");
 const builtin = @import("builtin");
 const decoder_mod = @import("decoder.zig");
 const crash_log = @import("crash_log.zig");
@@ -94,7 +95,7 @@ fn buildIssueUrl(gpa: std.mem.Allocator, log: []const u8) ?[]u8 {
     appendEnc(&out, gpa, "crash zuer-gui: ") catch return null;
     appendEnc(&out, gpa, title_line) catch return null;
     out.appendSlice(gpa, "&body=") catch return null;
-    appendEnc(&out, gpa, "Report automatico dal crash log (") catch return null;
+    appendEnc(&out, gpa, i18n.core.tr(.{ .it = "Report automatico dal crash log (", .en = "Automatic report from the crash log (" })) catch return null;
     appendEnc(&out, gpa, @tagName(builtin.os.tag)) catch return null;
     appendEnc(&out, gpa, ", ") catch return null;
     appendEnc(&out, gpa, @tagName(builtin.mode)) catch return null;

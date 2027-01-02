@@ -44,6 +44,10 @@ pub const abi_contract = abi.abi_contract;
 pub const abi_version = abi.abi_version;
 pub const plugin_abi = abi.plugin_abi;
 pub const HostServices = abi.HostServices;
+pub const tr = i18n_core.tr;
+pub const allocTr = i18n_core.allocTr;
+pub const allocTrN = i18n_core.allocTrN;
+pub const printTr = i18n_core.printTr;
 pub const ParallelBody = abi.ParallelBody;
 pub const SetHostFn = abi.SetHostFn;
 pub const AbiVersionFn = abi.AbiVersionFn;
@@ -71,11 +75,12 @@ fn hostParallelFor(n: usize, ctx: ?*anyopaque, body: ParallelBody) callconv(.c) 
     scheduler.parallelForGlobal(n, ctx, body);
 }
 
-const host_services: HostServices = .{
+var host_services: HostServices = .{
     .size = @sizeOf(HostServices),
     .parallel_for = hostParallelFor,
     .proc_register = proc.registerGroup,
     .proc_unregister = proc.unregisterGroup,
+    .lang = undefined, // prima di ogni consegna: la lingua si sa solo a programma avviato
 };
 
 const LoadedPlugin = struct {
@@ -398,7 +403,10 @@ fn registerPluginFile(dir_path: []const u8, file_name: []const u8, type_name: []
     const decode_hires_fn = lib.lookup(DecodeHiResFn, "zuer_decode_hires");
     const release_cache_fn = lib.lookup(ReleaseCacheFn, "zuer_release_cache");
     const pdf_search_page_fn = lib.lookup(PdfSearchPageFn, "zuer_pdf_search_page");
-    if (lib.lookup(SetHostFn, "zuer_set_host")) |set_host| set_host(&host_services);
+    if (lib.lookup(SetHostFn, "zuer_set_host")) |set_host| {
+        host_services.lang = @backingInt(i18n_core.active);
+        set_host(&host_services);
+    }
     const content_prefix: usize = if (lib.lookup(ContentPrefixFn, "zuer_content_prefix")) |f| f() else std.math.maxInt(usize);
 
     // `zuer_extensions` è opzionale: un plugin senza estensioni dichiarate
@@ -651,7 +659,7 @@ const binary_probe_bytes = 8192;
 pub fn decode(path: []const u8, io: std.Io, allocator: std.mem.Allocator) Decoded {
     // Il messaggio va duplicato sull'allocator: `Decoded.deinit` libera `err`
     // incondizionatamente e un free su un letterale statico è UB.
-    return decodeImpl(path, io, allocator, false) orelse .{ .err = allocator.dupe(u8, "decode fallito") catch "" };
+    return decodeImpl(path, io, allocator, false) orelse .{ .err = allocator.dupe(u8, i18n_core.tr(.{ .it = "decode fallito", .en = "decoding failed" })) catch "" };
 }
 
 /// Prima fase del caricamento progressivo: texture al tier coarse (256², da cache
@@ -702,17 +710,44 @@ fn decodeArchiveEntry(base_path: []const u8, entry: []const u8, io: std.Io, allo
         // `Timeout`) non starebbero nell'insieme dedotto.
         const msg = switch (@as(anyerror, err)) {
             error.BsdtarNotFound => allocator.dupe(u8, if (builtin.abi == .android)
-                "Impossibile estrarre da questo archivio: bsdtar non è disponibile su Android"
+                i18n_core.tr(.{
+                    .it = "Impossibile estrarre da questo archivio: bsdtar non è disponibile su Android",
+                    .en = "Cannot extract from this archive: bsdtar is not available on Android",
+                })
             else if (builtin.os.tag == .linux)
-                "Impossibile estrarre da questo archivio: serve bsdtar (pacchetto libarchive-tools o libarchive)"
+                i18n_core.tr(.{
+                    .it = "Impossibile estrarre da questo archivio: serve bsdtar (pacchetto libarchive-tools o libarchive)",
+                    .en = "Cannot extract from this archive: bsdtar is required (package libarchive-tools or libarchive)",
+                })
             else
-                "Impossibile estrarre da questo archivio: tar di sistema (bsdtar) non trovato") catch "",
-            error.UnsupportedEntryType => std.fmt.allocPrint(allocator, "Impossibile aprire '{s}': è un link o un file speciale, non un file regolare", .{entry}) catch "",
-            error.UnsafeEntryName => std.fmt.allocPrint(allocator, "Impossibile aprire '{s}': percorso non sicuro nell'archivio", .{entry}) catch "",
-            error.EntryTooLarge, error.OutputTooLarge => std.fmt.allocPrint(allocator, "Impossibile aprire '{s}': voce troppo grande per il limite di memoria", .{entry}) catch "",
-            error.Timeout => std.fmt.allocPrint(allocator, "Impossibile aprire '{s}': estrazione scaduta (timeout)", .{entry}) catch "",
-            error.BsdtarExtractFailed => std.fmt.allocPrint(allocator, "Impossibile estrarre '{s}' (archivio cifrato, danneggiato o formato non supportato)", .{entry}) catch "",
-            else => std.fmt.allocPrint(allocator, "Impossibile aprire '{s}' dentro l'archivio: {s}", .{ entry, @errorName(err) }) catch "",
+                i18n_core.tr(.{
+                    .it = "Impossibile estrarre da questo archivio: tar di sistema (bsdtar) non trovato",
+                    .en = "Cannot extract from this archive: system tar (bsdtar) not found",
+                })) catch "",
+            error.UnsupportedEntryType => i18n_core.allocTr(allocator, .{
+                .it = "Impossibile aprire '{s}': è un link o un file speciale, non un file regolare",
+                .en = "Cannot open '{s}': it is a link or a special file, not a regular file",
+            }, .{entry}) catch "",
+            error.UnsafeEntryName => i18n_core.allocTr(allocator, .{
+                .it = "Impossibile aprire '{s}': percorso non sicuro nell'archivio",
+                .en = "Cannot open '{s}': unsafe path in the archive",
+            }, .{entry}) catch "",
+            error.EntryTooLarge, error.OutputTooLarge => i18n_core.allocTr(allocator, .{
+                .it = "Impossibile aprire '{s}': voce troppo grande per il limite di memoria",
+                .en = "Cannot open '{s}': entry too large for the memory limit",
+            }, .{entry}) catch "",
+            error.Timeout => i18n_core.allocTr(allocator, .{
+                .it = "Impossibile aprire '{s}': estrazione scaduta (timeout)",
+                .en = "Cannot open '{s}': extraction timed out",
+            }, .{entry}) catch "",
+            error.BsdtarExtractFailed => i18n_core.allocTr(allocator, .{
+                .it = "Impossibile estrarre '{s}' (archivio cifrato, danneggiato o formato non supportato)",
+                .en = "Cannot extract '{s}' (archive encrypted, damaged or in an unsupported format)",
+            }, .{entry}) catch "",
+            else => i18n_core.allocTr(allocator, .{
+                .it = "Impossibile aprire '{s}' dentro l'archivio: {s}",
+                .en = "Cannot open '{s}' inside the archive: {s}",
+            }, .{ entry, @errorName(err) }) catch "",
         };
         return .{ .err = msg };
     };
@@ -1085,14 +1120,17 @@ fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse
     }
 
     const stat = std.Io.Dir.cwd().statFile(io, clean_path, .{}) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "Impossibile ottenere informazioni sul file: {s} ({s})", .{ clean_path, @errorName(err) }) catch "";
+        const msg = i18n_core.allocTr(allocator, .{
+            .it = "Impossibile ottenere informazioni sul file: {s} ({s})",
+            .en = "Cannot get information about the file: {s} ({s})",
+        }, .{ clean_path, @errorName(err) }) catch "";
         return .{ .err = msg };
     };
     // Solo file regolari: aprire una FIFO blocca finché qualcuno non ci scrive (il
     // thread che decodifica resterebbe appeso per sempre, e con lui la chiusura);
     // un device a caratteri non ha una dimensione da leggere.
     if (stat.kind != .file) {
-        const msg = std.fmt.allocPrint(allocator, "Non è un file regolare ({s}): {s}", .{ @tagName(stat.kind), clean_path }) catch "";
+        const msg = i18n_core.allocTr(allocator, .{ .it = "Non è un file regolare ({s}): {s}", .en = "Not a regular file ({s}): {s}" }, .{ @tagName(stat.kind), clean_path }) catch "";
         return .{ .err = msg };
     }
     // Il limite di dimensione NON viene applicato qui su `stat.size`: un plugin
@@ -1163,14 +1201,20 @@ fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse
     if (!ext_found or (ext_is_text and !coarse)) {
         var probe_buf: [binary_probe_bytes]u8 = undefined;
         const probe = probeFile(io, clean_path, &probe_buf) catch |err| {
-            const msg = std.fmt.allocPrint(allocator, "Impossibile aprire o leggere il file: {s} ({s})", .{ clean_path, @errorName(err) }) catch "";
+            const msg = i18n_core.allocTr(allocator, .{
+                .it = "Impossibile aprire o leggere il file: {s} ({s})",
+                .en = "Cannot open or read the file: {s} ({s})",
+            }, .{ clean_path, @errorName(err) }) catch "";
             return .{ .err = msg };
         };
         const det = detect.detect(probe, stat.size);
         // Troncato: errore chiaro solo senza estensione. Con un'estensione di
         // testo vince il testo (un `.txt` che contiene solo "GIF89a" è testo).
         if (det.truncated and !ext_found) {
-            const msg = std.fmt.allocPrint(allocator, "File {s} incompleto o corrotto: header troncato ({d} byte).", .{ det.label, stat.size }) catch "";
+            const msg = i18n_core.allocTr(allocator, .{
+                .it = "File {s} incompleto o corrotto: header troncato ({d} byte).",
+                .en = "{s} file incomplete or corrupt: truncated header ({d} bytes).",
+            }, .{ det.label, stat.size }) catch "";
             return .{ .err = msg };
         }
         var routed = false;
@@ -1188,18 +1232,27 @@ fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse
         }
         if (!routed and !ext_found) {
             if (det.plugin) |name| {
-                const msg = std.fmt.allocPrint(allocator, "Formato {s} riconosciuto, ma il plugin '{s}' non è disponibile.", .{ det.label, name }) catch "";
+                const msg = i18n_core.allocTr(allocator, .{
+                    .it = "Formato {s} riconosciuto, ma il plugin '{s}' non è disponibile.",
+                    .en = "{s} format recognized, but the '{s}' plugin is not available.",
+                }, .{ det.label, name }) catch "";
                 return .{ .err = msg };
             }
             if (det.known()) {
-                const msg = std.fmt.allocPrint(allocator, "Formato riconosciuto ma non supportato: {s} ({s}).", .{ det.label, det.mime }) catch "";
+                const msg = i18n_core.allocTr(allocator, .{
+                    .it = "Formato riconosciuto ma non supportato: {s} ({s}).",
+                    .en = "Format recognized but not supported: {s} ({s}).",
+                }, .{ det.label, det.mime }) catch "";
                 return .{ .err = msg };
             }
             // Il fallback è il plugin `text`, che leggerebbe TUTTO il file solo
             // per scoprire dai primi 8 KB che è binario: il verdetto si dà QUI,
             // sul probe già letto e con lo stesso criterio del plugin.
             if (probeLooksBinary(probe)) {
-                const msg = allocator.dupe(u8, "Formato non riconosciuto o file binario non UTF-8.") catch "";
+                const msg = allocator.dupe(u8, i18n_core.tr(.{
+                    .it = "Formato non riconosciuto o file binario non UTF-8.",
+                    .en = "Unrecognized format, or binary file that is not UTF-8.",
+                })) catch "";
                 return .{ .err = msg };
             }
             decode_fn = text_fn;
@@ -1210,8 +1263,14 @@ fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse
     // In fase coarse un plugin senza `zuer_decode_coarse` → null: l'host farà il full.
     if (coarse and decode_fn == null) return null;
     const decode_fn_val = decode_fn orelse {
-        const why = if (linked_plugins.len > 0 or !plugin_abi) "non incluso in questa build" else "cartella decoders/ vuota o mancante";
-        const msg = std.fmt.allocPrint(allocator, "Nessun plugin decoder disponibile per '.{s}' ({s})", .{ ext, why }) catch "";
+        const why = if (linked_plugins.len > 0 or !plugin_abi) i18n_core.tr(.{ .it = "non incluso in questa build", .en = "not included in this build" }) else i18n_core.tr(.{
+            .it = "cartella decoders/ vuota o mancante",
+            .en = "decoders/ folder empty or missing",
+        });
+        const msg = i18n_core.allocTr(allocator, .{
+            .it = "Nessun plugin decoder disponibile per '.{s}' ({s})",
+            .en = "No decoder plugin available for '.{s}' ({s})",
+        }, .{ ext, why }) catch "";
         return .{ .err = msg };
     };
 
@@ -1227,7 +1286,10 @@ fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse
     // mentre i plugin whole-file (`content_prefix=maxInt`, `to_read=file_size`)
     // restano protetti esattamente come prima.
     if (to_read > max_size) {
-        const msg = std.fmt.allocPrint(allocator, "File troppo grande: {d} MB (limite {d} MB{s}).\nIl caricamento rischierebbe di esaurire la memoria.", .{ to_read / (1024 * 1024), max_size / (1024 * 1024), if (plugin_abi) ", ~metà della memoria disponibile" else "" }) catch "";
+        const msg = i18n_core.allocTr(allocator, .{
+            .it = "File troppo grande: {d} MB (limite {d} MB{s}).\nIl caricamento rischierebbe di esaurire la memoria.",
+            .en = "File too large: {d} MB (limit {d} MB{s}).\nLoading it could exhaust the memory.",
+        }, .{ to_read / (1024 * 1024), max_size / (1024 * 1024), if (plugin_abi) i18n_core.tr(.{ .it = ", ~metà della memoria disponibile", .en = ", ~half of the available memory" }) else "" }) catch "";
         return .{ .err = msg };
     }
     const content: []u8 = if (to_read == 0) &.{} else if (to_read < file_size) blk: {
@@ -1236,7 +1298,10 @@ fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse
         const buf = allocator.alloc(u8, to_read) catch return .{ .err = "" };
         var file = std.Io.Dir.cwd().openFile(io, clean_path, .{}) catch |err| {
             allocator.free(buf);
-            const msg = std.fmt.allocPrint(allocator, "Impossibile aprire o leggere il file: {s} ({s})", .{ clean_path, @errorName(err) }) catch "";
+            const msg = i18n_core.allocTr(allocator, .{
+                .it = "Impossibile aprire o leggere il file: {s} ({s})",
+                .en = "Cannot open or read the file: {s} ({s})",
+            }, .{ clean_path, @errorName(err) }) catch "";
             return .{ .err = msg };
         };
         defer file.close(io);
@@ -1245,12 +1310,18 @@ fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse
         reader.interface.readSliceAll(buf) catch |err| {
             // File cambiato/troncato tra stat e read: errore pulito, niente prefisso a metà.
             allocator.free(buf);
-            const msg = std.fmt.allocPrint(allocator, "Impossibile leggere il file: {s} ({s})", .{ clean_path, @errorName(err) }) catch "";
+            const msg = i18n_core.allocTr(allocator, .{
+                .it = "Impossibile leggere il file: {s} ({s})",
+                .en = "Cannot read the file: {s} ({s})",
+            }, .{ clean_path, @errorName(err) }) catch "";
             return .{ .err = msg };
         };
         break :blk buf;
     } else std.Io.Dir.cwd().readFileAlloc(io, clean_path, allocator, std.Io.Limit.limited(max_size)) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "Impossibile aprire o leggere il file: {s} ({s})", .{ clean_path, @errorName(err) }) catch "";
+        const msg = i18n_core.allocTr(allocator, .{
+            .it = "Impossibile aprire o leggere il file: {s} ({s})",
+            .en = "Cannot open or read the file: {s} ({s})",
+        }, .{ clean_path, @errorName(err) }) catch "";
         return .{ .err = msg };
     };
     // Da qui in poi `content` appartiene al plugin (vedi contratto in DecodeFn):
@@ -1272,7 +1343,10 @@ fn decodeImpl(path: []const u8, io: std.Io, allocator: std.mem.Allocator, coarse
         // La conversione non ha toccato nulla: il risultato è ancora tutto del plugin
         // e va liberato qui.
         decoded_c.deinit(allocator);
-        const msg = std.fmt.allocPrint(allocator, "Errore conversione struttura C in plugin: {s}", .{@errorName(err)}) catch "";
+        const msg = i18n_core.allocTr(allocator, .{
+            .it = "Errore conversione struttura C in plugin: {s}",
+            .en = "Error converting the C structure from the plugin: {s}",
+        }, .{@errorName(err)}) catch "";
         return .{ .err = msg };
     };
 

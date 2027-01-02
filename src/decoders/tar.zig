@@ -26,7 +26,7 @@ const builtin = @import("builtin");
 pub fn decode(path: []const u8, io: std.Io, allocator: std.mem.Allocator) Decoded {
     const clean_path = decoder.stripFragment(path);
     return decodeTar(clean_path, io, allocator) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "Errore lettura archivio tar: {s}", .{@errorName(err)}) catch "";
+        const msg = decoder.allocTr(allocator, .{ .it = "Errore lettura archivio tar: {s}", .en = "Error reading tar archive: {s}" }, .{@errorName(err)}) catch "";
         return .{ .err = msg };
     };
 }
@@ -93,16 +93,28 @@ fn listWithBsdtar(path: []const u8, allocator: std.mem.Allocator) !Decoded {
     };
     var run = decoder.runCapture(allocator, &.{ exe, "-tvf", path }) catch |e| switch (e) {
         error.CommandNotFound => return .{ .err = try allocator.dupe(u8, if (builtin.abi == .android)
-            "Questo formato d'archivio lo elenca bsdtar, che su Android non c'è"
+            decoder.tr(.{
+                .it = "Questo formato d'archivio lo elenca bsdtar, che su Android non c'è",
+                .en = "This archive format needs bsdtar, which Android does not have",
+            })
         else if (builtin.os.tag == .linux)
-            "Archivio non leggibile: serve bsdtar (pacchetto libarchive-tools o libarchive)"
+            decoder.tr(.{
+                .it = "Archivio non leggibile: serve bsdtar (pacchetto libarchive-tools o libarchive)",
+                .en = "Cannot read the archive: bsdtar is required (package libarchive-tools or libarchive)",
+            })
         else
-            "Archivio non leggibile: tar di sistema (bsdtar) non trovato") },
+            decoder.tr(.{
+                .it = "Archivio non leggibile: tar di sistema (bsdtar) non trovato",
+                .en = "Cannot read the archive: system tar (bsdtar) not found",
+            })) },
         else => return e,
     };
     defer run.deinit(allocator);
     if (run.exit_code != 0 and run.stdout.len == 0)
-        return .{ .err = try allocator.dupe(u8, "Formato d'archivio non supportato o archivio danneggiato (bsdtar)") };
+        return .{ .err = try allocator.dupe(u8, decoder.tr(.{
+            .it = "Formato d'archivio non supportato o archivio danneggiato (bsdtar)",
+            .en = "Unsupported archive format or damaged archive (bsdtar)",
+        })) };
     return listFromBsdtar(run.stdout, allocator);
 }
 
@@ -134,16 +146,16 @@ fn listFromBsdtar(text: []const u8, allocator: std.mem.Allocator) !Decoded {
         defer allocator.free(name);
         try rows.append(allocator, try makeRow(allocator, name, e.size, e.kind));
     }
-    if (count == 0) return .{ .err = try allocator.dupe(u8, "Archivio vuoto o non leggibile") };
+    if (count == 0) return .{ .err = try allocator.dupe(u8, decoder.tr(.{ .it = "Archivio vuoto o non leggibile", .en = "Empty or unreadable archive" })) };
     var trunc_reason: []const u8 = &.{};
     errdefer if (trunc_reason.len > 0) allocator.free(trunc_reason);
     if (truncated) {
-        trunc_reason = try std.fmt.allocPrint(allocator, "mostrate {d} di {d} voci", .{ max_entries, count });
-        const note = try makeRawRow(allocator, try allocator.dupe(u8, "… elenco troncato"), "", "");
+        trunc_reason = try decoder.allocTr(allocator, .{ .it = "mostrate {d} di {d} voci", .en = "showing {d} of {d} entries" }, .{ max_entries, count });
+        const note = try makeRawRow(allocator, try allocator.dupe(u8, decoder.tr(.{ .it = "… elenco troncato", .en = "… list truncated" })), "", "");
         try rows.append(allocator, note);
     }
     {
-        const label = try std.fmt.allocPrint(allocator, "TOTALE ({d} voci)", .{count});
+        const label = try decoder.allocTrN(allocator, count, .{ .it = "TOTALE ({d} voce)", .en = "TOTAL ({d} entry)" }, .{ .it = "TOTALE ({d} voci)", .en = "TOTAL ({d} entries)" }, .{count});
         errdefer allocator.free(label);
         const size_str = try formatSize(allocator, total_size);
         errdefer allocator.free(size_str);
@@ -151,11 +163,11 @@ fn listFromBsdtar(text: []const u8, allocator: std.mem.Allocator) !Decoded {
     }
     var headers = try allocator.alloc([]const u8, 4);
     errdefer allocator.free(headers);
-    headers[0] = try allocator.dupe(u8, "Nome");
-    headers[1] = try allocator.dupe(u8, "Dimensione");
-    headers[2] = try allocator.dupe(u8, "Compressa");
-    headers[3] = try allocator.dupe(u8, "Tipo");
-    return .{ .csv = .{ .headers = headers, .rows = try rows.toOwnedSlice(allocator), .truncated = trunc_reason } };
+    headers[0] = try allocator.dupe(u8, decoder.tr(.{ .it = "Nome", .en = "Name" }));
+    headers[1] = try allocator.dupe(u8, decoder.tr(.{ .it = "Dimensione", .en = "Size" }));
+    headers[2] = try allocator.dupe(u8, decoder.tr(.{ .it = "Compressa", .en = "Compressed" }));
+    headers[3] = try allocator.dupe(u8, decoder.tr(.{ .it = "Tipo", .en = "Type" }));
+    return .{ .csv = .{ .headers = headers, .rows = try rows.toOwnedSlice(allocator), .truncated = trunc_reason, .summary_rows = if (truncated) 2 else 1 } };
 }
 
 const BsdtarEntry = struct { name: []const u8, size: u64, kind: []const u8 };
@@ -185,7 +197,7 @@ fn parseBsdtarLine(line: []const u8) ?BsdtarEntry {
         .name = name,
         .size = size,
         .kind = switch (mode[0]) {
-            'd' => "cartella",
+            'd' => decoder.tr(.{ .it = "cartella", .en = "folder" }),
             'l' => "link",
             else => "file",
         },
@@ -237,7 +249,7 @@ test "bsdtar -tv: tipi, dimensioni, nomi con spazi, link, escape, date localizza
     try std.testing.expectEqualStrings("a b.txt", rows[1][0]);
     try std.testing.expectEqualStrings("5 B", rows[1][1]);
     try std.testing.expectEqualStrings("sotto", rows[2][0]);
-    try std.testing.expectEqualStrings("cartella", rows[2][3]);
+    try std.testing.expectEqualStrings("folder", rows[2][3]);
     try std.testing.expectEqualStrings("sotto/caffè \\ x.bin", rows[3][0]);
     try std.testing.expectEqualStrings("2.0 KiB", rows[3][1]);
     // Archivio intero: nessun motivo di troncamento.
@@ -303,18 +315,18 @@ fn listFromTar(src: *std.Io.Reader, allocator: std.mem.Allocator) !Decoded {
     errdefer if (trunc_reason.len > 0) allocator.free(trunc_reason);
     if (truncated) {
         trunc_reason = if (hit_limit)
-            try std.fmt.allocPrint(allocator, "mostrate le prime {d} voci", .{max_entries})
+            try decoder.allocTr(allocator, .{ .it = "mostrate le prime {d} voci", .en = "showing the first {d} entries" }, .{max_entries})
         else
-            try allocator.dupe(u8, "archivio troncato");
-        const note = try makeRawRow(allocator, try allocator.dupe(u8, "… elenco troncato"), "", "");
+            try allocator.dupe(u8, decoder.tr(.{ .it = "archivio troncato", .en = "truncated archive" }));
+        const note = try makeRawRow(allocator, try allocator.dupe(u8, decoder.tr(.{ .it = "… elenco troncato", .en = "… list truncated" })), "", "");
         try rows.append(allocator, note);
     }
 
     {
         const label = if (truncated)
-            try std.fmt.allocPrint(allocator, "TOTALE (≥ {d} voci)", .{count})
+            try decoder.allocTr(allocator, .{ .it = "TOTALE (≥ {d} voci)", .en = "TOTAL (≥ {d} entries)" }, .{count})
         else
-            try std.fmt.allocPrint(allocator, "TOTALE ({d} voci)", .{count});
+            try decoder.allocTrN(allocator, count, .{ .it = "TOTALE ({d} voce)", .en = "TOTAL ({d} entry)" }, .{ .it = "TOTALE ({d} voci)", .en = "TOTAL ({d} entries)" }, .{count});
         errdefer allocator.free(label);
         const size_str = try formatSize(allocator, total_size);
         errdefer allocator.free(size_str);
@@ -324,21 +336,22 @@ fn listFromTar(src: *std.Io.Reader, allocator: std.mem.Allocator) !Decoded {
 
     var headers = try allocator.alloc([]const u8, 4);
     errdefer allocator.free(headers);
-    headers[0] = try allocator.dupe(u8, "Nome");
-    headers[1] = try allocator.dupe(u8, "Dimensione");
-    headers[2] = try allocator.dupe(u8, "Compressa");
-    headers[3] = try allocator.dupe(u8, "Tipo");
+    headers[0] = try allocator.dupe(u8, decoder.tr(.{ .it = "Nome", .en = "Name" }));
+    headers[1] = try allocator.dupe(u8, decoder.tr(.{ .it = "Dimensione", .en = "Size" }));
+    headers[2] = try allocator.dupe(u8, decoder.tr(.{ .it = "Compressa", .en = "Compressed" }));
+    headers[3] = try allocator.dupe(u8, decoder.tr(.{ .it = "Tipo", .en = "Type" }));
 
     return .{ .csv = .{
         .headers = headers,
         .rows = try rows.toOwnedSlice(allocator),
         .truncated = trunc_reason,
+        .summary_rows = if (truncated) 2 else 1,
     } };
 }
 
 fn kindLabel(k: std.tar.FileKind) []const u8 {
     return switch (k) {
-        .directory => "cartella",
+        .directory => decoder.tr(.{ .it = "cartella", .en = "folder" }),
         .sym_link => "link",
         .file => "file",
     };

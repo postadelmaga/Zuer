@@ -101,14 +101,14 @@ pub fn decode(bytes: []u8, delimiter: u8, allocator: std.mem.Allocator) Decoded 
     var i: usize = 0;
     while (i < bytes.len) {
         const cell = scanCell(bytes, &i, delimiter);
-        current_row.append(allocator, cell.text) catch return decoder.pluginError(allocator, "Out of memory", .{});
+        current_row.append(allocator, cell.text) catch return decoder.pluginError(allocator, .{ .it = "Out of memory", .en = "Out of memory" }, .{});
         switch (cell.term) {
             .delim => {}, // la riga continua
             .newline, .eof => {
-                const row = current_row.toOwnedSlice(allocator) catch return decoder.pluginError(allocator, "Out of memory", .{});
+                const row = current_row.toOwnedSlice(allocator) catch return decoder.pluginError(allocator, .{ .it = "Out of memory", .en = "Out of memory" }, .{});
                 rows.append(allocator, row) catch {
                     allocator.free(row);
-                    return decoder.pluginError(allocator, "Out of memory", .{});
+                    return decoder.pluginError(allocator, .{ .it = "Out of memory", .en = "Out of memory" }, .{});
                 };
             },
         }
@@ -117,16 +117,16 @@ pub fn decode(bytes: []u8, delimiter: u8, allocator: std.mem.Allocator) Decoded 
     // Il file finisce subito dopo un separatore ("…\n1,"): la riga è ancora aperta
     // e la sua ultima cella è vuota. Senza questo l'intera riga andava persa.
     if (current_row.items.len > 0) {
-        current_row.append(allocator, bytes[bytes.len..]) catch return decoder.pluginError(allocator, "Out of memory", .{});
-        const row = current_row.toOwnedSlice(allocator) catch return decoder.pluginError(allocator, "Out of memory", .{});
+        current_row.append(allocator, bytes[bytes.len..]) catch return decoder.pluginError(allocator, .{ .it = "Out of memory", .en = "Out of memory" }, .{});
+        const row = current_row.toOwnedSlice(allocator) catch return decoder.pluginError(allocator, .{ .it = "Out of memory", .en = "Out of memory" }, .{});
         rows.append(allocator, row) catch {
             allocator.free(row);
-            return decoder.pluginError(allocator, "Out of memory", .{});
+            return decoder.pluginError(allocator, .{ .it = "Out of memory", .en = "Out of memory" }, .{});
         };
     }
 
     if (rows.items.len == 0) {
-        const msg = allocator.dupe(u8, "Tabella CSV vuota.") catch "";
+        const msg = allocator.dupe(u8, decoder.tr(.{ .it = "Tabella CSV vuota.", .en = "Empty CSV table." })) catch "";
         return .{ .err = msg };
     }
 
@@ -134,7 +134,7 @@ pub fn decode(bytes: []u8, delimiter: u8, allocator: std.mem.Allocator) Decoded 
     const headers = rows.orderedRemove(0);
     const final_rows = rows.toOwnedSlice(allocator) catch {
         allocator.free(headers);
-        return decoder.pluginError(allocator, "Out of memory", .{});
+        return decoder.pluginError(allocator, .{ .it = "Out of memory", .en = "Out of memory" }, .{});
     };
 
     handed_over = true;

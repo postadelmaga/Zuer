@@ -120,7 +120,7 @@ pub fn decode(bytes: []const u8, allocator: std.mem.Allocator) Decoded {
 
     const sanitized = sanitizeToUtf8(bytes, allocator) catch {
         allocator.free(bytes);
-        return decoder.pluginError(allocator, "Markdown non in formato UTF-8 valido.", .{});
+        return decoder.pluginError(allocator, .{ .it = "Markdown non in formato UTF-8 valido.", .en = "Markdown is not valid UTF-8." }, .{});
     };
     allocator.free(bytes);
     return .{ .markdown = .{ .content = sanitized } };

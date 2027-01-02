@@ -9,6 +9,7 @@
 //! sorgente o copie nell'arena (entità, escape).
 
 const std = @import("std");
+const i18n = @import("i18n.zig");
 
 pub const Flags = packed struct(u4) {
     bold: bool = false,
@@ -339,7 +340,7 @@ fn parseBlocks(arena: std.mem.Allocator, lines: []const []const u8, depth: usize
         }
         if (isQuote(l)) {
             if (!nest_ok) {
-                doc.markTruncated("annidamento Markdown oltre il limite");
+                doc.markTruncated(i18n.tr().doc_md_nesting);
             } else {
                 var inner: std.ArrayList([]const u8) = .empty;
                 while (i < lines.len and !isBlank(lines[i])) : (i += 1) {
@@ -357,7 +358,7 @@ fn parseBlocks(arena: std.mem.Allocator, lines: []const []const u8, depth: usize
         if (listMarker(l)) |m0| {
             if (m0.indent <= 3) {
                 if (!nest_ok) {
-                    doc.markTruncated("annidamento Markdown oltre il limite");
+                    doc.markTruncated(i18n.tr().doc_md_nesting);
                 } else {
                     i = try parseList(arena, lines, i, m0, &blocks, depth, doc);
                     continue;
@@ -368,7 +369,7 @@ fn parseBlocks(arena: std.mem.Allocator, lines: []const []const u8, depth: usize
             if (try delimiterRow(arena, lines[i + 1])) |aligns| {
                 const head_cells = try tableCells(arena, l);
                 if (head_cells.len == aligns.len and aligns.len > max_table_cols) {
-                    doc.markTruncated("tabella Markdown oltre 256 colonne");
+                    doc.markTruncated(i18n.tr().doc_md_columns);
                 } else if (head_cells.len == aligns.len and aligns.len <= max_table_cols) {
                     const header = try arena.alloc([]const Span, aligns.len);
                     for (header, head_cells) |*h, c| h.* = try parseInline(arena, c);

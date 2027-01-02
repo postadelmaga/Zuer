@@ -14,6 +14,7 @@
 //!   su macOS 13+) lasciando `Zuer.app` intatta e rimandando ad «Apri la pagina».
 
 const std = @import("std");
+const i18n_core = @import("i18n_core");
 const builtin = @import("builtin");
 const diskcache = @import("diskcache.zig");
 const proc = @import("proc.zig");
@@ -314,7 +315,10 @@ pub fn downloadAndApply(
     stage_cb: ?StageCallback,
 ) ApplyResult {
     if (!elig.can_self_update or elig.install_root == null) {
-        return ApplyResult.fail("Aggiornamento automatico non disponibile per questa installazione.");
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Aggiornamento automatico non disponibile per questa installazione.",
+            .en = "Automatic update is not available for this installation.",
+        }));
     }
 
     // 1. Controllo iniziale istanza singola (prima ancora di scaricare).
@@ -323,24 +327,36 @@ pub fn downloadAndApply(
     // 2. Costruzione URL pacchetto da versione e nome file già verificati.
     var url_buf: [512]u8 = undefined;
     const url = info.packageUrl(updater.packageBaseUrl(), &url_buf) catch {
-        return ApplyResult.fail("Indirizzo del pacchetto non valido.");
+        return ApplyResult.fail(i18n_core.tr(.{ .it = "Indirizzo del pacchetto non valido.", .en = "Invalid package address." }));
     };
 
     const wdir = updater.updateWorkDir(gpa) orelse {
-        return ApplyResult.fail("Impossibile creare la cartella temporanea.");
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Impossibile creare la cartella temporanea.",
+            .en = "Cannot create the temporary folder.",
+        }));
     };
     defer gpa.free(wdir);
 
     const dest_z = std.fmt.allocPrintSentinel(gpa, "{s}{c}{s}", .{ wdir, std.fs.path.sep, info.file() }, 0) catch {
-        return ApplyResult.fail("Memoria insufficiente per il download.");
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Memoria insufficiente per il download.",
+            .en = "Not enough memory for the download.",
+        }));
     };
     defer gpa.free(dest_z);
 
     // 3. Download in streaming (annullabile, con avanzamento e tetto byte).
     updater_net.downloadFile(gpa, url, dest_z, info.size, 300_000, cancel, progress_bytes) catch |e| {
         if (e == error.Canceled or cancel.load(.acquire)) return .canceled;
-        if (e == error.OutputTooLarge) return ApplyResult.fail("Il pacchetto supera la dimensione attesa.");
-        return ApplyResult.fail("Download dell'aggiornamento non riuscito.");
+        if (e == error.OutputTooLarge) return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Il pacchetto supera la dimensione attesa.",
+            .en = "The package is larger than expected.",
+        }));
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Download dell'aggiornamento non riuscito.",
+            .en = "Could not download the update.",
+        }));
     };
     if (cancel.load(.acquire)) {
         diskcache.deletePath(dest_z);
@@ -355,7 +371,10 @@ pub fn downloadAndApply(
         return applyMacos(gpa, info, dest_z, elig.install_root.?, inst_lock, reopen_file, cancel, stage_ctx, stage_cb);
     } else {
         diskcache.deletePath(dest_z);
-        return ApplyResult.fail("Installazione automatica non supportata su questo sistema.");
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Installazione automatica non supportata su questo sistema.",
+            .en = "Automatic installation is not supported on this system.",
+        }));
     }
 }
 
@@ -424,9 +443,12 @@ fn applyWindows(
     // dimensione + SHA-256 su quell'handle aperto: elimina la finestra TOCTOU
     // tra la verifica dell'hash e CreateProcessW.
     var wpath: [520]u16 = undefined;
-    const wp = diskcache.toW(setup_path_z, &wpath) orelse return ApplyResult.fail("Percorso del setup non valido.");
+    const wp = diskcache.toW(setup_path_z, &wpath) orelse return ApplyResult.fail(i18n_core.tr(.{ .it = "Percorso del setup non valido.", .en = "Invalid installer path." }));
     const h = win.CreateFileW(wp, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
-    if (h == win.INVALID) return ApplyResult.fail("Impossibile aprire l'installer scaricato.");
+    if (h == win.INVALID) return ApplyResult.fail(i18n_core.tr(.{
+        .it = "Impossibile aprire l'installer scaricato.",
+        .en = "Cannot open the downloaded installer.",
+    }));
     var keep_handle = false;
     defer if (!keep_handle) {
         _ = win.CloseHandle(h);
@@ -436,7 +458,10 @@ fn applyWindows(
         _ = win.CloseHandle(h);
         keep_handle = true;
         diskcache.deletePath(setup_path_z);
-        return ApplyResult.fail("Verifica crittografica del pacchetto fallita.");
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Verifica crittografica del pacchetto fallita.",
+            .en = "The package failed its signature check.",
+        }));
     }
 
     // Ricontrollo istanza singola subito prima di avviare l'installer.
@@ -459,12 +484,18 @@ fn applyWindows(
     const pid = diskcache.processId();
     const cmd_utf8 = std.fmt.allocPrint(gpa, "\"{s}\" /S /UPDATE={d}", .{ setup_path_z, pid }) catch {
         inst_lock.downgradeToShared();
-        return ApplyResult.fail("Memoria insufficiente per avviare l'installer.");
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Memoria insufficiente per avviare l'installer.",
+            .en = "Not enough memory to start the installer.",
+        }));
     };
     defer gpa.free(cmd_utf8);
     const cmd_w = std.unicode.utf8ToUtf16LeAllocZ(gpa, cmd_utf8) catch {
         inst_lock.downgradeToShared();
-        return ApplyResult.fail("Conversione percorso installer fallita.");
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Conversione percorso installer fallita.",
+            .en = "Could not convert the installer path.",
+        }));
     };
     defer gpa.free(cmd_w);
 
@@ -472,7 +503,7 @@ fn applyWindows(
     var pi: win.PROCESS_INFORMATION = undefined;
     if (win.CreateProcessW(wp, cmd_w, null, null, 0, 0, null, null, &si, &pi) == 0) {
         inst_lock.downgradeToShared();
-        return ApplyResult.fail("Impossibile avviare l'installer.");
+        return ApplyResult.fail(i18n_core.tr(.{ .it = "Impossibile avviare l'installer.", .en = "Cannot start the installer." }));
     }
     _ = win.CloseHandle(pi.hProcess);
     _ = win.CloseHandle(pi.hThread);
@@ -539,27 +570,39 @@ fn applyMacos(
     if (comptime builtin.os.tag != .macos) unreachable;
 
     // 1. Verifica dimensione + SHA-256 del tarball scaricato.
-    const h = diskcache.openRead(tar_path_z) orelse return ApplyResult.fail("Impossibile aprire il pacchetto scaricato.");
+    const h = diskcache.openRead(tar_path_z) orelse return ApplyResult.fail(i18n_core.tr(.{
+        .it = "Impossibile aprire il pacchetto scaricato.",
+        .en = "Cannot open the downloaded package.",
+    }));
     const ok_hash = updater.verifyOpenHandle(h, info.size, info.sha256);
     diskcache.closeH(h);
     if (!ok_hash) {
         diskcache.deletePath(tar_path_z);
-        return ApplyResult.fail("Verifica crittografica del pacchetto fallita.");
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Verifica crittografica del pacchetto fallita.",
+            .en = "The package failed its signature check.",
+        }));
     }
 
-    const parent_dir = std.fs.path.dirname(cur_bundle) orelse return ApplyResult.fail("Percorso del bundle non valido.");
+    const parent_dir = std.fs.path.dirname(cur_bundle) orelse return ApplyResult.fail(i18n_core.tr(.{ .it = "Percorso del bundle non valido.", .en = "Invalid bundle path." }));
     const pid = diskcache.processId();
 
     // 2. Cartella di staging sullo stesso volume (accanto a Zuer.app).
     const staging_z = std.fmt.allocPrintSentinel(gpa, "{s}/.Zuer.app.staging.{d}", .{ parent_dir, pid }, 0) catch {
-        return ApplyResult.fail("Memoria insufficiente per l'estrazione.");
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Memoria insufficiente per l'estrazione.",
+            .en = "Not enough memory for the extraction.",
+        }));
     };
     defer gpa.free(staging_z);
 
     if (posix.mkdir(staging_z.ptr, 0o700) != 0) {
         const e = std.posix.errno(-1);
         _ = e;
-        return ApplyResult.fail("Permesso negato nella cartella dell'app (Gestione app macOS).");
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Permesso negato nella cartella dell'app (Gestione app macOS).",
+            .en = "Permission denied in the app folder (macOS App Management).",
+        }));
     }
     var cleanup_staging = true;
     defer if (cleanup_staging) removeTreeMacos(gpa, staging_z);
@@ -569,20 +612,29 @@ fn applyMacos(
     if (proc.runCaptureCancel(gpa, &tar_argv, 120_000, cancel)) |r0| {
         var r = r0;
         defer r.deinit(gpa);
-        if (r.exit_code != 0) return ApplyResult.fail("Estrazione del pacchetto macOS non riuscita.");
+        if (r.exit_code != 0) return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Estrazione del pacchetto macOS non riuscita.",
+            .en = "Could not extract the macOS package.",
+        }));
     } else |e| {
         if (e == error.Canceled) return .canceled;
-        return ApplyResult.fail("Estrazione del pacchetto macOS non riuscita.");
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Estrazione del pacchetto macOS non riuscita.",
+            .en = "Could not extract the macOS package.",
+        }));
     }
 
     const staged_app_z = std.fmt.allocPrintSentinel(gpa, "{s}/Zuer.app", .{staging_z}, 0) catch {
-        return ApplyResult.fail("Memoria insufficiente.");
+        return ApplyResult.fail(i18n_core.tr(.{ .it = "Memoria insufficiente.", .en = "Not enough memory." }));
     };
     defer gpa.free(staged_app_z);
 
     // 4. Verifica del bundle estratto: codesign, Bundle ID, versione e architettura.
     if (!verifyMacosBundle(gpa, staged_app_z, info.version())) {
-        return ApplyResult.fail("Verifica del nuovo bundle macOS non superata.");
+        return ApplyResult.fail(i18n_core.tr(.{
+            .it = "Verifica del nuovo bundle macOS non superata.",
+            .en = "The new macOS bundle failed its check.",
+        }));
     }
 
     // 5. Ricontrollo istanza singola subito prima dello scambio.
@@ -594,7 +646,7 @@ fn applyMacos(
 
     const cur_z = gpa.dupeSentinel(u8, cur_bundle, 0) catch {
         inst_lock.downgradeToShared();
-        return ApplyResult.fail("Memoria insufficiente.");
+        return ApplyResult.fail(i18n_core.tr(.{ .it = "Memoria insufficiente.", .en = "Not enough memory." }));
     };
     defer gpa.free(cur_z);
 
@@ -617,12 +669,18 @@ fn applyMacos(
         // EPERM (1) o EACCES (13): permesso negato dal sistema (TCC / permessi cartella).
         if (err_no == 1 or err_no == 13) {
             inst_lock.downgradeToShared();
-            return ApplyResult.fail("Permesso negato da macOS (Gestione app): aggiorna dalla pagina.");
+            return ApplyResult.fail(i18n_core.tr(.{
+                .it = "Permesso negato da macOS (Gestione app): aggiorna dalla pagina.",
+                .en = "Permission denied by macOS (App Management): update from the page.",
+            }));
         }
         // Ripiego su FS senza RENAME_SWAP (ENOTSUP=45, EINVAL=22, ecc.): due rename con rollback.
         const backup_z = std.fmt.allocPrintSentinel(gpa, "{s}/.Zuer.app.backup.{d}", .{ parent_dir, pid }, 0) catch {
             inst_lock.downgradeToShared();
-            return ApplyResult.fail("Memoria insufficiente per lo scambio.");
+            return ApplyResult.fail(i18n_core.tr(.{
+                .it = "Memoria insufficiente per lo scambio.",
+                .en = "Not enough memory for the swap.",
+            }));
         };
         defer gpa.free(backup_z);
         updater.twoStepSwapPosix(cur_z, staged_app_z, backup_z) catch |e| {
@@ -630,9 +688,15 @@ fn applyMacos(
             if (e == error.RollbackFailed) {
                 // Zuer.app manca: non si cancella nulla e si dice dove sono le copie.
                 cleanup_staging = false;
-                return ApplyResult.fail("Zuer.app è rimasta con un altro nome: rinomina .Zuer.app.backup in Zuer.app.");
+                return ApplyResult.fail(i18n_core.tr(.{
+                    .it = "Zuer.app è rimasta con un altro nome: rinomina .Zuer.app.backup in Zuer.app.",
+                    .en = "Zuer.app was left under another name: rename .Zuer.app.backup to Zuer.app.",
+                }));
             }
-            return ApplyResult.fail("Sostituzione del bundle non riuscita: versione precedente intatta.");
+            return ApplyResult.fail(i18n_core.tr(.{
+                .it = "Sostituzione del bundle non riuscita: versione precedente intatta.",
+                .en = "Could not replace the bundle: the previous version is intact.",
+            }));
         };
     }
 

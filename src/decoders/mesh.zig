@@ -238,7 +238,10 @@ fn decodeStl(bytes: []const u8, filename: []const u8, allocator: std.mem.Allocat
         if (vertices.items.len == 0) {
             vertices.deinit(allocator);
             faces.deinit(allocator);
-            const msg = allocator.dupe(u8, "STL non valido: nessun triangolo trovato.") catch "";
+            const msg = allocator.dupe(u8, decoder.tr(.{
+                .it = "STL non valido: nessun triangolo trovato.",
+                .en = "Invalid STL: no triangles found.",
+            })) catch "";
             return .{ .err = msg };
         }
     }
@@ -366,7 +369,10 @@ const max_ply_props: usize = 1024;
 fn decodePly(bytes: []const u8, filename: []const u8, allocator: std.mem.Allocator) Decoded {
     defer allocator.free(bytes);
     return decodePlyInner(bytes, filename, allocator) catch |err| switch (err) {
-        error.OutOfMemory => decoder.pluginError(allocator, "Memoria esaurita durante la lettura del PLY.", .{}),
+        error.OutOfMemory => decoder.pluginError(allocator, .{
+            .it = "Memoria esaurita durante la lettura del PLY.",
+            .en = "Out of memory while reading the PLY.",
+        }, .{}),
     };
 }
 
@@ -389,7 +395,10 @@ fn decodePlyInner(bytes: []const u8, filename: []const u8, allocator: std.mem.Al
         if (first_line) {
             first_line = false;
             if (!std.mem.eql(u8, line, "ply")) {
-                return decoder.pluginError(allocator, "PLY non valido: header 'ply' assente.", .{});
+                return decoder.pluginError(allocator, .{
+                    .it = "PLY non valido: header 'ply' assente.",
+                    .en = "Invalid PLY: missing 'ply' header.",
+                }, .{});
             }
             continue;
         }
@@ -403,13 +412,25 @@ fn decodePlyInner(bytes: []const u8, filename: []const u8, allocator: std.mem.Al
         if (std.mem.eql(u8, kw, "comment") or std.mem.eql(u8, kw, "obj_info")) {
             continue;
         } else if (std.mem.eql(u8, kw, "format")) {
-            const f = tok.next() orelse return decoder.pluginError(allocator, "PLY non valido: formato mancante.", .{});
-            if (std.mem.eql(u8, f, "ascii")) fmt_opt = .ascii else if (std.mem.eql(u8, f, "binary_little_endian")) fmt_opt = .binary_le else if (std.mem.eql(u8, f, "binary_big_endian")) fmt_opt = .binary_be else return decoder.pluginError(allocator, "PLY non valido: formato sconosciuto.", .{});
+            const f = tok.next() orelse return decoder.pluginError(allocator, .{ .it = "PLY non valido: formato mancante.", .en = "Invalid PLY: missing format." }, .{});
+            if (std.mem.eql(u8, f, "ascii")) fmt_opt = .ascii else if (std.mem.eql(u8, f, "binary_little_endian")) fmt_opt = .binary_le else if (std.mem.eql(u8, f, "binary_big_endian")) fmt_opt = .binary_be else return decoder.pluginError(allocator, .{ .it = "PLY non valido: formato sconosciuto.", .en = "Invalid PLY: unknown format." }, .{});
         } else if (std.mem.eql(u8, kw, "element")) {
-            if (elem_len >= elements.len) return decoder.pluginError(allocator, "PLY non supportato: troppi elementi.", .{});
-            const ename = tok.next() orelse return decoder.pluginError(allocator, "PLY non valido: nome elemento assente.", .{});
-            const cstr = tok.next() orelse return decoder.pluginError(allocator, "PLY non valido: conteggio elemento assente.", .{});
-            const cnt = std.fmt.parseInt(usize, cstr, 10) catch return decoder.pluginError(allocator, "PLY non valido: conteggio elemento errato.", .{});
+            if (elem_len >= elements.len) return decoder.pluginError(allocator, .{
+                .it = "PLY non supportato: troppi elementi.",
+                .en = "Unsupported PLY: too many elements.",
+            }, .{});
+            const ename = tok.next() orelse return decoder.pluginError(allocator, .{
+                .it = "PLY non valido: nome elemento assente.",
+                .en = "Invalid PLY: missing element name.",
+            }, .{});
+            const cstr = tok.next() orelse return decoder.pluginError(allocator, .{
+                .it = "PLY non valido: conteggio elemento assente.",
+                .en = "Invalid PLY: missing element count.",
+            }, .{});
+            const cnt = std.fmt.parseInt(usize, cstr, 10) catch return decoder.pluginError(allocator, .{
+                .it = "PLY non valido: conteggio elemento errato.",
+                .en = "Invalid PLY: wrong element count.",
+            }, .{});
             const kind: PlyElementKind = if (std.mem.eql(u8, ename, "vertex"))
                 .vertex
             else if (std.mem.eql(u8, ename, "face"))
@@ -417,33 +438,63 @@ fn decodePlyInner(bytes: []const u8, filename: []const u8, allocator: std.mem.Al
             else
                 .other;
             if ((kind == .vertex and cnt > max_ply_vertices) or (kind == .face and cnt > max_ply_faces)) {
-                return decoder.pluginError(allocator, "PLY troppo grande.", .{});
+                return decoder.pluginError(allocator, .{ .it = "PLY troppo grande.", .en = "PLY too large." }, .{});
             }
             elements[elem_len] = .{ .kind = kind, .count = cnt };
             elem_len += 1;
         } else if (std.mem.eql(u8, kw, "property")) {
-            if (elem_len == 0) return decoder.pluginError(allocator, "PLY non valido: proprietà fuori da un elemento.", .{});
+            if (elem_len == 0) return decoder.pluginError(allocator, .{
+                .it = "PLY non valido: proprietà fuori da un elemento.",
+                .en = "Invalid PLY: property outside an element.",
+            }, .{});
             const el = &elements[elem_len - 1];
             if (el.props.items.len >= max_ply_props) {
-                return decoder.pluginError(allocator, "PLY non supportato: troppe proprietà in un elemento.", .{});
+                return decoder.pluginError(allocator, .{
+                    .it = "PLY non supportato: troppe proprietà in un elemento.",
+                    .en = "Unsupported PLY: too many properties in an element.",
+                }, .{});
             }
-            const t1 = tok.next() orelse return decoder.pluginError(allocator, "PLY non valido: tipo proprietà mancante.", .{});
+            const t1 = tok.next() orelse return decoder.pluginError(allocator, .{
+                .it = "PLY non valido: tipo proprietà mancante.",
+                .en = "Invalid PLY: missing property type.",
+            }, .{});
             if (std.mem.eql(u8, t1, "list")) {
-                const ct_s = tok.next() orelse return decoder.pluginError(allocator, "PLY non valido: tipo conteggio lista mancante.", .{});
-                const it_s = tok.next() orelse return decoder.pluginError(allocator, "PLY non valido: tipo elemento lista mancante.", .{});
-                const ct = PlyScalar.parse(ct_s) orelse return decoder.pluginError(allocator, "PLY non valido: tipo scalare lista sconosciuto.", .{});
-                const it = PlyScalar.parse(it_s) orelse return decoder.pluginError(allocator, "PLY non valido: tipo elemento lista sconosciuto.", .{});
+                const ct_s = tok.next() orelse return decoder.pluginError(allocator, .{
+                    .it = "PLY non valido: tipo conteggio lista mancante.",
+                    .en = "Invalid PLY: missing list count type.",
+                }, .{});
+                const it_s = tok.next() orelse return decoder.pluginError(allocator, .{
+                    .it = "PLY non valido: tipo elemento lista mancante.",
+                    .en = "Invalid PLY: missing list item type.",
+                }, .{});
+                const ct = PlyScalar.parse(ct_s) orelse return decoder.pluginError(allocator, .{
+                    .it = "PLY non valido: tipo scalare lista sconosciuto.",
+                    .en = "Invalid PLY: unknown list count type.",
+                }, .{});
+                const it = PlyScalar.parse(it_s) orelse return decoder.pluginError(allocator, .{
+                    .it = "PLY non valido: tipo elemento lista sconosciuto.",
+                    .en = "Invalid PLY: unknown list item type.",
+                }, .{});
                 const pname = tok.next() orelse "";
                 try el.props.append(allocator, .{ .list = .{ .count_ty = ct, .item_ty = it, .name = pname } });
             } else {
-                const ty = PlyScalar.parse(t1) orelse return decoder.pluginError(allocator, "PLY non valido: tipo proprietà sconosciuto.", .{});
+                const ty = PlyScalar.parse(t1) orelse return decoder.pluginError(allocator, .{
+                    .it = "PLY non valido: tipo proprietà sconosciuto.",
+                    .en = "Invalid PLY: unknown property type.",
+                }, .{});
                 const pname = tok.next() orelse "";
                 try el.props.append(allocator, .{ .scalar = .{ .ty = ty, .name = pname } });
             }
         }
     }
-    const fmt = fmt_opt orelse return decoder.pluginError(allocator, "PLY non valido: formato mancante o sconosciuto.", .{});
-    if (!found_end) return decoder.pluginError(allocator, "PLY non valido: 'end_header' assente.", .{});
+    const fmt = fmt_opt orelse return decoder.pluginError(allocator, .{
+        .it = "PLY non valido: formato mancante o sconosciuto.",
+        .en = "Invalid PLY: missing or unknown format.",
+    }, .{});
+    if (!found_end) return decoder.pluginError(allocator, .{
+        .it = "PLY non valido: 'end_header' assente.",
+        .en = "Invalid PLY: missing 'end_header'.",
+    }, .{});
 
     var vertices: std.ArrayList([3]f32) = .empty;
     errdefer vertices.deinit(allocator);
@@ -584,7 +635,10 @@ fn decodePlyInner(bytes: []const u8, filename: []const u8, allocator: std.mem.Al
                     if (has_list or stride == 0 or x_off == null or y_off == null or z_off == null) {
                         vertices.deinit(allocator);
                         faces.deinit(allocator);
-                        return decoder.pluginError(allocator, "PLY binario: layout vertici non supportato.", .{});
+                        return decoder.pluginError(allocator, .{
+                            .it = "PLY binario: layout vertici non supportato.",
+                            .en = "Binary PLY: unsupported vertex layout.",
+                        }, .{});
                     }
                     const avail_verts = (body.len - off) / stride;
                     const n_verts = @min(el.count, avail_verts);
@@ -716,7 +770,10 @@ fn decodePlyInner(bytes: []const u8, filename: []const u8, allocator: std.mem.Al
     if (vertices.items.len == 0) {
         vertices.deinit(allocator);
         faces.deinit(allocator);
-        return decoder.pluginError(allocator, "PLY non valido: nessun vertice trovato.", .{});
+        return decoder.pluginError(allocator, .{
+            .it = "PLY non valido: nessun vertice trovato.",
+            .en = "Invalid PLY: no vertices found.",
+        }, .{});
     }
 
     const name = try allocator.dupe(u8, filename);

@@ -7,6 +7,7 @@
 //! (`prefetchWorker`). Estratto da gui.zig: stesse funzioni, stesso comportamento.
 
 const std = @import("std");
+const i18n = @import("i18n.zig");
 const zicro = @import("zicro");
 const decoder_mod = @import("decoder.zig");
 const scheduler = @import("scheduler.zig");
@@ -316,14 +317,12 @@ fn showApplyFailure(state: *GuiAppState, err: anyerror, path: []const u8, gen: ?
         }
     }
     const msg = switch (err) {
-        error.RendererInit, error.VulkanDeviceLost => std.fmt.allocPrint(
-            state.gpa,
-            "Modello 3D non visualizzabile: renderer GPU (Vulkan) non disponibile.\nMotivo: {s}",
-            .{if (state.renderer_error) |e| @errorName(e) else "sconosciuto"},
-        ),
-        error.EmptyMesh => state.gpa.dupe(u8, "Modello 3D senza geometria da mostrare: il file non contiene facce."),
-        error.StageFailed => state.gpa.dupe(u8, "Modello 3D non visualizzabile: il file non contiene vertici, oppure è troppo grande per la memoria disponibile."),
-        else => std.fmt.allocPrint(state.gpa, "Impossibile mostrare il file.\nMotivo: {s}", .{@errorName(err)}),
+        error.RendererInit, error.VulkanDeviceLost => i18n.allocPrint(state.gpa, .doc_3d_no_gpu, .{
+            .err = if (state.renderer_error) |e| @errorName(e) else i18n.tr().doc_unknown_reason,
+        }),
+        error.EmptyMesh => state.gpa.dupe(u8, i18n.tr().doc_3d_no_faces),
+        error.StageFailed => state.gpa.dupe(u8, i18n.tr().doc_3d_no_vertices),
+        else => i18n.allocPrint(state.gpa, .doc_show_error, .{ .err = @errorName(err) }),
     } catch return;
     applyMessage(state, msg, path, gen) catch {};
 }
@@ -1933,7 +1932,7 @@ pub fn decodeInitial(state: *GuiAppState, path: []const u8, gen: u32) void {
     }
     if (d == .err) {
         std.debug.print("[gui] caricamento fallito: {s}: {s}\n", .{ path, d.err });
-        const msg: []const u8 = std.fmt.allocPrint(state.gpa, "Errore nel caricamento del file:\n{s}", .{d.err}) catch "";
+        const msg: []const u8 = i18n.allocPrint(state.gpa, .doc_load_error, .{ .err = d.err }) catch "";
         d.deinit(state.gpa);
         awaitWindow(state, &.{ .text = "" }, ""); // il messaggio è un documento di testo
         applyMessage(state, msg, path, gen) catch {};
@@ -2020,7 +2019,7 @@ pub fn loadWorker(state: *GuiAppState) void {
 
         if (d == .err) {
             std.debug.print("[gui] caricamento fallito: {s}: {s}\n", .{ path, d.err });
-            const msg: []const u8 = std.fmt.allocPrint(gpa, "Errore nel caricamento del file:\n{s}", .{d.err}) catch "";
+            const msg: []const u8 = i18n.allocPrint(gpa, .doc_load_error, .{ .err = d.err }) catch "";
             d.deinit(gpa);
             applyMessage(state, msg, path, gen) catch {};
         } else {

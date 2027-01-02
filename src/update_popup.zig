@@ -12,6 +12,7 @@
 //!   entrambi annullabili e con zero risvegli a riposo.
 
 const std = @import("std");
+const i18n = @import("i18n.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const zicro = @import("zicro");
@@ -438,7 +439,7 @@ pub fn startApply(state: *GuiAppState) void {
                     },
                     .blocked_instances => {
                         u.phase = .blocked_instances;
-                        u.setErr("Chiudi le altre finestre di Zuer");
+                        u.setErr(i18n.tr().upd_close_others);
                         if (comptime build_options.update_test_hooks) {
                             std.debug.print("[update-test] result=blocked_instances\n", .{});
                         }
@@ -474,7 +475,7 @@ pub fn startApply(state: *GuiAppState) void {
         if (reopen_copy) |p| state.gpa.free(p);
         state.shared.mutex.lockUncancelable(state.io);
         state.shared.update.phase = .failed;
-        state.shared.update.setErr("Impossibile avviare il download dell'aggiornamento.");
+        state.shared.update.setErr(i18n.tr().upd_start_failed);
         state.shared.file_changed = true;
         state.shared.mutex.unlock(state.io);
         state.render_wake.notify();
@@ -615,32 +616,32 @@ pub fn drawCard(state: *GuiAppState, buf: []u8, W: u32, H: u32, raster: *glyph.R
     switch (u.phase) {
         .available => {
             if (u.can_self_update) {
-                defs[n_defs] = .{ .id = .primary_update, .label = "Aggiorna e riavvia", .primary = true };
+                defs[n_defs] = .{ .id = .primary_update, .label = i18n.tr().upd_btn_update, .primary = true };
                 n_defs += 1;
             } else {
-                defs[n_defs] = .{ .id = .open_page, .label = "Apri la pagina", .primary = true };
+                defs[n_defs] = .{ .id = .open_page, .label = i18n.tr().upd_btn_page, .primary = true };
                 n_defs += 1;
             }
-            defs[n_defs] = .{ .id = .release_notes, .label = "Novità", .primary = false };
+            defs[n_defs] = .{ .id = .release_notes, .label = i18n.tr().upd_btn_notes, .primary = false };
             n_defs += 1;
-            defs[n_defs] = .{ .id = .skip_version, .label = "Salta questa versione", .primary = false };
+            defs[n_defs] = .{ .id = .skip_version, .label = i18n.tr().upd_btn_skip, .primary = false };
             n_defs += 1;
         },
         .downloading => {
-            defs[n_defs] = .{ .id = .cancel_download, .label = "Annulla", .primary = false };
+            defs[n_defs] = .{ .id = .cancel_download, .label = i18n.tr().upd_btn_cancel, .primary = false };
             n_defs += 1;
         },
         .blocked_instances => {
-            defs[n_defs] = .{ .id = .retry_apply, .label = "Riprova", .primary = true };
+            defs[n_defs] = .{ .id = .retry_apply, .label = i18n.tr().upd_btn_retry, .primary = true };
             n_defs += 1;
-            defs[n_defs] = .{ .id = .open_page, .label = "Apri la pagina", .primary = false };
+            defs[n_defs] = .{ .id = .open_page, .label = i18n.tr().upd_btn_page, .primary = false };
             n_defs += 1;
         },
         .failed => {
-            defs[n_defs] = .{ .id = .open_page, .label = "Apri la pagina", .primary = true };
+            defs[n_defs] = .{ .id = .open_page, .label = i18n.tr().upd_btn_page, .primary = true };
             n_defs += 1;
             if (u.can_self_update) {
-                defs[n_defs] = .{ .id = .retry_apply, .label = "Riprova", .primary = false };
+                defs[n_defs] = .{ .id = .retry_apply, .label = i18n.tr().upd_btn_retry, .primary = false };
                 n_defs += 1;
             }
         },
@@ -677,21 +678,21 @@ pub fn drawCard(state: *GuiAppState, buf: []u8, W: u32, H: u32, raster: *glyph.R
     var y = py + pad;
 
     const title = switch (u.phase) {
-        .downloading, .verifying, .applying, .restarting => "Aggiornamento di Zuer",
-        .blocked_instances => "Aggiornamento in attesa",
-        .failed => "Aggiornamento non riuscito",
-        else => "Aggiornamento disponibile",
+        .downloading, .verifying, .applying, .restarting => i18n.tr().upd_title,
+        .blocked_instances => i18n.tr().upd_title_waiting,
+        .failed => i18n.tr().upd_title_failed,
+        else => i18n.tr().upd_title_available,
     };
     _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, title, th.fg, inner_w);
     y += line_h + @divTrunc(line_h, 2);
 
     const label_w = 18 * adv;
-    _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, "Versione attuale", th.accent_rgb, label_w - adv);
+    _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, i18n.tr().upd_current_version, th.accent_rgb, label_w - adv);
     _ = overlay_ui.drawMonoText(buf, W, H, raster, x + label_w, y + raster.ascent, build_options.version, th.value_fg, inner_w - label_w);
     y += line_h;
 
     const new_ver = if (u.info) |info| info.version() else "-";
-    _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, "Nuova versione", th.accent_rgb, label_w - adv);
+    _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, i18n.tr().upd_new_version, th.accent_rgb, label_w - adv);
     _ = overlay_ui.drawMonoText(buf, W, H, raster, x + label_w, y + raster.ascent, new_ver, th.value_fg, inner_w - label_w);
     y += line_h + 8;
 
@@ -704,11 +705,11 @@ pub fn drawCard(state: *GuiAppState, buf: []u8, W: u32, H: u32, raster: *glyph.R
             var sb2: [32]u8 = undefined;
             var line_buf: [96]u8 = undefined;
             const pct: u32 = if (total > 0) @intCast(@min(@as(u64, 100), (done * 100) / total)) else 0;
-            const txt = std.fmt.bufPrint(&line_buf, "Scaricamento… {s} / {s} ({d}%)", .{
-                info_fmt.humanSize(&sb1, done),
-                info_fmt.humanSize(&sb2, total),
-                pct,
-            }) catch "Scaricamento…";
+            const txt = i18n.bufPrint(&line_buf, .upd_downloading, .{
+                .done = info_fmt.humanSize(&sb1, done),
+                .total = info_fmt.humanSize(&sb2, total),
+                .pct = pct,
+            }) catch i18n.tr().upd_downloading_short;
             _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, txt, th.dim, inner_w);
             y += line_h + 4;
             const bar_h: i32 = 6;
@@ -720,23 +721,23 @@ pub fn drawCard(state: *GuiAppState, buf: []u8, W: u32, H: u32, raster: *glyph.R
             y += bar_h + 12;
         },
         .verifying => {
-            _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, "Verifica integrità del pacchetto…", th.dim, inner_w);
+            _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, i18n.tr().upd_verifying, th.dim, inner_w);
             y += line_h + 8;
         },
         .applying => {
-            _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, "Installazione in corso…", th.dim, inner_w);
+            _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, i18n.tr().upd_installing, th.dim, inner_w);
             y += line_h + 8;
         },
         .restarting => {
-            _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, "Riavvio di Zuer…", th.dim, inner_w);
+            _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, i18n.tr().upd_restarting, th.dim, inner_w);
             y += line_h + 8;
         },
         .blocked_instances => {
-            _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, "Chiudi le altre finestre di Zuer", th.warn, inner_w);
+            _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, i18n.tr().upd_close_others, th.warn, inner_w);
             y += line_h + 10;
         },
         .failed => {
-            const msg = if (u.err_len > 0) u.errMsg() else "Impossibile completare l'aggiornamento.";
+            const msg = if (u.err_len > 0) u.errMsg() else i18n.tr().upd_failed_generic;
             _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + raster.ascent, msg, th.warn, inner_w);
             y += line_h + 10;
         },
@@ -768,6 +769,6 @@ pub fn drawCard(state: *GuiAppState, buf: []u8, W: u32, H: u32, raster: *glyph.R
     }
 
     const hint_y = py + ph - pad - line_h + 2;
-    const hint = if (u.canCloseCard()) "Esc  chiudi" else "Attendere…";
+    const hint = if (u.canCloseCard()) i18n.tr().upd_hint_close else i18n.tr().upd_hint_wait;
     _ = overlay_ui.drawMonoText(buf, W, H, raster, x, hint_y + raster.ascent, hint, th.faint, inner_w);
 }

@@ -4,6 +4,7 @@
 //! Estratto da gui.zig: stesse funzioni, stesso comportamento.
 
 const std = @import("std");
+const i18n = @import("i18n.zig");
 const aspect_fit = @import("aspect_fit.zig");
 const builtin = @import("builtin");
 // CPU frame compositor: qui servono la geometria del blit testo (hit-test) e cpLen.
@@ -350,14 +351,9 @@ pub fn clampImagePan(pan_x: *f32, pan_y: *f32, zoom: f32, W: u32, H: u32, sw: u3
 /// Scroll verticale fluido (rotella/tasti): accumula `delta` px nel buffer di
 /// smoothing low-pass della primitiva, che il worker applica in `tick` (stesso feel
 /// egui della rotella). Il clamp ai limiti del contenuto avviene nel `tick`.
-/// Una cella-nome è una voce apribile se non è una cartella (`/` finale) né una
-/// delle righe speciali di riepilogo generate dai decoder archivio.
+/// Una cella-nome è una voce apribile se non è una cartella (`/` finale).
 fn isOpenableEntryName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    if (name[name.len - 1] == '/') return false; // cartella
-    if (std.mem.startsWith(u8, name, "TOTALE")) return false;
-    if (std.mem.startsWith(u8, name, "…")) return false; // "… altre N voci" / "… elenco troncato"
-    return true;
+    return name.len > 0 and name[name.len - 1] != '/';
 }
 
 /// Tasti per la navigazione dentro un archivio. Nel listato (path base, tabella):
@@ -418,9 +414,11 @@ fn handleArchiveKey(app_state: *GuiAppState, win: *zrame.Window, key: u32) bool 
         app_state.shared.mutex.unlock(app_state.io);
         return false;
     }
-    const rows = app_state.shared.decoded.csv.rows;
+    // Le righe di riepilogo in coda (totale, elenco troncato) non sono voci.
+    const listing = app_state.shared.decoded.csv;
+    const rows = listing.rows[0..listing.rows.len -| listing.summary_rows];
 
-    // Ultimo indice apribile: esclude le righe di riepilogo in coda.
+    // Ultimo indice apribile.
     var last_openable: i32 = -1;
     var i: usize = rows.len;
     while (i > 0) {
@@ -432,7 +430,7 @@ fn handleArchiveKey(app_state: *GuiAppState, win: *zrame.Window, key: u32) bool 
     }
 
     if (key == KEY_UP or key == KEY_DOWN) {
-        // Nessuna voce apribile (es. archivio vuoto: solo la riga TOTALE): niente
+        // Nessuna voce apribile (es. archivio vuoto: solo il riepilogo): niente
         // selezione da spostare.
         if (last_openable < 0) {
             app_state.shared.mutex.unlock(app_state.io);
@@ -1273,7 +1271,7 @@ fn copyContent(app_state: *GuiAppState) void {
     clipboard.copyAsync(t);
     app_state.gpa.free(t);
     app_state.shared.mutex.lockUncancelable(app_state.io);
-    gui_state_mod.setStatusMsgLocked(app_state, "Copiato", false, 1.8);
+    gui_state_mod.setStatusMsgLocked(app_state, i18n.tr().msg_copied, false, 1.8);
     app_state.shared.mutex.unlock(app_state.io);
 }
 
@@ -1974,7 +1972,7 @@ fn startCopyImage(state: *GuiAppState) void {
             state.shared.mutex.unlock(state.io);
             return;
         };
-        gui_state_mod.setStatusMsgLocked(state, "Attesa immagine completa…", false, 3.0);
+        gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_waiting_full_image, false, 3.0);
         state.shared.mutex.unlock(state.io);
         clipboard.beginCopy();
         const t = std.Thread.spawn(.{}, copyCoarseImageWorker, .{ state, path, rot }) catch {
@@ -1995,12 +1993,12 @@ fn startCopyImage(state: *GuiAppState) void {
     // dal file sorgente, entro il tetto di 64 megapixel (#73).
     if (!is_pdf and !sh.anim_active and sh.source == .file and (orig_w > w or orig_h > h)) {
         const orig_px = std.math.mul(usize, orig_w, orig_h) catch {
-            gui_state_mod.setStatusMsgLocked(state, "Immagine troppo grande per gli appunti (max 64 MP)", true, 3.5);
+            gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_image_too_large_copy, true, 3.5);
             state.shared.mutex.unlock(state.io);
             return;
         };
         if (orig_px > png_encode.max_copy_pixels) {
-            gui_state_mod.setStatusMsgLocked(state, "Immagine troppo grande per gli appunti (max 64 MP)", true, 3.5);
+            gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_image_too_large_copy, true, 3.5);
             state.shared.mutex.unlock(state.io);
             return;
         }
@@ -2009,7 +2007,7 @@ fn startCopyImage(state: *GuiAppState) void {
             return;
         };
         const max_dim: u32 = @intCast(@max(orig_w, orig_h));
-        gui_state_mod.setStatusMsgLocked(state, "Copia a piena risoluzione…", false, 3.0);
+        gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_copying_full_res, false, 3.0);
         state.shared.mutex.unlock(state.io);
         clipboard.beginCopy();
         const t = std.Thread.spawn(.{}, copyFullResImageWorker, .{ state, path, rot, max_dim }) catch {
@@ -2021,7 +2019,7 @@ fn startCopyImage(state: *GuiAppState) void {
         return;
     }
     const pixels = std.math.mul(usize, w, h) catch {
-        gui_state_mod.setStatusMsgLocked(state, "Immagine troppo grande per gli appunti (max 64 MP)", true, 3.5);
+        gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_image_too_large_copy, true, 3.5);
         state.shared.mutex.unlock(state.io);
         return;
     };
@@ -2030,12 +2028,12 @@ fn startCopyImage(state: *GuiAppState) void {
         return;
     }
     if (pixels > png_encode.max_copy_pixels) {
-        gui_state_mod.setStatusMsgLocked(state, "Immagine troppo grande per gli appunti (max 64 MP)", true, 3.5);
+        gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_image_too_large_copy, true, 3.5);
         state.shared.mutex.unlock(state.io);
         return;
     }
     const snap = state.gpa.dupe(u8, sh.static_rgba[0 .. pixels * 4]) catch {
-        gui_state_mod.setStatusMsgLocked(state, "Memoria insufficiente per copiare l'immagine", true, 3.5);
+        gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_copy_no_memory, true, 3.5);
         state.shared.mutex.unlock(state.io);
         return;
     };
@@ -2054,10 +2052,10 @@ fn finishImageCopyMsg(state: *GuiAppState, outcome: clipboard.ImageCopyOutcome) 
     state.shared.mutex.lockUncancelable(state.io);
     defer state.shared.mutex.unlock(state.io);
     switch (outcome) {
-        .ok => gui_state_mod.setStatusMsgLocked(state, "Copiato", false, 2.0),
-        .missing_wl_copy => gui_state_mod.setStatusMsgLocked(state, "wl-copy non trovato: installa wl-clipboard", true, 4.0),
-        .missing_xclip => gui_state_mod.setStatusMsgLocked(state, "xclip non trovato: impossibile copiare l'immagine", true, 4.0),
-        .failed => gui_state_mod.setStatusMsgLocked(state, "Copia immagine fallita", true, 3.5),
+        .ok => gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_copied, false, 2.0),
+        .missing_wl_copy => gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_wl_copy_missing, true, 4.0),
+        .missing_xclip => gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_xclip_missing, true, 4.0),
+        .failed => gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_copy_image_failed, true, 3.5),
     }
 }
 
@@ -2066,9 +2064,9 @@ fn encodeAndCopyRgba(state: *GuiAppState, rgba: []const u8, w: usize, h: usize, 
     const png = png_encode.encodeRgbaRotated(gpa, rgba, w, h, rot, has_alpha) catch |e| {
         state.shared.mutex.lockUncancelable(state.io);
         const msg = if (e == error.ImageTooLarge)
-            "Immagine troppo grande per gli appunti (max 64 MP)"
+            i18n.tr().msg_image_too_large_copy
         else
-            "Codifica PNG fallita";
+            i18n.tr().msg_png_failed;
         gui_state_mod.setStatusMsgLocked(state, msg, true, 3.5);
         state.shared.mutex.unlock(state.io);
         return;
@@ -2108,7 +2106,7 @@ fn copyFullResImageWorker(state: *GuiAppState, req_path: []u8, rot: u2, max_dim:
         }
     }
     state.shared.mutex.lockUncancelable(state.io);
-    gui_state_mod.setStatusMsgLocked(state, "Impossibile decodificare a piena risoluzione", true, 3.0);
+    gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_full_res_failed, true, 3.0);
     state.shared.mutex.unlock(state.io);
 }
 
@@ -2134,13 +2132,13 @@ fn copyCoarseImageWorker(state: *GuiAppState, req_path: []u8, rot: u2) void {
             const has_alpha = state.shared.static_has_alpha;
             const pixels = std.math.mul(usize, w, h) catch 0;
             if (pixels > png_encode.max_copy_pixels) {
-                gui_state_mod.setStatusMsgLocked(state, "Immagine troppo grande per gli appunti (max 64 MP)", true, 3.5);
+                gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_image_too_large_copy, true, 3.5);
                 state.shared.mutex.unlock(state.io);
                 return;
             }
             if (pixels > 0 and state.shared.static_rgba.len >= pixels * 4) {
                 const snap = gpa.dupe(u8, state.shared.static_rgba[0 .. pixels * 4]) catch {
-                    gui_state_mod.setStatusMsgLocked(state, "Memoria insufficiente per copiare l'immagine", true, 3.5);
+                    gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_copy_no_memory, true, 3.5);
                     state.shared.mutex.unlock(state.io);
                     return;
                 };
@@ -2187,7 +2185,7 @@ fn revealWorker(state: *GuiAppState, path: []u8) void {
     defer state.gpa.free(path);
     if (!reveal.revealFile(state.io, state.gpa, path)) {
         state.shared.mutex.lockUncancelable(state.io);
-        gui_state_mod.setStatusMsgLocked(state, "Impossibile aprire la cartella", true, 3.0);
+        gui_state_mod.setStatusMsgLocked(state, i18n.tr().msg_open_folder_failed, true, 3.0);
         state.shared.mutex.unlock(state.io);
     }
 }
@@ -2314,20 +2312,20 @@ fn activateMdLink(state: *GuiAppState, raw_url: []const u8, cur_path: []const u8
                 state.shared.sc.unprocessed[1] = 0;
                 state.shared.file_changed = true;
             } else {
-                gui_state_mod.setLinkMsgLocked(state, "Sezione non trovata");
+                gui_state_mod.setLinkMsgLocked(state, i18n.tr().link_section_missing);
             }
         },
         .local => |raw_local| {
             if (gui_state_mod.isInsideArchive(cur_path)) {
                 state.shared.mutex.lockUncancelable(state.io);
-                gui_state_mod.setLinkMsgLocked(state, "Link locali non supportati dentro un archivio");
+                gui_state_mod.setLinkMsgLocked(state, i18n.tr().link_local_in_archive);
                 state.shared.mutex.unlock(state.io);
                 return;
             }
             const base_dir = std.fs.path.dirname(cur_path) orelse ".";
             var target = md_link.resolveLocalTarget(state.io, state.gpa, base_dir, raw_local) catch {
                 state.shared.mutex.lockUncancelable(state.io);
-                gui_state_mod.setLinkMsgLocked(state, "Impossibile risolvere il percorso");
+                gui_state_mod.setLinkMsgLocked(state, i18n.tr().link_unresolved);
                 state.shared.mutex.unlock(state.io);
                 return;
             };
@@ -2335,13 +2333,13 @@ fn activateMdLink(state: *GuiAppState, raw_url: []const u8, cur_path: []const u8
             switch (target) {
                 .missing => {
                     state.shared.mutex.lockUncancelable(state.io);
-                    gui_state_mod.setLinkMsgLocked(state, "File non trovato");
+                    gui_state_mod.setLinkMsgLocked(state, i18n.tr().err_file_not_found);
                     state.shared.mutex.unlock(state.io);
                 },
                 .dir => |dir_path| {
                     if (!file_explorer.openDir(state, dir_path)) {
                         state.shared.mutex.lockUncancelable(state.io);
-                        gui_state_mod.setLinkMsgLocked(state, "Cartella non accessibile");
+                        gui_state_mod.setLinkMsgLocked(state, i18n.tr().link_folder_denied);
                         state.shared.mutex.unlock(state.io);
                     }
                 },

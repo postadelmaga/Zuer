@@ -41,6 +41,10 @@ pub const CsvData = struct {
     /// Motivo del troncamento se un tetto (voci archivio, righe/colonne/budget
     /// foglio di calcolo) ha tagliato davvero il contenuto; vuoto se integro.
     truncated: []const u8 = &.{},
+    /// Quante righe in coda sono di riepilogo (totale, «altre N voci») e non dati: nel
+    /// listato di un archivio non si possono aprire. Un conteggio, perché il testo di
+    /// quelle righe cambia con la lingua e un file può chiamarsi allo stesso modo.
+    summary_rows: u32 = 0,
 
     pub fn deinit(self: *CsvData, allocator: std.mem.Allocator) void {
         if (self.backing.len == 0) {
@@ -435,14 +439,20 @@ pub const Decoded = union(enum) {
         switch (self) {
             .csv => |c| {
                 const csv_c = csvMoveToC(allocator, c) catch |err| {
-                    const msg = std.fmt.allocPrint(allocator, "Errore di conversione del risultato: {s}", .{@errorName(err)}) catch "";
+                    const msg = i18n_core.allocTr(allocator, .{
+                        .it = "Errore di conversione del risultato: {s}",
+                        .en = "Error converting the result: {s}",
+                    }, .{@errorName(err)}) catch "";
                     return .{ .tag = .err, .payload = .{ .err = SliceC.fromSlice(msg) } };
                 };
                 return .{ .tag = .csv, .payload = .{ .csv = csv_c } };
             },
             .workbook => |w| {
                 const wb_c = workbookMoveToC(allocator, w) catch |err| {
-                    const msg = std.fmt.allocPrint(allocator, "Errore di conversione del risultato: {s}", .{@errorName(err)}) catch "";
+                    const msg = i18n_core.allocTr(allocator, .{
+                        .it = "Errore di conversione del risultato: {s}",
+                        .en = "Error converting the result: {s}",
+                    }, .{@errorName(err)}) catch "";
                     return .{ .tag = .err, .payload = .{ .err = SliceC.fromSlice(msg) } };
                 };
                 return .{ .tag = .workbook, .payload = .{ .workbook = wb_c } };
@@ -450,7 +460,10 @@ pub const Decoded = union(enum) {
             else => return self.toDecodedC(allocator) catch |err| {
                 var owned = self;
                 owned.deinit(allocator);
-                const msg = std.fmt.allocPrint(allocator, "Errore di conversione del risultato: {s}", .{@errorName(err)}) catch "";
+                const msg = i18n_core.allocTr(allocator, .{
+                    .it = "Errore di conversione del risultato: {s}",
+                    .en = "Error converting the result: {s}",
+                }, .{@errorName(err)}) catch "";
                 return .{ .tag = .err, .payload = .{ .err = SliceC.fromSlice(msg) } };
             },
         }
@@ -512,6 +525,7 @@ fn csvMoveToC(allocator: std.mem.Allocator, c: CsvData) !CsvDataC {
         .rows = .{ .ptr = rows_c.ptr, .len = rows_c.len },
         .backing = SliceC.fromSlice(c.backing),
         .truncated = SliceC.fromSlice(c.truncated),
+        .summary_rows = c.summary_rows,
     };
 }
 
@@ -579,6 +593,7 @@ fn csvBuildC(allocator: std.mem.Allocator, c: CsvData) !CsvDataC {
         // alle celle che ci puntano dentro: vedi `CsvData.backing`.
         .backing = SliceC.fromSlice(c.backing),
         .truncated = SliceC.fromSlice(c.truncated),
+        .summary_rows = c.summary_rows,
     };
 }
 
@@ -615,6 +630,7 @@ fn csvBuildZig(allocator: std.mem.Allocator, c: CsvDataC) !CsvData {
         .rows = rows,
         .backing = c.backing.toSlice(),
         .truncated = c.truncated.toSlice(),
+        .summary_rows = c.summary_rows,
     };
 }
 
@@ -686,6 +702,7 @@ pub const CsvDataC = extern struct {
     // dei campi preesistenti non cambiano, ma la dimensione sì → abi_version bumpata.
     backing: SliceC = SliceC.fromSlice(""),
     truncated: SliceC = SliceC.fromSlice(""),
+    summary_rows: u32 = 0,
 };
 
 pub const SheetC = extern struct {
@@ -951,8 +968,8 @@ pub const DecodedC = extern struct {
 /// `allocator` (l'allocator dell'host passato a `zuer_decode`), di cui l'host
 /// prende possesso; vuoto se manca la memoria (liberare una slice vuota non fa
 /// nulla). MAI un letterale: l'host lo libererebbe.
-pub fn pluginError(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) Decoded {
-    return .{ .err = std.fmt.allocPrint(allocator, fmt, args) catch "" };
+pub fn pluginError(allocator: std.mem.Allocator, comptime msg: i18n_core.Msg, args: anytype) Decoded {
+    return .{ .err = i18n_core.allocTr(allocator, msg, args) catch "" };
 }
 
 /// Versione dell'ABI plugin (layout di `DecodedC`, firma di `DecodeFn` E layout
@@ -989,7 +1006,8 @@ pub fn pluginError(allocator: std.mem.Allocator, comptime fmt: []const u8, args:
 /// v12: `orig_width`/`orig_height` in `ImageData`/`ImageDataC` e simbolo
 ///      opzionale `zuer_decode_hires` (`DecodeHiResFn`) per zoom profondo e copia
 ///      PNG a piena risoluzione (#73).
-pub const abi_contract: u32 = 12;
+/// v13: `lang` in coda a `HostServices` e `summary_rows` in `CsvData` (#93).
+pub const abi_contract: u32 = 13;
 
 /// Versione effettiva confrontata al caricamento: `abi_contract` + versione di
 /// Zig + layout dei tipi std che attraversano il confine (`io_ptr` e
@@ -1048,6 +1066,8 @@ pub const HostServices = extern struct {
     /// processi esterni che lancia, così l'host li termina quando esce.
     proc_register: *const fn (pgid: c_int) callconv(.c) void,
     proc_unregister: *const fn (pgid: c_int) callconv(.c) void,
+    /// Lingua dell'interfaccia (`i18n_core.Lang`): i messaggi e le etichette del plugin.
+    lang: u8,
 };
 pub const ParallelBody = *const fn (ctx: ?*anyopaque, index: usize) callconv(.c) void;
 pub const SetHostFn = *const fn (services: *const HostServices) callconv(.c) void;
@@ -1327,8 +1347,10 @@ fn Glue(comptime Impl: type) type {
         fn setHost(services: *const HostServices) callconv(.c) void {
             // Un host più vecchio ha una tabella più corta: i campi oltre `size`
             // non esistono.
-            if (services.size >= @sizeOf(HostServices))
+            if (services.size >= @sizeOf(HostServices)) {
                 proc.setGroupRegistry(services.proc_register, services.proc_unregister);
+                i18n_core.active = .fromByte(services.lang);
+            }
             if (@hasDecl(Impl, "pluginSetHost")) Impl.pluginSetHost(services);
         }
     };
@@ -1369,6 +1391,7 @@ fn sampleDecodedForTest(a: std.mem.Allocator, kind: u8) !Decoded {
             return .{ .headers = headers, .rows = out };
         }
     };
+    // i18n-scan: no
     switch (kind) {
         0 => return .{ .text_partial = .{ .content = try a.dupe(u8, "testo"), .truncated = try a.dupe(u8, "troncato a 200 slide") } },
         1 => return .{ .markdown = .{ .content = try a.dupe(u8, "# titolo"), .truncated = try a.dupe(u8, "tabella oltre limite") } },
@@ -1376,6 +1399,7 @@ fn sampleDecodedForTest(a: std.mem.Allocator, kind: u8) !Decoded {
         3 => {
             var c = try S.csv(a, 3, 4);
             c.truncated = try a.dupe(u8, "mostrate 10000 di 15000 voci");
+            c.summary_rows = 2;
             return .{ .csv = c };
         },
         4 => {
@@ -1457,6 +1481,7 @@ fn sampleDecodedForTest(a: std.mem.Allocator, kind: u8) !Decoded {
             .orig_height = 4000,
         } },
     }
+    // i18n-scan: sì
 }
 
 test "convertitori ABI: andata e ritorno senza perdere nulla" {
@@ -1474,6 +1499,7 @@ test "convertitori ABI: andata e ritorno senza perdere nulla" {
                     try std.testing.expectEqual(@as(usize, 4), t.rows.len);
                     try std.testing.expectEqualStrings("col2", t.headers[2]);
                     try std.testing.expectEqualStrings("r3c1", t.rows[3][1]);
+                    try std.testing.expectEqual(@as(u32, 2), t.summary_rows);
                 } else {
                     try std.testing.expect(t.backing.len > 0);
                     try std.testing.expectEqualStrings("2", t.rows[0][1]);
@@ -1582,9 +1608,9 @@ test "PdfSearchOutcome: roundtrip C e ownership zero-leak" {
     try std.testing.expect(out_unsup == .unsupported);
 
     // 3. Risultato .err tramite pluginError: liberato dall'host.
-    const msg = pluginError(gpa, "Errore ricerca: {s}", .{"cifrato"}).err;
+    const msg = pluginError(gpa, .{ .it = "Errore ricerca: {s}", .en = "Search error: {s}" }, .{"cifrato"}).err;
     const c_err = (PdfSearchOutcome{ .err = msg }).toC();
     var out_err = c_err.toOutcome();
     defer out_err.deinit(gpa);
-    try std.testing.expectEqualStrings("Errore ricerca: cifrato", out_err.err);
+    try std.testing.expectEqualStrings("Search error: cifrato", out_err.err);
 }

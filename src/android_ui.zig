@@ -15,6 +15,7 @@
 //! decodificate poche per frame (`thumb_budget`) così lo scroll non singhiozza mai.
 
 const std = @import("std");
+const i18n_core = @import("i18n_core");
 const zicro = @import("zicro");
 const dec = @import("android_decode.zig");
 const file_kind = @import("file_kind.zig");
@@ -72,18 +73,18 @@ const Entry = struct {
     tried: bool = false,
 };
 
-const Shortcut = struct { label: []const u8, path: []const u8 };
+const Shortcut = struct { label: i18n_core.Msg, path: []const u8 };
 
 /// Le scorciatoie del pannello laterale: le cartelle che su un telefono contano davvero.
 const shortcuts = [_]Shortcut{
-    .{ .label = "Memoria interna", .path = "/sdcard" },
-    .{ .label = "Download", .path = "/sdcard/Download" },
-    .{ .label = "Immagini", .path = "/sdcard/Pictures" },
-    .{ .label = "Fotocamera", .path = "/sdcard/DCIM" },
-    .{ .label = "Documenti", .path = "/sdcard/Documents" },
-    .{ .label = "Musica", .path = "/sdcard/Music" },
-    .{ .label = "Video", .path = "/sdcard/Movies" },
-    .{ .label = "Radice", .path = "/" },
+    .{ .label = .{ .it = "Memoria interna", .en = "Internal storage" }, .path = "/sdcard" },
+    .{ .label = .{ .it = "Download", .en = "Downloads" }, .path = "/sdcard/Download" },
+    .{ .label = .{ .it = "Immagini", .en = "Pictures" }, .path = "/sdcard/Pictures" },
+    .{ .label = .{ .it = "Fotocamera", .en = "Camera" }, .path = "/sdcard/DCIM" },
+    .{ .label = .{ .it = "Documenti", .en = "Documents" }, .path = "/sdcard/Documents" },
+    .{ .label = .{ .it = "Musica", .en = "Music" }, .path = "/sdcard/Music" },
+    .{ .label = .{ .it = "Video", .en = "Videos" }, .path = "/sdcard/Movies" },
+    .{ .label = .{ .it = "Radice", .en = "Root" }, .path = "/" },
 };
 
 const Mode = enum { explorer, viewer };
@@ -250,7 +251,7 @@ pub const Ui = struct {
         var dir = std.Io.Dir.cwd().openDir(self.io, path, .{ .iterate = true }) catch {
             // Su Android 11+ una cartella condivisa senza "accesso a tutti i file" non si
             // apre nemmeno: è il caso più probabile, e va spiegato invece di mostrare vuoto.
-            self.notice = if (self.need_perm) "Serve l'accesso ai file" else "Cartella non accessibile";
+            self.notice = if (self.need_perm) i18n_core.tr(.{ .it = "Serve l'accesso ai file", .en = "File access is needed" }) else i18n_core.tr(.{ .it = "Cartella non accessibile", .en = "Folder not accessible" });
             return;
         };
         defer dir.close(self.io);
@@ -270,7 +271,7 @@ pub const Ui = struct {
             };
         }
         std.mem.sort(Entry, self.entries.items, {}, lessThan);
-        if (self.entries.items.len == 0 and self.notice == null) self.notice = "Cartella vuota";
+        if (self.entries.items.len == 0 and self.notice == null) self.notice = i18n_core.tr(.{ .it = "Cartella vuota", .en = "Empty folder" });
     }
 
     /// Apre un percorso qualunque: se è una cartella la si sfoglia, se è un file lo si guarda
@@ -1090,7 +1091,7 @@ pub const Ui = struct {
                 self.font,
                 @intFromFloat(x + 52 * self.scale),
                 @intFromFloat(y + item_h / 2 + 6 * self.scale),
-                sc.label,
+                sc.label.text(),
                 .{ .size = size, .style = if (active) .bold else .regular, .color = if (active) fg else fg_dim },
             );
         }
@@ -1115,8 +1116,8 @@ pub const Ui = struct {
         canvas.drawText(self.font, @intFromFloat(24 * self.scale), @intFromFloat(top + 40 * self.scale), label, .{ .size = nsize, .style = .bold, .color = fg });
 
         const y0 = top + 60 * self.scale;
-        self.sheetButton(canvas, w, y0, bh, "Apri nell'explorer", "sfoglia il contenuto", true);
-        self.sheetButton(canvas, w, y0 + bh + 8 * self.scale, bh, "Anteprima", "apri i file a tutto schermo", false);
+        self.sheetButton(canvas, w, y0, bh, i18n_core.tr(.{ .it = "Apri nell'explorer", .en = "Open in explorer" }), i18n_core.tr(.{ .it = "sfoglia il contenuto", .en = "browse the contents" }), true);
+        self.sheetButton(canvas, w, y0 + bh + 8 * self.scale, bh, i18n_core.tr(.{ .it = "Anteprima", .en = "Preview" }), i18n_core.tr(.{ .it = "apri i file a tutto schermo", .en = "open files full screen" }), false);
     }
 
     /// Azione del foglio. La primaria è PIENA (primary su on_primary): in un foglio con due
@@ -1199,13 +1200,13 @@ pub const Ui = struct {
         canvas.fillRoundedRect(x, y, cw, ch, tk.radius.xl * self.scale, tk.surface_2);
         const ts: u16 = @intFromFloat(@as(f32, @floatFromInt(tk.type.headline)) * self.scale);
         const bs: u16 = @intFromFloat(@as(f32, @floatFromInt(tk.type.label)) * self.scale);
-        canvas.drawText(self.font, @intFromFloat(x + 24 * self.scale), @intFromFloat(y + 44 * self.scale), "Accesso ai file", .{ .size = ts, .style = .bold, .color = fg });
-        canvas.drawText(self.font, @intFromFloat(x + 24 * self.scale), @intFromFloat(y + 76 * self.scale), "Zuer ha bisogno del permesso", .{ .size = bs, .color = fg_dim });
-        canvas.drawText(self.font, @intFromFloat(x + 24 * self.scale), @intFromFloat(y + 98 * self.scale), "per sfogliare la memoria.", .{ .size = bs, .color = fg_dim });
+        canvas.drawText(self.font, @intFromFloat(x + 24 * self.scale), @intFromFloat(y + 44 * self.scale), i18n_core.tr(.{ .it = "Accesso ai file", .en = "File access" }), .{ .size = ts, .style = .bold, .color = fg });
+        canvas.drawText(self.font, @intFromFloat(x + 24 * self.scale), @intFromFloat(y + 76 * self.scale), i18n_core.tr(.{ .it = "Zuer ha bisogno del permesso", .en = "Zuer needs permission" }), .{ .size = bs, .color = fg_dim });
+        canvas.drawText(self.font, @intFromFloat(x + 24 * self.scale), @intFromFloat(y + 98 * self.scale), i18n_core.tr(.{ .it = "per sfogliare la memoria.", .en = "to browse the storage." }), .{ .size = bs, .color = fg_dim });
         const bh = 52 * self.scale;
         const by = y + ch - bh - 20 * self.scale;
         canvas.fillRoundedRect(x + 24 * self.scale, by, cw - 48 * self.scale, bh, tk.radius.md * self.scale, tk.primary);
-        const label = "Concedi il permesso";
+        const label = i18n_core.tr(.{ .it = "Concedi il permesso", .en = "Grant permission" });
         const lw: f32 = @floatFromInt(self.font.measure(bs, .bold, label));
         canvas.drawText(self.font, @intFromFloat(x + (cw - lw) / 2), @intFromFloat(by + bh / 2 + 5 * self.scale), label, .{ .size = bs, .style = .bold, .color = tk.on_primary });
     }
@@ -1342,7 +1343,7 @@ pub const Ui = struct {
         self.drawInfoCard(canvas, w, h, e);
         const size: u16 = @intFromFloat(@as(f32, @floatFromInt(tk.type.label)) * self.scale);
         var buf: [96]u8 = undefined;
-        const txt = std.fmt.bufPrint(&buf, "{d} vertici · {d} facce", .{ m.num_vertices, m.num_faces }) catch return;
+        const txt = i18n_core.bufTr(&buf, .{ .it = "{d} vertici · {d} facce", .en = "{d} vertices · {d} faces" }, .{ m.num_vertices, m.num_faces }) catch return;
         const tw: f32 = @floatFromInt(self.font.measure(size, .regular, txt));
         canvas.drawText(self.font, @intFromFloat((w - tw) / 2), @intFromFloat(h / 2 + 130 * self.scale), txt, .{ .size = size, .color = tk.accent.orange });
     }
@@ -1380,7 +1381,7 @@ pub const Ui = struct {
         const sw: f32 = @floatFromInt(self.font.measure(ss, .regular, size_txt));
         canvas.drawText(self.font, @intFromFloat(x + (cw - sw) / 2), @intFromFloat(by + bh + 70 * self.scale), size_txt, .{ .size = ss, .color = fg_dim });
 
-        const msg = "Anteprima non ancora disponibile";
+        const msg = i18n_core.tr(.{ .it = "Anteprima non ancora disponibile", .en = "Preview not available yet" });
         const mw: f32 = @floatFromInt(self.font.measure(ss, .regular, msg));
         canvas.drawText(self.font, @intFromFloat(x + (cw - mw) / 2), @intFromFloat(y + ch - 26 * self.scale), msg, .{ .size = ss, .color = Color.rgba(100, 116, 139, 1.0) });
     }

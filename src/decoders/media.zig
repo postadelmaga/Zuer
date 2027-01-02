@@ -53,7 +53,10 @@ fn decodeTier(path: []const u8, bytes: []const u8, filename: []const u8, allocat
         }
     }
     const info: MediaInfo = info_opt orelse {
-        const msg = std.fmt.allocPrint(allocator, "Formato multimediale non riconosciuto: {s}", .{filename}) catch "";
+        const msg = decoder.allocTr(allocator, .{
+            .it = "Formato multimediale non riconosciuto: {s}",
+            .en = "Unrecognized media format: {s}",
+        }, .{filename}) catch "";
         return .{ .err = msg };
     };
 
@@ -430,9 +433,15 @@ fn parseMidi(b: []const u8, file_size: usize) ?MediaInfo {
     const format = std.mem.readInt(u16, b[8..10], .big);
     const ntrks = std.mem.readInt(u16, b[10..12], .big);
     const fmt_name: []const u8 = switch (format) {
-        0 => "MIDI (formato 0, traccia singola)",
-        1 => "MIDI (formato 1, tracce simultanee)",
-        2 => "MIDI (formato 2, tracce indipendenti)",
+        0 => decoder.tr(.{ .it = "MIDI (formato 0, traccia singola)", .en = "MIDI (format 0, single track)" }),
+        1 => decoder.tr(.{
+            .it = "MIDI (formato 1, tracce simultanee)",
+            .en = "MIDI (format 1, simultaneous tracks)",
+        }),
+        2 => decoder.tr(.{
+            .it = "MIDI (formato 2, tracce indipendenti)",
+            .en = "MIDI (format 2, independent tracks)",
+        }),
         else => "MIDI",
     };
     var info = MediaInfo{ .format = fmt_name, .kind = .audio, .tracks = ntrks };
@@ -458,8 +467,8 @@ fn render(info: MediaInfo, filename: []const u8, file_size: usize, allocator: st
     const w = &out.writer;
 
     w.print("{s}\n\n", .{filename}) catch return fallback(allocator);
-    w.print("Tipo:        {s}\n", .{if (info.kind == .audio) "Audio" else "Video"}) catch return fallback(allocator);
-    w.print("Formato:     {s}\n", .{info.format}) catch return fallback(allocator);
+    decoder.printTr(w, .{ .it = "Tipo:        {s}\n", .en = "Type:        {s}\n" }, .{if (info.kind == .audio) "Audio" else "Video"}) catch return fallback(allocator);
+    decoder.printTr(w, .{ .it = "Formato:     {s}\n", .en = "Format:      {s}\n" }, .{info.format}) catch return fallback(allocator);
 
     if (info.duration_ms) |ms| {
         const total_s = ms / 1000;
@@ -467,24 +476,27 @@ fn render(info: MediaInfo, filename: []const u8, file_size: usize, allocator: st
         const m = (total_s % 3600) / 60;
         const s = total_s % 60;
         if (h > 0) {
-            w.print("Durata:      {d}:{d:0>2}:{d:0>2}\n", .{ h, m, s }) catch return fallback(allocator);
+            decoder.printTr(w, .{
+                .it = "Durata:      {d}:{d:0>2}:{d:0>2}\n",
+                .en = "Duration:    {d}:{d:0>2}:{d:0>2}\n",
+            }, .{ h, m, s }) catch return fallback(allocator);
         } else {
-            w.print("Durata:      {d}:{d:0>2}\n", .{ m, s }) catch return fallback(allocator);
+            decoder.printTr(w, .{ .it = "Durata:      {d}:{d:0>2}\n", .en = "Duration:    {d}:{d:0>2}\n" }, .{ m, s }) catch return fallback(allocator);
         }
     }
     if (info.width) |wd| {
-        w.print("Risoluzione: {d}x{d}\n", .{ wd, info.height orelse 0 }) catch return fallback(allocator);
+        decoder.printTr(w, .{ .it = "Risoluzione: {d}x{d}\n", .en = "Resolution:  {d}x{d}\n" }, .{ wd, info.height orelse 0 }) catch return fallback(allocator);
     }
     if (info.tracks) |t| {
-        w.print("Tracce:      {d}\n", .{t}) catch return fallback(allocator);
+        decoder.printTr(w, .{ .it = "Tracce:      {d}\n", .en = "Tracks:      {d}\n" }, .{t}) catch return fallback(allocator);
     }
     if (info.sample_rate) |sr| {
-        w.print("Campioni:    {d} Hz", .{sr}) catch return fallback(allocator);
+        decoder.printTr(w, .{ .it = "Campioni:    {d} Hz", .en = "Sample rate: {d} Hz" }, .{sr}) catch return fallback(allocator);
         if (info.channels) |ch| {
             const ch_name: []const u8 = switch (ch) {
                 1 => "mono",
                 2 => "stereo",
-                else => "multicanale",
+                else => decoder.tr(.{ .it = "multicanale", .en = "multichannel" }),
             };
             w.print(", {s}", .{ch_name}) catch return fallback(allocator);
         }
@@ -498,13 +510,13 @@ fn render(info: MediaInfo, filename: []const u8, file_size: usize, allocator: st
     }
 
     var size_buf: [32]u8 = undefined;
-    w.print("Dimensione:  {s}\n", .{formatSize(&size_buf, file_size)}) catch return fallback(allocator);
+    decoder.printTr(w, .{ .it = "Dimensione:  {s}\n", .en = "Size:        {s}\n" }, .{formatSize(&size_buf, file_size)}) catch return fallback(allocator);
 
     return out.toOwnedSlice() catch fallback(allocator);
 }
 
 fn fallback(allocator: std.mem.Allocator) []const u8 {
-    return allocator.dupe(u8, "anteprima non disponibile") catch "";
+    return allocator.dupe(u8, decoder.tr(.{ .it = "anteprima non disponibile", .en = "preview not available" })) catch "";
 }
 
 fn formatSize(buf: []u8, n: u64) []const u8 {
