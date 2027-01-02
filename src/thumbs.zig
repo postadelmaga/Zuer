@@ -72,14 +72,6 @@ pub const SortMode = enum {
             .size => .name,
         };
     }
-
-    pub fn label(self: SortMode) []const u8 {
-        return switch (self) {
-            .name => "Nome",
-            .date => "Data",
-            .size => "Dim.",
-        };
-    }
 };
 
 /// Una voce della cartella (stringhe e miniatura possedute, vedi `freeEntries`).

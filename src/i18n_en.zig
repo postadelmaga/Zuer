@@ -173,4 +173,38 @@ pub const strings: Strings = .{
     .search_no_results = "no matches",
     .search_unsupported = "not supported",
     .search_unsupported_short = "n/a",
+
+    // Comuni tra schermata iniziale, esploratore e messaggi
+    .kind_folder = "Folder",
+    .badge_incomplete = "incomplete",
+    .err_file_not_found = "File not found",
+    .err_ambiguous_unicode = "Multiple files share this name with different Unicode accent forms: refusing to pick one",
+    .err_file_unreadable = "File unreadable",
+
+    // Schermata iniziale (`home.zig`)
+    .home_act_explore = "File Browser",
+    .home_act_youtube = "YouTube Search",
+    .home_act_help = "Help",
+    .home_subtitle = "Drop a file here or choose where to start",
+    .home_recent_title = "Recent",
+    .home_recent_hint = "Enter opens · Del removes",
+    .home_empty_title = "No recent files",
+    .home_empty_desc = "Drop a file or folder into this window to open it",
+    .home_update_avail = "Update available: Zuer {[ver]s} — details",
+    .home_update_avail_short = "Update available",
+    .home_err_dir_gone = "folder no longer available",
+    .home_err_dir_denied = "folder inaccessible",
+    .home_err_file_gone = "file no longer available",
+
+    // Esploratore file (`file_explorer.zig`)
+    .fx_sort_name = "Name",
+    .fx_sort_date = "Date",
+    .fx_sort_size = "Size",
+    .fx_loading = "Loading…",
+    .fx_items_count = .{ .one = "{[n]d} item", .other = "{[n]d} items" },
+    .fx_filter_placeholder = "Filter files…",
+    .fx_err_dir_denied = "folder inaccessible",
+    .fx_err_oom = "out of memory",
+    .fx_err_truncated = "very large folder: showing first {[max]s} items",
+    .fx_err_no_files = "no viewable files in folder",
 };

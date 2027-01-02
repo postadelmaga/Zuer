@@ -23,6 +23,7 @@ const decoder_mod = @import("decoder.zig");
 const gui_state_mod = @import("gui_state.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
 const update_popup = @import("update_popup.zig");
+const i18n = @import("i18n.zig");
 const zrame = @import("zrame");
 const zicro = @import("zicro");
 const paint = zicro.paint;
@@ -53,20 +54,28 @@ pub const HandleResult = enum { unhandled, handled, open_yt, open_yt_swallow };
 
 pub const ActionDef = struct {
     id: ActionId,
-    label: []const u8,
     key: []const u8,
 };
 
 const actions_with_video = [_]ActionDef{
-    .{ .id = .explore, .label = "Esplora file", .key = "e" },
-    .{ .id = .youtube, .label = "Cerca su YouTube", .key = "y" },
-    .{ .id = .help, .label = "Guida", .key = "h" },
+    .{ .id = .explore, .key = "e" },
+    .{ .id = .youtube, .key = "y" },
+    .{ .id = .help, .key = "h" },
 };
 
 const actions_no_video = [_]ActionDef{
-    .{ .id = .explore, .label = "Esplora file", .key = "e" },
-    .{ .id = .help, .label = "Guida", .key = "h" },
+    .{ .id = .explore, .key = "e" },
+    .{ .id = .help, .key = "h" },
 };
+
+fn actionLabel(id: ActionId) []const u8 {
+    const tr = i18n.tr();
+    return switch (id) {
+        .explore => tr.home_act_explore,
+        .youtube => tr.home_act_youtube,
+        .help => tr.home_act_help,
+    };
+}
 
 pub fn actionDefs(comptime with_video: bool) []const ActionDef {
     return if (with_video) &actions_with_video else &actions_no_video;
@@ -353,7 +362,7 @@ fn openRecent(state: *GuiAppState, path: []const u8, is_dir: bool) void {
         const first = nav.resolveInitialFile(state.io, state.gpa, path) catch {
             state.shared.mutex.lockUncancelable(state.io);
             const gen = openLocked(state);
-            setErrLocked(state, "cartella non più disponibile");
+            setErrLocked(state, i18n.tr().home_err_dir_gone);
             state.shared.mutex.unlock(state.io);
             submitRefresh(state, gen);
             return;
@@ -376,7 +385,7 @@ fn openRecent(state: *GuiAppState, path: []const u8, is_dir: bool) void {
         if (!file_explorer.openDir(state, path)) {
             state.shared.mutex.lockUncancelable(state.io);
             const gen = openLocked(state);
-            setErrLocked(state, "cartella non accessibile");
+            setErrLocked(state, i18n.tr().home_err_dir_denied);
             state.shared.mutex.unlock(state.io);
             submitRefresh(state, gen);
         }
@@ -386,7 +395,7 @@ fn openRecent(state: *GuiAppState, path: []const u8, is_dir: bool) void {
     if (!pathExists(state.io, path, false)) {
         state.shared.mutex.lockUncancelable(state.io);
         const gen = openLocked(state);
-        setErrLocked(state, "file non più disponibile");
+        setErrLocked(state, i18n.tr().home_err_file_gone);
         state.shared.mutex.unlock(state.io);
         submitRefresh(state, gen);
         return;
@@ -878,11 +887,12 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
 
     ui.fillBackdrop(&canvas, W, H, th);
 
+    const tr = i18n.tr();
     // ── Intestazione ──────────────────────────────────────────────────────
     const title_y = lay.yp + 4 + body.ascent;
     _ = ui.text(buf, W, H, body, lay.xp, title_y, "Zuer", th.fg, .{ .style = .bold });
     const sub_y = lay.yp + 4 + body_lh + 6 + small.ascent;
-    _ = ui.text(buf, W, H, small, lay.xp, sub_y, "Trascina qui un file o scegli da dove iniziare", th.dim, .{ .max_w = lay.wp });
+    _ = ui.text(buf, W, H, small, lay.xp, sub_y, tr.home_subtitle, th.dim, .{ .max_w = lay.wp });
     canvas.fillRoundedRect(@floatFromInt(lay.xp), @floatFromInt(lay.yp + header_h - 1), @floatFromInt(lay.wp), 1.0, 0, th.divider);
 
     // ── Azioni rapide (Esplora file, YouTube se compilato, Guida) ─────────
@@ -907,14 +917,14 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const lbl_x = rc[0] + 14;
         const lbl_max = @max(20, kx - lbl_x - 8);
         const lbl_base = rc[1] + @divTrunc(rc[3] - body_lh, 2) + body.ascent;
-        _ = ui.text(buf, W, H, body, lbl_x, lbl_base, def.label, th.fg, .{ .max_w = lbl_max });
+        _ = ui.text(buf, W, H, body, lbl_x, lbl_base, actionLabel(def.id), th.fg, .{ .max_w = lbl_max });
     }
 
     // ── Intestazione sezione Recenti ──────────────────────────────────────
     const sec_base = lay.section_y + @divTrunc(section_h - small_lh, 2) + small.ascent;
-    _ = ui.text(buf, W, H, small, lay.xp, sec_base, "Recenti", th.dim, .{ .style = .bold });
+    _ = ui.text(buf, W, H, small, lay.xp, sec_base, tr.home_recent_title, th.dim, .{ .style = .bold });
     if (h.items.len > 0) {
-        const hint = "Invio apre · Canc rimuove";
+        const hint = tr.home_recent_hint;
         const hw = ui.measure(small, .regular, hint);
         if (lay.wp > hw + 110) {
             _ = ui.text(buf, W, H, small, lay.xp + lay.wp - hw, sec_base, hint, th.faint, .{});
@@ -927,7 +937,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
     } else if (has_upd_line) {
         if (state.shared.update.info) |info| {
             var ubuf: [96]u8 = undefined;
-            const utxt = std.fmt.bufPrint(&ubuf, "Aggiornamento disponibile: Zuer {s} — dettagli", .{info.version()}) catch "Aggiornamento disponibile";
+            const utxt = i18n.bufPrint(&ubuf, .home_update_avail, .{ .ver = info.version() }) catch tr.home_update_avail_short;
             const uw = @min(lay.wp, ui.measure(small, .bold, utxt) + 18);
             const uh: i32 = small_lh + 6;
             const ux = lay.xp;
@@ -955,8 +965,8 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         canvas.fillRoundedRect(@floatFromInt(lay.xp), @floatFromInt(box_y), @floatFromInt(lay.wp), @floatFromInt(box_h), 12.0, th.surface);
         canvas.strokeRoundedRect(@floatFromInt(lay.xp), @floatFromInt(box_y), @floatFromInt(lay.wp), @floatFromInt(box_h), 12.0, 1.0, th.divider);
         const cx = lay.xp + @divTrunc(lay.wp, 2);
-        ui.textCentered(buf, W, H, body, cx, box_y + 30 + body.ascent, "Nessun file recente", th.fg, .{ .style = .bold, .max_w = lay.wp - 32 });
-        ui.textCentered(buf, W, H, small, cx, box_y + 30 + body_lh + 10 + small.ascent, "Trascina un file o una cartella in questa finestra per aprirlo", th.dim, .{ .max_w = lay.wp - 32 });
+        ui.textCentered(buf, W, H, body, cx, box_y + 30 + body.ascent, tr.home_empty_title, th.fg, .{ .style = .bold, .max_w = lay.wp - 32 });
+        ui.textCentered(buf, W, H, small, cx, box_y + 30 + body_lh + 10 + small.ascent, tr.home_empty_desc, th.dim, .{ .max_w = lay.wp - 32 });
         return;
     }
 
@@ -1021,7 +1031,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const parent = formatParentDir(&pbuf, e.path, home_env);
         var ext_buf: [8]u8 = undefined;
         var meta_buf: [600]u8 = undefined;
-        const kind_txt = if (e.is_dir) "Cartella" else extUpper(&ext_buf, name);
+        const kind_txt = if (e.is_dir) tr.kind_folder else extUpper(&ext_buf, name);
         const meta: []const u8 = if (parent.len > 0)
             std.fmt.bufPrint(&meta_buf, "{s} · {s}", .{ kind_txt, parent }) catch kind_txt
         else

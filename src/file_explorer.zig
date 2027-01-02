@@ -24,6 +24,8 @@ const scheduler = @import("scheduler.zig");
 const clipboard = @import("clipboard.zig");
 const gui_state_mod = @import("gui_state.zig");
 const unicode_path = @import("unicode_path.zig");
+const info_fmt = @import("info_format.zig");
+const i18n = @import("i18n.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
 const zrame = @import("zrame");
 const zicro = @import("zicro");
@@ -246,7 +248,7 @@ fn runScanDir(state: *GuiAppState, dir_path: []const u8, initial_target: ?[]cons
             state.shared.mutex.lockUncancelable(state.io);
             if (gen == state.shared.fx.gen) {
                 state.shared.fx.scanning = false;
-                setErr(state, "cartella inaccessibile");
+                setErr(state, i18n.tr().fx_err_dir_denied);
                 state.shared.file_changed = true;
             }
             state.shared.mutex.unlock(state.io);
@@ -288,7 +290,7 @@ fn runScanDir(state: *GuiAppState, dir_path: []const u8, initial_target: ?[]cons
         state.shared.mutex.lockUncancelable(state.io);
         if (gen == state.shared.fx.gen) {
             state.shared.fx.scanning = false;
-            setErr(state, "memoria esaurita");
+            setErr(state, i18n.tr().fx_err_oom);
             state.shared.file_changed = true;
         }
         state.shared.mutex.unlock(state.io);
@@ -327,7 +329,12 @@ fn runScanDir(state: *GuiAppState, dir_path: []const u8, initial_target: ?[]cons
             fx.err = null;
         }
         fx.truncated = truncated;
-        if (truncated) setErr(state, "cartella molto grande: mostrate le prime 100000 voci");
+        if (truncated) {
+            var max_b: [32]u8 = undefined;
+            var err_b: [128]u8 = undefined;
+            const emsg = i18n.bufPrint(&err_b, .fx_err_truncated, .{ .max = info_fmt.grouped(&max_b, max_entries) }) catch i18n.tr().badge_incomplete;
+            setErr(state, emsg);
+        }
         need_stat_all = fx.sort_mode != .name and fx.entries.len > 0 and !fx.meta_all_loaded;
         if (need_stat_all) fx.sorting = true;
         state.shared.file_changed = true;
@@ -346,7 +353,7 @@ fn enterDir(state: *GuiAppState, dir_path: []const u8, initial_target: ?[]const 
         var dir = std.Io.Dir.cwd().openDir(state.io, dir_path, .{ .iterate = true }) catch {
             state.shared.mutex.lockUncancelable(state.io);
             if (state.shared.fx.isActive()) {
-                setErr(state, "cartella inaccessibile");
+                setErr(state, i18n.tr().fx_err_dir_denied);
                 state.shared.file_changed = true;
             }
             state.shared.mutex.unlock(state.io);
@@ -643,12 +650,13 @@ pub fn openFromSystem(state: *GuiAppState, path: []const u8) void {
             } else |fe| why = fe;
         }
         std.debug.print("[gui] file dal sistema illeggibile: {s} ({s})\n", .{ path, @errorName(why) });
+        const tr = i18n.tr();
         var buf: [std.fs.max_path_bytes + 160]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "{s}:\n{s}", .{ switch (why) {
-            error.FileNotFound => "File non trovato",
-            error.AmbiguousName => "Più file con questo nome, con gli accenti in forme Unicode diverse: non ne scelgo uno",
-            else => "File non leggibile",
-        }, path }) catch "File non trovato";
+            error.FileNotFound => tr.err_file_not_found,
+            error.AmbiguousName => tr.err_ambiguous_unicode,
+            else => tr.err_file_unreadable,
+        }, path }) catch tr.err_file_not_found;
         nav.showMessage(state, path, msg);
         return;
     };
@@ -662,7 +670,7 @@ pub fn openFromSystem(state: *GuiAppState, path: []const u8) void {
 fn previewFolder(state: *GuiAppState, dir_path: []const u8) void {
     const first = (nav.resolveInitialFile(state.io, state.gpa, dir_path) catch null) orelse {
         state.shared.mutex.lockUncancelable(state.io);
-        setErr(state, "nessun file da mostrare nella cartella");
+        setErr(state, i18n.tr().fx_err_no_files);
         state.shared.file_changed = true;
         state.shared.mutex.unlock(state.io);
         return;
@@ -1084,16 +1092,13 @@ pub fn handleMouse(state: *GuiAppState, win: *zrame.Window, event: zrame.MouseEv
 
 // ── Disegno dell'overlay ─────────────────────────────────────────────────────
 
-/// Dimensione umana ("3.4 MB") in `buf`.
-fn fmtSize(buf: []u8, bytes: u64) []const u8 {
-    if (bytes < 1024) return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "";
-    const units = [_][]const u8{ "KB", "MB", "GB", "TB" };
-    var v: f64 = @floatFromInt(bytes);
-    var ui_: usize = 0;
-    v /= 1024.0;
-    while (v >= 1024.0 and ui_ < units.len - 1) : (ui_ += 1) v /= 1024.0;
-    if (v < 10.0) return std.fmt.bufPrint(buf, "{d:.1} {s}", .{ v, units[ui_] }) catch "";
-    return std.fmt.bufPrint(buf, "{d:.0} {s}", .{ v, units[ui_] }) catch "";
+fn sortLabel(mode: thumbs.SortMode) []const u8 {
+    const tr = i18n.tr();
+    return switch (mode) {
+        .name => tr.fx_sort_name,
+        .date => tr.fx_sort_date,
+        .size => tr.fx_sort_size,
+    };
 }
 
 /// Estensione in maiuscolo ("PNG"), o "FILE" se manca.
@@ -1149,6 +1154,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
 
     ui.fillBackdrop(&canvas, W, H, th);
 
+    const tr = i18n.tr();
     // ── Intestazione: "madre / cartella" a sinistra, conteggio + pulsante ordine a destra ──
     const hx = lay.xp + pad;
     const head_base = lay.yp + pad + @divTrunc(header_h - body_lh, 2) + body.ascent;
@@ -1157,19 +1163,19 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
     canvas.fillRoundedRect(@floatFromInt(sb[0]), @floatFromInt(sb[1]), @floatFromInt(sb[2]), @floatFromInt(sb[3]), 8.0, sb_bg);
     const sb_base = sb[1] + @divTrunc(sb[3] - small_lh, 2) + small.ascent;
     if (fx.sorting) {
-        ui.textCentered(buf, W, H, small, sb[0] + @divTrunc(sb[2] - 14, 2), sb_base, fx.sort_mode.label(), th.fg, .{ .max_w = sb[2] - 20 });
+        ui.textCentered(buf, W, H, small, sb[0] + @divTrunc(sb[2] - 14, 2), sb_base, sortLabel(fx.sort_mode), th.fg, .{ .max_w = sb[2] - 20 });
         canvas.drawSpinner(@floatFromInt(sb[0] + sb[2] - 12), @floatFromInt(sb[1] + @divTrunc(sb[3], 2)), 5.5, 1.8, spin_phase, th.spinner);
     } else {
-        ui.textCentered(buf, W, H, small, sb[0] + @divTrunc(sb[2], 2), sb_base, fx.sort_mode.label(), if (fx.sort_mode == .name) th.dim else th.fg, .{ .max_w = sb[2] - 8 });
+        ui.textCentered(buf, W, H, small, sb[0] + @divTrunc(sb[2], 2), sb_base, sortLabel(fx.sort_mode), if (fx.sort_mode == .name) th.dim else th.fg, .{ .max_w = sb[2] - 8 });
     }
 
     var cnt_buf: [48]u8 = undefined;
     const cnt_txt: []const u8 = if (fx.scanning)
-        "Caricamento…"
+        tr.fx_loading
     else if (fx.filter_open and fx.filter_query.len > 0)
         std.fmt.bufPrint(&cnt_buf, "{d} / {d}", .{ vis_n, fx.entries.len }) catch ""
     else
-        std.fmt.bufPrint(&cnt_buf, "{d} {s}", .{ fx.entries.len, if (fx.entries.len == 1) "elemento" else "elementi" }) catch "";
+        i18n.bufPrintPlural(&cnt_buf, .fx_items_count, fx.entries.len, .{ .n = fx.entries.len }) catch "";
     const cnt_w = ui.measure(small, .regular, cnt_txt);
     const cnt_x = sb[0] - 12 - cnt_w;
     if (cnt_x > hx + 40) {
@@ -1178,7 +1184,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
     // Badge discreto «incompleto» in colore warn quando la cartella supera max_entries.
     var trunc_badge_x: i32 = if (cnt_x > hx + 40) cnt_x else sb[0];
     if (fx.truncated) {
-        const btxt = "incompleto";
+        const btxt = tr.badge_incomplete;
         const bpad_x: i32 = 7;
         const bw = ui.measure(small, .regular, btxt) + bpad_x * 2;
         const bh = small_lh + 4;
@@ -1233,13 +1239,13 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         canvas.fillRoundedRect(@floatFromInt(fx0), @floatFromInt(fy0), @floatFromInt(fw), @floatFromInt(fh), @as(f32, @floatFromInt(fh)) / 2.0, th.surface_hi);
         ui.searchIcon(&canvas, @floatFromInt(fx0 + 20), @floatFromInt(fy0 + @divTrunc(fh, 2)), 15.0, paint.Color.rgba(th.dim[0], th.dim[1], th.dim[2], 1.0));
         const no_res = !fx.scanning and fx.filter_query.len > 0 and vis_n == 0;
-        const tag_txt: []const u8 = if (no_res) "nessun risultato" else "";
+        const tag_txt: []const u8 = if (no_res) tr.search_no_results else "";
         const tag_w: i32 = if (tag_txt.len > 0) ui.measure(small, .regular, tag_txt) + 16 else 0;
         const in_x = fx0 + 38;
         const in_max = @max(40, fw - 38 - 14 - tag_w);
         const in_base = fy0 + @divTrunc(fh - body_lh, 2) + body.ascent;
         if (fx.filter_query.len == 0) {
-            _ = ui.text(buf, W, H, body, in_x, in_base, "Filtra file…", th.faint, .{ .max_w = in_max });
+            _ = ui.text(buf, W, H, body, in_x, in_base, tr.fx_filter_placeholder, th.faint, .{ .max_w = in_max });
             drawCaret(&canvas, in_x - 2, fy0, fh, th.fg);
         } else {
             const q = &fx.filter_query;
@@ -1334,11 +1340,11 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const nbase = y + th_h + 9 + body.ascent;
         _ = ui.text(buf, W, H, body, x + 2, nbase, e.name, th.fg, .{ .max_w = tw - 4, .clip = clip });
         var meta_buf: [48]u8 = undefined;
-        const meta: []const u8 = if (e.is_dir) "Cartella" else blk: {
+        const meta: []const u8 = if (e.is_dir) tr.kind_folder else blk: {
             var sz_buf: [24]u8 = undefined;
             const ext_txt = extUpper(&ext_buf, e.name);
             break :blk if (e.size > 0)
-                std.fmt.bufPrint(&meta_buf, "{s} · {s}", .{ ext_txt, fmtSize(&sz_buf, e.size) }) catch ext_txt
+                std.fmt.bufPrint(&meta_buf, "{s} · {s}", .{ ext_txt, info_fmt.compactSize(&sz_buf, e.size) }) catch ext_txt
             else
                 ext_txt;
         };

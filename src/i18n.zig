@@ -205,6 +205,40 @@ pub const Strings = struct {
     search_unsupported: []const u8,
     /// Versione breve di `search_unsupported` su finestra stretta.
     search_unsupported_short: []const u8,
+
+    // Comuni tra schermata iniziale, esploratore e messaggi
+    kind_folder: []const u8,
+    badge_incomplete: []const u8,
+    err_file_not_found: []const u8,
+    err_ambiguous_unicode: []const u8,
+    err_file_unreadable: []const u8,
+
+    // Schermata iniziale (`home.zig`)
+    home_act_explore: []const u8,
+    home_act_youtube: []const u8,
+    home_act_help: []const u8,
+    home_subtitle: []const u8,
+    home_recent_title: []const u8,
+    home_recent_hint: []const u8,
+    home_empty_title: []const u8,
+    home_empty_desc: []const u8,
+    home_update_avail: []const u8,
+    home_update_avail_short: []const u8,
+    home_err_dir_gone: []const u8,
+    home_err_dir_denied: []const u8,
+    home_err_file_gone: []const u8,
+
+    // Esploratore file (`file_explorer.zig`)
+    fx_sort_name: []const u8,
+    fx_sort_date: []const u8,
+    fx_sort_size: []const u8,
+    fx_loading: []const u8,
+    fx_items_count: Plural,
+    fx_filter_placeholder: []const u8,
+    fx_err_dir_denied: []const u8,
+    fx_err_oom: []const u8,
+    fx_err_truncated: []const u8,
+    fx_err_no_files: []const u8,
 };
 
 pub const Field = std.meta.FieldEnum(Strings);

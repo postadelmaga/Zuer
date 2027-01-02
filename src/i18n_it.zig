@@ -173,4 +173,38 @@ pub const strings: Strings = .{
     .search_no_results = "nessun risultato",
     .search_unsupported = "non supportata",
     .search_unsupported_short = "n/d",
+
+    // Comuni tra schermata iniziale, esploratore e messaggi
+    .kind_folder = "Cartella",
+    .badge_incomplete = "incompleto",
+    .err_file_not_found = "File non trovato",
+    .err_ambiguous_unicode = "Più file con questo nome, con gli accenti in forme Unicode diverse: non ne scelgo uno",
+    .err_file_unreadable = "File non leggibile",
+
+    // Schermata iniziale (`home.zig`)
+    .home_act_explore = "Esplora file",
+    .home_act_youtube = "Cerca su YouTube",
+    .home_act_help = "Guida",
+    .home_subtitle = "Trascina qui un file o scegli da dove iniziare",
+    .home_recent_title = "Recenti",
+    .home_recent_hint = "Invio apre · Canc rimuove",
+    .home_empty_title = "Nessun file recente",
+    .home_empty_desc = "Trascina un file o una cartella in questa finestra per aprirlo",
+    .home_update_avail = "Aggiornamento disponibile: Zuer {[ver]s} — dettagli",
+    .home_update_avail_short = "Aggiornamento disponibile",
+    .home_err_dir_gone = "cartella non più disponibile",
+    .home_err_dir_denied = "cartella non accessibile",
+    .home_err_file_gone = "file non più disponibile",
+
+    // Esploratore file (`file_explorer.zig`)
+    .fx_sort_name = "Nome",
+    .fx_sort_date = "Data",
+    .fx_sort_size = "Dim.",
+    .fx_loading = "Caricamento…",
+    .fx_items_count = .{ .one = "{[n]d} elemento", .other = "{[n]d} elementi" },
+    .fx_filter_placeholder = "Filtra file…",
+    .fx_err_dir_denied = "cartella inaccessibile",
+    .fx_err_oom = "memoria esaurita",
+    .fx_err_truncated = "cartella molto grande: mostrate le prime {[max]s} voci",
+    .fx_err_no_files = "nessun file da mostrare nella cartella",
 };
