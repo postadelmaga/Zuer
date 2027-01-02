@@ -5,8 +5,8 @@ What is left to do, and known limits without an issue. The state of each job is 
 
 ## Next
 
-- Other systems, which need the real machines: **#79** scaled decoding on macOS and Windows,
-  **#23** WIC colors, **#5** TUI on Windows, **#67** decoding on an Android phone.
+- Other systems, which need the real machines: **#23** WIC colors, **#5** TUI on Windows,
+  **#67** decoding on an Android phone.
 - Without an issue: Android file access, preview grid and media; the icon inside
   `zuer-gui.exe`; the adaptive Android icon.
 
