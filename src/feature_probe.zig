@@ -36,7 +36,7 @@
 //!                                       ricerca testuale pagina N via plugin PDF
 //!                                       (rettangoli normalizzati 0..1 alto-sinistra)
 //!   feature-probe decode-bench <file> <coarse|full> [giri]
-//!                                       misura tempo mediano e picco RSS di decode
+//!                                       misura tempo mediano e picco di memoria di decode
 //!                                       immagine via plugin (`full` imposta ZUER_GUI=1);
 //!                                       `peak_first_mb` è il picco dopo il primo giro: se
 //!                                       quello finale è molto più alto, si accumula memoria
@@ -529,11 +529,13 @@ fn setEnvVar(name: [*:0]const u8, value: [*:0]const u8) void {
     }
 }
 
-/// Picco di RSS / Working Set del processo corrente in byte.
+/// Picco di memoria del processo corrente in byte.
 /// - Linux: `getrusage(RUSAGE_SELF).ru_maxrss` è in KiB.
-/// - macOS: `getrusage(RUSAGE_SELF).ru_maxrss` è in byte.
+/// - macOS: picco di `phys_footprint` (la «Memoria» di Monitoraggio Attività). Non l'RSS:
+///   conta anche le pagine «reusable», già restituite al sistema, che CoreGraphics tiene
+///   da parte fino a ~1 GB, e così sembra che ogni immagine aperta perda memoria.
 /// - Windows: `K32GetProcessMemoryInfo` → `PeakWorkingSetSize` in byte.
-fn peakRssBytes() u64 {
+fn peakMemoryBytes() u64 {
     if (comptime builtin.os.tag == .windows) {
         const PROCESS_MEMORY_COUNTERS = extern struct {
             cb: u32,
@@ -559,11 +561,15 @@ fn peakRssBytes() u64 {
         pmc.cb = @sizeOf(PROCESS_MEMORY_COUNTERS);
         if (w.K32GetProcessMemoryInfo(w.GetCurrentProcess(), &pmc, pmc.cb) == 0) return 0;
         return @intCast(pmc.PeakWorkingSetSize);
-    } else if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+    } else if (comptime builtin.os.tag == .macos) {
+        var info: std.c.task_vm_info_data_t = std.mem.zeroes(std.c.task_vm_info_data_t);
+        var count = std.c.TASK.VM.INFO_COUNT;
+        if (std.c.task_info(std.c.mach_task_self(), std.c.TASK.VM.INFO, @ptrCast(&info), &count) != 0) return 0;
+        return @intCast(@max(info.ledger_phys_footprint_peak, 0));
+    } else if (comptime builtin.os.tag == .linux) {
         var ru: std.c.rusage = std.mem.zeroes(std.c.rusage);
         if (std.c.getrusage(std.c.rusage.SELF, &ru) != 0) return 0;
-        const raw: u64 = @intCast(@max(ru.maxrss, 0));
-        return if (comptime builtin.os.tag == .macos) raw else raw * 1024;
+        return @as(u64, @intCast(@max(ru.maxrss, 0))) * 1024;
     } else {
         return 0;
     }
@@ -612,21 +618,20 @@ fn probeDecodeBench(io: std.Io, gpa: std.mem.Allocator, path: []const u8, mode: 
             else => return report(false, "decode-bench {s}: non è un'immagine", .{base}),
         }
         times[i] = @intCast(@max(dt_ns, 0));
-        if (i == 0) peak_first = peakRssBytes();
+        if (i == 0) peak_first = peakMemoryBytes();
     }
 
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
     const median_ns = times[runs / 2];
     const min_ns = times[0];
     const max_ns = times[runs - 1];
-    const peak_bytes = peakRssBytes();
-    const peak_kb = peak_bytes / 1024;
+    const peak_bytes = peakMemoryBytes();
     const peak_mb = @as(f64, @floatFromInt(peak_bytes)) / (1024.0 * 1024.0);
 
     var buf: [1024]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &buf);
     out.interface.print(
-        "file={s} mode={s} runs={d} median_ms={d:.1} min_ms={d:.1} max_ms={d:.1} peak_first_mb={d:.1} peak_rss_kb={d} peak_rss_mb={d:.1} width={d} height={d} orig_width={d} orig_height={d}\n",
+        "file={s} mode={s} runs={d} median_ms={d:.1} min_ms={d:.1} max_ms={d:.1} peak_first_mb={d:.1} peak_mb={d:.1} width={d} height={d} orig_width={d} orig_height={d}\n",
         .{
             base,
             mode,
@@ -635,7 +640,6 @@ fn probeDecodeBench(io: std.Io, gpa: std.mem.Allocator, path: []const u8, mode: 
             @as(f64, @floatFromInt(min_ns)) / 1e6,
             @as(f64, @floatFromInt(max_ns)) / 1e6,
             @as(f64, @floatFromInt(peak_first)) / (1024.0 * 1024.0),
-            peak_kb,
             peak_mb,
             width,
             height,

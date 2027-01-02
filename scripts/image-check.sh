@@ -428,7 +428,8 @@ OUT="$(run decode-bench "$(W "$TMP/grande4k.jpg")" full 10)"; echo "$OUT"
 "$PY" -c '
 import re, sys
 kv = dict(re.findall(r"(\w+)=(\S+)", sys.argv[1]))
-sys.exit(float(kv["peak_rss_mb"]) - float(kv["peak_first_mb"]) > 120)' "$OUT" || { echo "FALLITO: la memoria cresce a ogni immagine aperta"; FAIL=1; }
+first, last = float(kv["peak_first_mb"]), float(kv["peak_mb"])
+sys.exit(first <= 0 or last - first > 120)' "$OUT" || { echo "FALLITO: la memoria cresce a ogni immagine aperta (o non è stata misurata)"; FAIL=1; }
 
 # Orientamento EXIF 6 (90° orario): dimensioni e originali scambiati, angoli ruotati una sola volta.
 check_bench "$TMP/grande4k-o6.jpg" full   "width=2048 height=4096 orig_width=4096 orig_height=8192"

@@ -93,9 +93,9 @@ const Srgb = struct {
 };
 
 /// Pool di autorelease del runtime Objective-C. ImageIO e CoreGraphics vi lasciano
-/// oggetti temporanei (anche i pixel della miniatura) che si liberano solo allo
-/// svuotamento: i thread che decodificano non hanno un run loop che lo faccia, e
-/// senza un pool nostro la memoria crescerebbe a ogni immagine.
+/// eventuali oggetti temporanei, liberati solo allo svuotamento: i thread che
+/// decodificano non hanno un run loop che lo faccia. È una cautela: con JPEG su
+/// macOS 15 la memoria occupata è la stessa anche senza.
 const Pool = struct {
     objc_autoreleasePoolPush: *const fn () callconv(.c) ?*anyopaque,
     objc_autoreleasePoolPop: *const fn (?*anyopaque) callconv(.c) void,
