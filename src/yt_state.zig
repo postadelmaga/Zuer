@@ -7,7 +7,6 @@
 const std = @import("std");
 const zicro = @import("zicro");
 const card_grid = @import("card_grid.zig");
-const ytdlp = @import("ytdlp.zig");
 const yt_vtt = @import("yt_vtt.zig");
 
 /// Un risultato di ricerca o voce in coda (stringhe e miniatura possedute).
@@ -113,6 +112,9 @@ pub const YtState = struct {
     searching: bool = false,
     opening: bool = false,
     err: ?[]u8 = null,
+    /// Vero quando `err` segnala l'assenza di `yt-dlp` (sostituisce il vecchio
+    /// confronto di stringa su `ytdlp.missing_msg`).
+    err_ytdlp_missing: bool = false,
     gen: u32 = 0,
     swallow_text: bool = false,
     follow_sel: bool = false,
@@ -172,6 +174,7 @@ pub const YtState = struct {
         yt.results = &.{};
         if (yt.err) |e| gpa.free(e);
         yt.err = null;
+        yt.err_ytdlp_missing = false;
         for (yt.queue.items) |r| freeResult(gpa, r);
         yt.queue.deinit(gpa);
         yt.clearCurrentStream(gpa);
@@ -213,8 +216,7 @@ pub fn queuePos(yt: *const YtState, id: []const u8) usize {
 
 /// L'errore mostrato è "yt-dlp non trovato" (la riga di stato porta al download).
 pub fn missingShown(yt: *const YtState) bool {
-    const e = yt.err orelse return false;
-    return !yt.opening and std.mem.eql(u8, e, ytdlp.missing_msg);
+    return !yt.opening and yt.err != null and yt.err_ytdlp_missing;
 }
 
 /// Riga di stato sotto i chip: errore, apertura in corso o coda vuota.

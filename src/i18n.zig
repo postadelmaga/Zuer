@@ -239,6 +239,32 @@ pub const Strings = struct {
     fx_err_oom: []const u8,
     fx_err_truncated: []const u8,
     fx_err_no_files: []const u8,
+
+    // Ricerca YouTube (`yt_search.zig`, `yt_backend.zig`)
+    yt_search_placeholder: []const u8,
+    yt_queue_chip: []const u8,
+    yt_opening_stream: []const u8,
+    yt_queue_empty: []const u8,
+    yt_empty_prompt: []const u8,
+    yt_empty_press_enter: []const u8,
+    yt_hint_queue: []const u8,
+    yt_hint_open_page: []const u8,
+    yt_hint_close: []const u8,
+    yt_queued_badge: []const u8,
+    yt_queued_badge_short: []const u8,
+    yt_err_missing_mac: []const u8,
+    yt_err_missing_win: []const u8,
+    yt_err_missing_linux: []const u8,
+    yt_err_search_start: []const u8,
+    yt_err_search_timeout: []const u8,
+    yt_err_not_runnable: []const u8,
+    yt_err_search_failed: []const u8,
+    yt_err_open_start: []const u8,
+    yt_err_stream_dropped: []const u8,
+    yt_err_resolve_timeout: []const u8,
+    yt_err_resolve_canceled: []const u8,
+    yt_err_not_playable: []const u8,
+    yt_err_no_url: []const u8,
 };
 
 pub const Field = std.meta.FieldEnum(Strings);

@@ -16,14 +16,6 @@ const is_mac = builtin.os.tag == .macos;
 /// Pagina di download (binari per Windows, macOS e Linux).
 pub const download_url = "https://github.com/yt-dlp/yt-dlp/releases/latest";
 
-/// Messaggio per l'overlay quando yt-dlp non si trova: come installarlo su questo
-/// OS. Il link è a parte (`download_url`): l'overlay lo mostra e lo apre al clic.
-pub const missing_msg = switch (builtin.os.tag) {
-    .macos => "yt-dlp non trovato: brew install yt-dlp, oppure scaricalo (clic qui)",
-    .windows => "yt-dlp non trovato: winget install yt-dlp, oppure scaricalo (clic qui)",
-    else => "yt-dlp non trovato: installa il pacchetto yt-dlp, oppure scaricalo (clic qui)",
-};
-
 /// Nomi dell'eseguibile, in ordine. `yt-dlp_macos` è il nome del binario
 /// universale nelle release: chi lo scarica e non lo rinomina va trovato lo stesso.
 const names: []const []const u8 = switch (builtin.os.tag) {

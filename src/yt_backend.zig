@@ -25,6 +25,7 @@ const ytdlp = @import("ytdlp.zig");
 const yt_queue = @import("yt_queue.zig");
 const yt_vtt = @import("yt_vtt.zig");
 const yt_state = @import("yt_state.zig");
+const i18n = @import("i18n.zig");
 
 const Result = yt_state.Result;
 const YtState = yt_state.YtState;
@@ -79,13 +80,25 @@ fn invalidateResults(state: *GuiAppState) void {
     yt.scroll.reset();
     if (yt.err) |e| state.gpa.free(e);
     yt.err = null;
+    yt.err_ytdlp_missing = false;
+}
+
+/// Messaggio di yt-dlp mancante per il sistema corrente.
+fn missingYtDlpMsg() []const u8 {
+    const tr = i18n.tr();
+    return switch (builtin.os.tag) {
+        .macos => tr.yt_err_missing_mac,
+        .windows => tr.yt_err_missing_win,
+        else => tr.yt_err_missing_linux,
+    };
 }
 
 /// Installa un messaggio d'errore (copiato). Con `shared.mutex` acquisito.
-fn setErr(state: *GuiAppState, msg: []const u8) void {
+fn setErr(state: *GuiAppState, msg: []const u8, ytdlp_missing: bool) void {
     const yt = &state.shared.yt;
     if (yt.err) |e| state.gpa.free(e);
     yt.err = state.gpa.dupe(u8, msg) catch null;
+    yt.err_ytdlp_missing = ytdlp_missing and yt.err != null;
 }
 
 // ── Editing della textbox ────────────────────────────────────────────────────
@@ -207,7 +220,7 @@ pub fn startSearch(state: *GuiAppState) void {
     const t = std.Thread.spawn(.{}, searchWorker, .{ state, q, yt.gen }) catch {
         state.gpa.free(q);
         yt.searching = false;
-        setErr(state, "impossibile avviare la ricerca");
+        setErr(state, i18n.tr().yt_err_search_start, false);
         return;
     };
     t.detach();
@@ -223,7 +236,7 @@ fn searchWorker(state: *GuiAppState, query: []u8, gen: u32) void {
     defer state.gpa.free(spec);
 
     const exe = ytdlp.find(state.gpa, state.io) orelse {
-        finishSearchErr(state, gen, ytdlp.missing_msg);
+        finishSearchErr(state, gen, missingYtDlpMsg(), true);
         return;
     };
     defer state.gpa.free(exe);
@@ -235,12 +248,13 @@ fn searchWorker(state: *GuiAppState, query: []u8, gen: u32) void {
         "%(id)s\t%(title).96s\t%(duration_string)s\t%(channel).40s",
         spec,
     }, 25_000) catch |e| {
-        finishSearchErr(state, gen, if (e == error.Timeout) "ricerca scaduta (rete?)" else "yt-dlp non eseguibile");
+        const tr = i18n.tr();
+        finishSearchErr(state, gen, if (e == error.Timeout) tr.yt_err_search_timeout else tr.yt_err_not_runnable, false);
         return;
     };
     defer res.deinit(state.gpa);
     if (res.exit_code != 0) {
-        finishSearchErr(state, gen, "ricerca fallita (yt-dlp)");
+        finishSearchErr(state, gen, i18n.tr().yt_err_search_failed, false);
         return;
     }
 
@@ -257,7 +271,9 @@ fn searchWorker(state: *GuiAppState, query: []u8, gen: u32) void {
         // canonica, come per i link incollati. Un `../` qui scriverebbe fuori.
         if (validVideoId(id) == null or id.len != 11) continue;
         const rid = state.gpa.dupe(u8, id) catch continue;
-        const rtitle = state.gpa.dupe(u8, if (title.len > 0) title else "(senza titolo)") catch {
+        // Se il titolo manca, usa l'id (neutro rispetto alla lingua, così in
+        // `ytqueue.tsv` non finisce mai un testo tradotto).
+        const rtitle = state.gpa.dupe(u8, if (title.len > 0) title else id) catch {
             state.gpa.free(rid);
             continue;
         };
@@ -297,7 +313,7 @@ fn searchWorker(state: *GuiAppState, query: []u8, gen: u32) void {
         yt.sel = if (owned.len > 0) 0 else -1;
         yt.scroll.reset();
         yt.searching = false;
-        if (owned.len == 0) setErr(state, "nessun risultato");
+        if (owned.len == 0) setErr(state, i18n.tr().search_no_results, false);
         state.shared.file_changed = true;
         installed = owned.len > 0;
     }
@@ -314,13 +330,13 @@ fn searchWorker(state: *GuiAppState, query: []u8, gen: u32) void {
     }
 }
 
-fn finishSearchErr(state: *GuiAppState, gen: u32, msg: []const u8) void {
+fn finishSearchErr(state: *GuiAppState, gen: u32, msg: []const u8, ytdlp_missing: bool) void {
     state.shared.mutex.lockUncancelable(state.io);
     defer state.shared.mutex.unlock(state.io);
     const yt = &state.shared.yt;
     if (gen != yt.gen) return;
     yt.searching = false;
-    setErr(state, msg);
+    setErr(state, msg, ytdlp_missing);
     state.shared.file_changed = true;
 }
 
@@ -466,6 +482,7 @@ fn startOpen(state: *GuiAppState, id: []u8, title: ?[]u8, resume_s: f64, height:
     if (yt.err) |e| {
         state.gpa.free(e);
         yt.err = null;
+        yt.err_ytdlp_missing = false;
     }
     state.shared.file_changed = true;
     // Da qui lo stream è la navigazione più recente: un file ancora in
@@ -476,7 +493,7 @@ fn startOpen(state: *GuiAppState, id: []u8, title: ?[]u8, resume_s: f64, height:
         state.gpa.free(id);
         if (title) |tt| state.gpa.free(tt);
         yt.opening = false;
-        setErr(state, "impossibile avviare l'apertura");
+        setErr(state, i18n.tr().yt_err_open_start, false);
         return;
     };
     t.detach();
@@ -550,7 +567,7 @@ pub fn streamFailed(state: *GuiAppState, at_s: f64) bool {
     const now = zicro.widget.nowMs();
     if (yt.fail_reopen_ms != 0 and now - yt.fail_reopen_ms < fail_retry_ms) {
         yt.setActive(true);
-        setErr(state, "lo stream si è interrotto");
+        setErr(state, i18n.tr().yt_err_stream_dropped, false);
         state.shared.file_changed = true;
         return true;
     }
@@ -890,7 +907,7 @@ fn browserWorker(state: *GuiAppState, url: []u8) void {
     state.gpa.free(url);
 }
 
-fn finishOpenErr(state: *GuiAppState, gen: u32, msg: []const u8) void {
+fn finishOpenErr(state: *GuiAppState, gen: u32, msg: []const u8, ytdlp_missing: bool) void {
     state.shared.mutex.lockUncancelable(state.io);
     defer state.shared.mutex.unlock(state.io);
     state.shared.yt.opening = false;
@@ -905,21 +922,22 @@ fn finishOpenErr(state: *GuiAppState, gen: u32, msg: []const u8) void {
     // altrimenti l'errore resterebbe muto.
     state.shared.loading = false;
     state.shared.yt.setActive(true);
-    setErr(state, msg);
+    setErr(state, msg, ytdlp_missing);
     state.shared.file_changed = true;
 }
 
 const ResolveError = error{ YtDlpMissing, Timeout, Canceled, NotRunnable, NotPlayable, NoUrl, OutOfMemory };
 
 fn resolveErrMsg(e: ResolveError) []const u8 {
+    const tr = i18n.tr();
     return switch (e) {
-        error.YtDlpMissing => ytdlp.missing_msg,
-        error.Timeout => "risoluzione stream scaduta",
-        error.Canceled => "risoluzione annullata",
-        error.NotRunnable => "yt-dlp non eseguibile",
-        error.NotPlayable => "video non riproducibile (yt-dlp)",
-        error.NoUrl => "nessun URL dallo stream",
-        error.OutOfMemory => "memoria esaurita",
+        error.YtDlpMissing => missingYtDlpMsg(),
+        error.Timeout => tr.yt_err_resolve_timeout,
+        error.Canceled => tr.yt_err_resolve_canceled,
+        error.NotRunnable => tr.yt_err_not_runnable,
+        error.NotPlayable => tr.yt_err_not_playable,
+        error.NoUrl => tr.yt_err_no_url,
+        error.OutOfMemory => tr.fx_err_oom,
     };
 }
 
@@ -1101,7 +1119,7 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
         from_pf = false;
         break :blk resolve(state.gpa, state.io, id, height, null) catch |e| {
             if (title_opt) |t| state.gpa.free(t);
-            finishOpenErr(state, gen, resolveErrMsg(e));
+            finishOpenErr(state, gen, resolveErrMsg(e), e == error.YtDlpMissing);
             return;
         };
     };
@@ -1114,7 +1132,7 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
             state.gpa.free(t);
         }
         break :title state.gpa.dupe(u8, if (res.title.len > 0) res.title else "YouTube") catch {
-            finishOpenErr(state, gen, "memoria esaurita");
+            finishOpenErr(state, gen, i18n.tr().fx_err_oom, false);
             return;
         };
     };
@@ -1134,7 +1152,7 @@ fn openWorker(state: *GuiAppState, id: []u8, title_opt: ?[]u8, resume_s: f64, he
             } else |_| {}
         }
         state.gpa.free(title);
-        finishOpenErr(state, gen, @errorName(e));
+        finishOpenErr(state, gen, @errorName(e), false);
         return;
     };
     const vurl = res.vurl;

@@ -5,6 +5,7 @@
 //! miniature, streaming e sottotitoli in `yt_backend.zig` (#85).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const has_video = build_options.video;
 const zrame = @import("zrame");
@@ -19,6 +20,9 @@ const GuiAppState = gui_state_mod.GuiAppState;
 const ytdlp = @import("ytdlp.zig");
 const yt_state = @import("yt_state.zig");
 const yt_backend = @import("yt_backend.zig");
+const i18n = @import("i18n.zig");
+
+const mod_prefix = if (builtin.os.tag == .macos) "⌘" else "Ctrl+";
 
 const quality_heights = yt_state.quality_heights;
 const quality_labels = yt_state.quality_labels;
@@ -323,6 +327,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
 
     ui.fillBackdrop(&canvas, W, H, th);
 
+    const tr = i18n.tr();
     // ── Campo di ricerca: pillola con la lente, testo proporzionale ────────
     const fx0 = lay.xp + pad;
     const fy0 = lay.yp + pad;
@@ -333,7 +338,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
     const in_max = fw - 46 - input_h; // a destra lo spinner
     const in_base = fy0 + @divTrunc(input_h - body_lh, 2) + body.ascent;
     if (yt.query.len == 0) {
-        _ = ui.text(buf, W, H, body, in_x, in_base, "Cerca su YouTube", th.faint, .{ .max_w = in_max });
+        _ = ui.text(buf, W, H, body, in_x, in_base, tr.yt_search_placeholder, th.faint, .{ .max_w = in_max });
         if (yt.sel < 0) drawCaret(&canvas, in_x - 3, fy0, th.fg);
     } else {
         // La vista scorre quanto basta a tenere il caret dentro il campo.
@@ -374,7 +379,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const qtb = rc[1] + @divTrunc(lay.ctrl.chip_h - small_lh, 2) + small.ascent;
         canvas.fillRoundedRect(@floatFromInt(rc[0] - 3), @floatFromInt(rc[1] - 3), @floatFromInt(rc[2] + 6), @floatFromInt(rc[3] + 6), 9.0, if (yt.show_queue) th.surface_hi else th.surface);
         const lab_rgb = if (yt.show_queue) th.fg else th.dim;
-        const lw = ui.text(buf, W, H, small, rc[0] + 12, qtb, "Coda", lab_rgb, .{});
+        const lw = ui.text(buf, W, H, small, rc[0] + 12, qtb, tr.yt_queue_chip, lab_rgb, .{});
         if (yt.queue.items.len > 0) {
             var nb: [12]u8 = undefined;
             const ns = std.fmt.bufPrint(&nb, "{d}", .{yt.queue.items.len}) catch "";
@@ -393,9 +398,11 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const sx = lay.xp + pad + 4;
         const smax = lay.wp - pad * 2 - 8;
         if (yt.opening) {
-            _ = ui.text(buf, W, H, small, sx, sbase, "Apertura dello stream…", th.dim, .{ .max_w = smax });
+            _ = ui.text(buf, W, H, small, sx, sbase, tr.yt_opening_stream, th.dim, .{ .max_w = smax });
         } else if (yt.err == null) {
-            _ = ui.text(buf, W, H, small, sx, sbase, "La coda è vuota: tasto destro (o Ctrl+Invio) su un video per aggiungerlo", th.dim, .{ .max_w = smax });
+            var qeb: [128]u8 = undefined;
+            const qe = i18n.bufPrint(&qeb, .yt_queue_empty, .{ .mod = mod_prefix }) catch "";
+            _ = ui.text(buf, W, H, small, sx, sbase, qe, th.dim, .{ .max_w = smax });
         } else if (yt.err) |e| {
             const used = ui.text(buf, W, H, small, sx, sbase, e, th.err, .{ .max_w = smax });
             // Il link per esteso dopo il messaggio, se c'è posto: si legge anche
@@ -413,11 +420,13 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const top = lay.yp + pad + input_h + lay.ctrl.band_h;
         const cy = top + @divTrunc(@as(i32, @intCast(H)) - top, 3);
         const cx = lay.xp + @divTrunc(lay.wp, 2);
-        ui.textCentered(buf, W, H, body, cx, cy, if (yt.query.len == 0) "Cerca un video e premi Invio" else "Premi Invio per cercare", th.dim, .{ .max_w = lay.wp });
+        ui.textCentered(buf, W, H, body, cx, cy, if (yt.query.len == 0) tr.yt_empty_prompt else tr.yt_empty_press_enter, th.dim, .{ .max_w = lay.wp });
+        var open_hint_buf: [96]u8 = undefined;
+        const open_hint = i18n.bufPrint(&open_hint_buf, .yt_hint_open_page, .{ .mod = mod_prefix }) catch "";
         const hints = [_][]const u8{
-            "Tasto destro su un video: aggiungi alla coda",
-            "Ctrl+O: apri la pagina su YouTube",
-            "Esc: chiudi",
+            tr.yt_hint_queue,
+            open_hint,
+            tr.yt_hint_close,
         };
         for (hints, 0..) |h, k| {
             ui.textCentered(buf, W, H, small, cx, cy + 14 + body_lh + @as(i32, @intCast(k)) * (small_lh + 6), h, th.faint, .{ .max_w = lay.wp });
@@ -454,7 +463,7 @@ pub fn drawOverlay(buf: []u8, W: u32, H: u32, scale: f32, state: *GuiAppState, f
         const qn = queuePos(yt, r.id);
         if (qn > 0) {
             var qb: [24]u8 = undefined;
-            const qlab = (if (yt.show_queue) std.fmt.bufPrint(&qb, "#{d}", .{qn}) else std.fmt.bufPrint(&qb, "In coda · {d}", .{qn})) catch "In coda";
+            const qlab = (if (yt.show_queue) std.fmt.bufPrint(&qb, "#{d}", .{qn}) else i18n.bufPrint(&qb, .yt_queued_badge, .{ .n = qn })) catch tr.yt_queued_badge_short;
             const bw = ui.measure(small, .regular, qlab) + 14;
             const bh = small_lh + 6;
             canvas.fillRoundedRect(@floatFromInt(x + 8), @floatFromInt(y + 8), @floatFromInt(bw), @floatFromInt(bh), @as(f32, @floatFromInt(bh)) / 2.0, th.accent);
