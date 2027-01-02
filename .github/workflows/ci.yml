@@ -150,8 +150,37 @@ jobs:
         run: |
           zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast --prefix zig-out/win
           test -f zig-out/win/bin/zuer-gui.exe
+          zig build feature-probe -Dtarget=x86_64-windows -Doptimize=ReleaseFast --prefix zig-out/win
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-bin
+          path: Zuer/zig-out/win/bin
+          retention-days: 1
       - name: Cross-build macOS (aarch64-macos.13.0)
         working-directory: Zuer
         run: |
           zig build -Dtarget=aarch64-macos.13.0 -Doptimize=ReleaseFast --prefix zig-out/mac
           test -f zig-out/mac/bin/zuer-gui
+
+  # Le immagini coi codec veri di Windows: il runner Windows 11 ha già HEIF, HEVC e AV1
+  # dello Store, che quelli Server non hanno (i binari x64 girano in emulazione). Senza, i
+  # colori di HEIC e AVIF non li guarda nessuno (#23).
+  windows-images:
+    needs: cross
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-bin
+          path: bin
+      - name: image-check
+        shell: bash
+        env:
+          ZUER_HEIF_REQUIRED: 1
+        run: scripts/image-check.sh "$PWD/bin/feature-probe.exe" "$PWD/tests/images"

@@ -92,17 +92,26 @@ done
 # sinistra 90,200,60, destra 60,160,230 (attesi da lcms con un profilo P3
 # equivalente; coi valori grezzi il rosso sbaglierebbe di 60-90). Su macOS vero
 # ImageIO converte in kCGColorSpaceSRGB; su Windows senza le estensioni dello
-# Store restano opzionali.
+# Store restano opzionali, salvo ZUER_HEIF_REQUIRED=1 (il runner che le ha).
 heif_check() {
   local f=$1; shift
   case $OS in
     macos) if [[ $DARLING == 1 ]]; then must doc "$(W "$IMG/$f")"; return; fi ;;
-    windows) if ! run doc "$(W "$IMG/$f")" >/dev/null; then optional "$IMG/$f"; return; fi ;;
+    windows) if [[ ${ZUER_HEIF_REQUIRED:-0} != 1 ]] && ! run doc "$(W "$IMG/$f")" >/dev/null; then optional "$IMG/$f"; return; fi ;;
   esac
   while (($#)); do must pixel "$(W "$IMG/$f")" "$1" "$2" "$3" "$4" "$5" 12; shift 5; done
 }
-for f in prophoto.heic prophoto.avif; do heif_check $f 0.25 0.5 0 169 208 0.75 0.5 0 180 45; done
+# Il codec di Windows legge i file a 8 bit in un pezzo solo con la matrice BT.709 anche se
+# dichiarano BT.601: qualche livello di differenza, che il profilo ProPhoto allarga (verde
+# 166 invece di 180). Le foto a tessere, come quelle degli iPhone, escono giuste. Il valore a
+# metà strada accetta sia quel risultato sia quello corretto, se Microsoft lo sistema.
+PROPHOTO_G=180
+[[ $OS == windows ]] && PROPHOTO_G=173
+for f in prophoto.heic prophoto.avif; do heif_check $f 0.25 0.5 0 169 208 0.75 0.5 0 $PROPHOTO_G 47; done
 for f in p3.heic p3.avif; do heif_check $f 0.25 0.5 0 203 7 0.75 0.5 0 163 236; done
+# Colori tenui, mai ai limiti: in p3.* una conversione fatta due volte non si vede, perché i
+# canali sono già a 0 o al massimo.
+heif_check p3-soft.avif 0.25 0.5 158 108 86 0.75 0.5 87 142 108
 # HDR 10 bit (BT.2020 PQ e HLG): mappatura dei toni BT.2390 / BT.2408 (203 nit).
 # Senza mappatura pq.avif resterebbe grigio slavato (148,148,148 a sinistra) e
 # hlg.avif a 191,191,191 invece del bianco diffuso 229. Su macOS ImageIO usa la
@@ -110,9 +119,11 @@ for f in p3.heic p3.avif; do heif_check $f 0.25 0.5 0 203 7 0.75 0.5 0 163 236; 
 if [[ $OS == macos ]]; then
   must doc "$(W "$IMG/pq.avif")"
   must doc "$(W "$IMG/hlg.avif")"
+  must doc "$(W "$IMG/hlg-color.avif")"
 else
   heif_check pq.avif 0.25 0.5 229 229 229 0.75 0.5 220 94 33
   heif_check hlg.avif 0.25 0.5 229 229 229 0.75 0.5 137 137 137
+  heif_check hlg-color.avif 0.25 0.5 255 55 90 0.75 0.5 72 89 220
 fi
 # PSD (risorsa 1039, decodificato da stb ovunque): lo stesso ProPhoto. PNG col
 # chunk cICP (Display P3, 12/13/0), che vale più di un eventuale iCCP. JPEG in

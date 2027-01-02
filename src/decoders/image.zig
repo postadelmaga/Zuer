@@ -119,8 +119,9 @@ pub fn decodeWithMax(path: []const u8, file_bytes: []const u8, filename: []const
 
     if (decodeSystem(file_bytes, filename, max_dim, allocator)) |sys| {
         // ImageIO su macOS converte già verso sRGB (`kCGColorSpaceSRGB`). Su
-        // Windows WIC consegna di solito i valori del file; se il frame nativo è
-        // float scRGB, `IWICFormatConverter` ha già prodotto sRGB (`color_managed`).
+        // Windows WIC consegna di solito i valori del file; HEIF e AVIF coi colori
+        // scritti come codici, HDR compreso, arrivano invece già in sRGB
+        // (`color_managed`, vedi `wic_decode.c`).
         return .{ .image = if (sys.color_managed) sys.img else toSrgb(sys.img, file_bytes, filename, allocator) };
     } else |e| {
         if (e == error.ImageTooLarge or e == error.OutOfMemory) return errResult(allocator, e, null);
@@ -271,7 +272,15 @@ const wic = if (is_windows) struct {
         orig_w: *c_int,
         orig_h: *c_int,
         already_srgb: *c_int,
+        hdr_rows: ?*const fn (ctx: ?*anyopaque, src: [*]const f16, dst: [*]u8, n: usize) callconv(.c) void,
+        hdr_ctx: ?*anyopaque,
     ) c_int;
+
+    /// Da passare come `hdr_rows`; `ctx` è un `icc.ScRgbTransform`.
+    fn hdrRows(ctx: ?*anyopaque, src: [*]const f16, dst: [*]u8, n: usize) callconv(.c) void {
+        const t: *const icc.ScRgbTransform = @ptrCast(@alignCast(ctx.?));
+        t.apply(src, dst, n);
+    }
 } else struct {};
 const imageio = if (is_macos) @import("image_imageio.zig") else struct {};
 
@@ -359,6 +368,17 @@ fn decodeSystem(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
         var already_srgb: c_int = 0;
         const is_heif: c_int = if (isoBrand(file_bytes) != null) 1 else 0;
         const is_tiff: c_int = if (icc.isTiff(file_bytes)) 1 else 0;
+        // HEIF/AVIF con PQ o HLG: i toni li mappa `icc`, come sugli altri sistemi.
+        const hdr: ?*icc.ScRgbTransform = blk: {
+            if (is_heif == 0) break :blk null;
+            const c = icc.cicp(file_bytes) orelse break :blk null;
+            if (!icc.isHdr(c)) break :blk null;
+            const t = try allocator.create(icc.ScRgbTransform);
+            if (t.init(c)) break :blk t;
+            allocator.destroy(t);
+            break :blk null;
+        };
+        defer if (hdr) |t| allocator.destroy(t);
         const wic_max: c_int = if (scaledDecodeEnabled()) @intCast(@min(max_dim, std.math.maxInt(c_int))) else 0;
         const rc = wic.zuer_wic_rgba(
             file_bytes.ptr,
@@ -374,6 +394,8 @@ fn decodeSystem(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
             &orig_w,
             &orig_h,
             &already_srgb,
+            if (hdr != null) &wic.hdrRows else null,
+            hdr,
         );
         var img = try finishC(rc, px, w, h, filename, max_dim, allocator);
         if (orig_w > 0 and orig_h > 0) {
@@ -508,6 +530,8 @@ fn decodeNative(file_bytes: []const u8, filename: []const u8, max_dim: usize, al
                             &orig_w_c,
                             &orig_h_c,
                             &already_srgb,
+                            null,
+                            null,
                         );
                         switch (rc) {
                             0 => if (px) |p| {

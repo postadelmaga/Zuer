@@ -360,25 +360,29 @@ pub const HdrTransform = struct {
                 return .{ 0, 0, 0 };
             }
             const ootf: f32 = @as(f32, @floatCast(hdr_peak_nits)) * std.math.pow(f32, ys, 0.2);
-            const rn = rs * ootf;
-            const gn = gs * ootf;
-            const bn = bs * ootf;
-            const m_nits = @max(rn, @max(gn, bn));
-            const gain: f32 = if (m_nits <= t.ks_nits)
-                @as(f32, @floatCast(1.0 / hdr_sdr_white_nits))
-            else if (m_nits >= @as(f32, @floatCast(hdr_peak_nits)))
-                1.0 / m_nits
-            else blk: {
-                const u = (m_nits - t.ks_nits) / (@as(f32, @floatCast(hdr_peak_nits)) - t.ks_nits);
-                const pos = u * @as(f32, hdr_lut_n - 1);
-                const idx: usize = @min(@as(usize, @intFromFloat(pos)), hdr_lut_n - 2);
-                const frac = pos - @as(f32, @floatFromInt(idx));
-                break :blk t.gain_lut[idx] + (t.gain_lut[idx + 1] - t.gain_lut[idx]) * frac;
-            };
-            r_sdr = rn * gain;
-            g_sdr = gn * gain;
-            b_sdr = bn * gain;
+            return t.mapNits(rs * ootf, gs * ootf, bs * ootf);
         }
+        return t.encode(r_sdr, g_sdr, b_sdr);
+    }
+
+    /// Nit nei primari sorgente → sRGB 8 bit. Solo con la tabella di HLG, che va per nit.
+    inline fn mapNits(t: *const HdrTransform, rn: f32, gn: f32, bn: f32) [3]u8 {
+        const m_nits = @max(rn, @max(gn, bn));
+        const gain: f32 = if (m_nits <= t.ks_nits)
+            @as(f32, @floatCast(1.0 / hdr_sdr_white_nits))
+        else if (m_nits >= @as(f32, @floatCast(hdr_peak_nits)))
+            1.0 / m_nits
+        else blk: {
+            const u = (m_nits - t.ks_nits) / (@as(f32, @floatCast(hdr_peak_nits)) - t.ks_nits);
+            const pos = u * @as(f32, hdr_lut_n - 1);
+            const idx: usize = @min(@as(usize, @intFromFloat(pos)), hdr_lut_n - 2);
+            const frac = pos - @as(f32, @floatFromInt(idx));
+            break :blk t.gain_lut[idx] + (t.gain_lut[idx + 1] - t.gain_lut[idx]) * frac;
+        };
+        return t.encode(rn * gain, gn * gain, bn * gain);
+    }
+
+    inline fn encode(t: *const HdrTransform, r_sdr: f32, g_sdr: f32, b_sdr: f32) [3]u8 {
         const m = t.m;
         var out: [3]u8 = undefined;
         inline for (0..3) |c| {
@@ -417,6 +421,62 @@ pub const HdrTransform = struct {
             const b16: u16 = (@as(u16, rgba8[i + 2]) << 8) | rgba8[i + 2];
             rgba8[i..][0..3].* = t.mapPixel(r16, g16, b16);
         }
+    }
+};
+
+/// HDR come lo consegna il codec HEIF/AVIF di Windows: scRGB lineare (primari sRGB,
+/// 1,0 = 80 nit) a 16 bit in virgola mobile → sRGB 8 bit, con la stessa mappatura di
+/// `HdrTransform`. Il PQ è in nit veri. L'HLG no: misurato sui runner (Windows Server
+/// 2025 e Windows 11 ARM), il codec usa picco 10000 nit e gamma 1,1 al posto dei 1000 nit
+/// e 1,2 di BT.2100, e a 8 bit l'immagine risultava quasi nera. Grande: sullo heap.
+pub const ScRgbTransform = struct {
+    hdr: HdrTransform,
+    /// Lineare sRGB → lineare nei primari sorgente.
+    inv: [3][3]f32,
+    is_hlg: bool,
+
+    pub fn init(t: *ScRgbTransform, c: Cicp) bool {
+        if (!isHdr(c)) return false;
+        // La tabella per nit serve a tutti e due i casi: è quella di HLG.
+        if (!t.hdr.init(.{ .primaries = c.primaries, .transfer = 18 })) return false;
+        var m: [3][3]f64 = undefined;
+        for (0..3) |i| for (0..3) |j| {
+            m[i][j] = t.hdr.m[i][j];
+        };
+        const inv = invert(m) orelse return false;
+        for (0..3) |i| for (0..3) |j| {
+            t.inv[i][j] = @floatCast(inv[i][j]);
+        };
+        t.is_hlg = c.transfer == 18;
+        return true;
+    }
+
+    /// `n` pixel RGBA half → RGBA 8 bit.
+    pub fn apply(t: *const ScRgbTransform, src: [*]const f16, dst: [*]u8, n: usize) void {
+        for (0..n) |p| {
+            var v: [3]f32 = undefined;
+            // NaN, infiniti e negativi da file guasti o fuori gamma: mai dentro le tabelle.
+            for (&v, 0..) |*o, c| o.* = std.math.clamp(finite(src[p * 4 + c]), -125, 125);
+            var nits: [3]f32 = undefined;
+            for (&nits, 0..) |*o, c| {
+                const m = t.inv[c];
+                o.* = @max(0, (m[0] * v[0] + m[1] * v[1] + m[2] * v[2]) * 80);
+            }
+            if (t.is_hlg) {
+                // F = 10000·s·Y^0,1 → s = F/10000 · (Y di F/10000)^(−0,1/1,1);
+                // BT.2100: nit = 1000·s·Y^0,2. In tutto: F/10 · (Y di F)^(0,1/1,1).
+                const w = t.hdr.luma_w;
+                const y = (w[0] * nits[0] + w[1] * nits[1] + w[2] * nits[2]) / 10000;
+                const k: f32 = if (y > 0) 0.1 * std.math.pow(f32, y, 0.1 / 1.1) else 0;
+                for (&nits) |*o| o.* *= k;
+            }
+            dst[p * 4 ..][0..3].* = t.hdr.mapNits(nits[0], nits[1], nits[2]);
+            dst[p * 4 + 3] = @intFromFloat(@round(std.math.clamp(finite(src[p * 4 + 3]), 0, 1) * 255));
+        }
+    }
+
+    inline fn finite(v: f16) f32 {
+        return if (std.math.isNan(v)) 0 else v;
     }
 };
 
@@ -1595,4 +1655,35 @@ test "HDR CICP (PQ e HLG): mappatura BT.2390 / BT.2408 verso sRGB" {
     var red8: [4]u8 = undefined;
     hdr.apply16BeTo8(&red16, &red8);
     try testing.expectEqual([4]u8{ 255, 0, 0, 255 }, red8);
+}
+
+test "HDR scRGB di Windows: i campioni misurati danno gli stessi colori del PQ e dell'HLG" {
+    const t = try testing.allocator.create(ScRgbTransform);
+    defer testing.allocator.destroy(t);
+    const ref = try testing.allocator.create(HdrTransform);
+    defer testing.allocator.destroy(ref);
+    // Campioni half letti dai runner, e i codici a 8 bit del file da cui vengono.
+    const cases = [_]struct { c: Cicp, half: [3]u16, code: [3]u8 }{
+        .{ .c = .{ .primaries = 9, .transfer = 18 }, .half = .{ 0x40cf, 0x4367, 0x4ea4 }, .code = .{ 90, 90, 190 } },
+        .{ .c = .{ .primaries = 12, .transfer = 18 }, .half = .{ 0x43b9, 0x43c2, 0x4e8a }, .code = .{ 90, 90, 190 } },
+        .{ .c = .{ .primaries = 9, .transfer = 16 }, .half = .{ 0xb8ce, 0x3084, 0x4a92 }, .code = .{ 90, 90, 190 } },
+        .{ .c = .{ .primaries = 9, .transfer = 18 }, .half = .{ 0x48b8, 0x48b8, 0x48b8 }, .code = .{ 136, 136, 136 } },
+        .{ .c = .{ .primaries = 9, .transfer = 18 }, .half = .{ 0x57c4, 0x57c4, 0x57c4 }, .code = .{ 255, 255, 255 } },
+    };
+    for (cases) |k| {
+        try testing.expect(t.init(k.c));
+        try testing.expect(ref.init(k.c));
+        const src = [4]f16{ @bitCast(k.half[0]), @bitCast(k.half[1]), @bitCast(k.half[2]), 1 };
+        var out: [4]u8 = undefined;
+        t.apply(&src, &out, 1);
+        var want = [4]u8{ k.code[0], k.code[1], k.code[2], 255 };
+        ref.apply8(&want);
+        for (out, want) |a, b| try testing.expect(@abs(@as(i16, a) - b) <= 3);
+    }
+    // Valori impossibili da un file guasto.
+    const inf = std.math.inf(f16);
+    const bad = [8]f16{ std.math.nan(f16), inf, -inf, std.math.nan(f16), -1, -1, -1, 0 };
+    var out: [8]u8 = undefined;
+    t.apply(&bad, &out, 2);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, out[4..]);
 }

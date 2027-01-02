@@ -283,9 +283,10 @@ static int pick_native_scaled_size(zIWICBitmapSourceTransform *xform, UINT fw, U
 }
 
 /* Formati float/half di WIC:
- * - per i contenitori HEIF/AVIF (`is_heif`), un frame float è scRGB lineare e
- *   `IWICFormatConverter` verso 32bppRGBA produce sRGB (`already_srgb = 1`,
- *   evitando doppia conversione in `toSrgb`, #23);
+ * - per i contenitori HEIF/AVIF (`is_heif`), un frame float è scRGB lineare: se il
+ *   chiamante passa `hdr_rows` i campioni half vanno a lui, che mappa i toni (#23);
+ *   altrimenti `IWICFormatConverter` verso 32bppRGBA. In tutti e due i casi il
+ *   risultato è già sRGB (`already_srgb = 1`);
  * - per i TIFF float/half (`is_tiff`), `IWICFormatConverter` verso 32bppRGBA
  *   applicherebbe una curva sRGB indebita ai campioni del file (ignorando il
  *   profilo ICC): leggiamo i campioni direttamente dal frame con `CopyPixels`
@@ -349,6 +350,29 @@ static unsigned char float_to_u8(float v) {
     return (unsigned char)(v * 255.0f + 0.5f);
 }
 
+/* Vero se il codec dichiara sRGB i pixel che consegna. Quello HEIF/AVIF lo fa quando i
+ * colori sono scritti come codici (`nclx`), e li ha già convertiti lui: rifarlo li
+ * renderebbe troppo saturi. Con un profilo ICC consegna invece i valori del file e il
+ * profilo, e la conversione tocca a noi. */
+static int frame_is_srgb(IWICImagingFactory *fac, IWICBitmapFrameDecode *fr) {
+    IWICColorContext *cc = NULL;
+    UINT n = 0;
+    int yes = 0;
+    if (FAILED(IWICBitmapFrameDecode_GetColorContexts(fr, 0, NULL, &n)) || n != 1) return 0;
+    if (FAILED(IWICImagingFactory_CreateColorContext(fac, &cc))) return 0;
+    if (SUCCEEDED(IWICBitmapFrameDecode_GetColorContexts(fr, 1, &cc, &n))) {
+        WICColorContextType type = WICColorContextUninitialized;
+        UINT space = 0;
+        yes = SUCCEEDED(IWICColorContext_GetType(cc, &type)) && type == WICColorContextExifColorSpace &&
+              SUCCEEDED(IWICColorContext_GetExifColorSpace(cc, &space)) && space == 1;
+    }
+    IWICColorContext_Release(cc);
+    return yes;
+}
+
+/* Riceve `n` pixel RGBA half (scRGB lineare) e scrive `n` pixel RGBA a 8 bit sRGB. */
+typedef void (*zuer_hdr_rows)(void *ctx, const uint16_t *src, unsigned char *dst, size_t n);
+
 int zuer_wic_rgba(
     const uint8_t *data,
     size_t len,
@@ -362,7 +386,9 @@ int zuer_wic_rgba(
     int *h,
     int *orig_w,
     int *orig_h,
-    int *already_srgb
+    int *already_srgb,
+    zuer_hdr_rows hdr_rows,
+    void *hdr_ctx
 ) {
     *out = NULL;
     if (orig_w) *orig_w = 0;
@@ -394,9 +420,7 @@ int zuer_wic_rgba(
     WICPixelFormatGUID src_fmt;
     int have_src_fmt = SUCCEEDED(IWICBitmapFrameDecode_GetPixelFormat(fr, &src_fmt));
     const FloatFmt *ff = have_src_fmt ? find_float_fmt(&src_fmt) : NULL;
-    if (ff && is_heif) {
-        if (already_srgb) *already_srgb = 1;
-    }
+    if (is_heif && already_srgb && (ff || frame_is_srgb(fac, fr))) *already_srgb = 1;
 
     UINT fw = 0, fh = 0;
     if (FAILED(IWICBitmapFrameDecode_GetSize(fr, &fw, &fh)) || fw == 0 || fh == 0) goto done;
@@ -487,6 +511,24 @@ int zuer_wic_rgba(
             }
         }
         free(row);
+    } else if (ff && is_heif && hdr_rows && ff->is_half && ff->channels == 4 && ff->has_alpha && !ff->premultiplied) {
+        /* A fasce, fino a 16 MB l'una: una foto intera in half peserebbe il doppio
+         * dell'uscita, e una richiesta per riga potrebbe ridecodificare ogni volta. */
+        size_t row_bytes = (size_t)fw * 8u;
+        size_t rows = (16u << 20) / row_bytes;
+        if (rows < 1) rows = 1;
+        if (rows > fh) rows = fh;
+        uint16_t *band = (uint16_t *)malloc(rows * row_bytes);
+        if (!band) { free(px); rc = -2; goto done; }
+        for (size_t y = 0; y < fh; y += rows) {
+            size_t k = fh - y < rows ? fh - y : rows;
+            WICRect rect = {0, (INT)y, (INT)fw, (INT)k};
+            if (FAILED(IWICBitmapFrameDecode_CopyPixels(fr, &rect, (UINT)row_bytes, (UINT)(k * row_bytes), (BYTE *)band))) {
+                free(band); free(px); goto done;
+            }
+            hdr_rows(hdr_ctx, band, px + y * stride, k * fw);
+        }
+        free(band);
     } else {
         if (FAILED(IWICImagingFactory_CreateFormatConverter(fac, &cv))) { free(px); goto done; }
         if (FAILED(IWICFormatConverter_Initialize(cv, (IWICBitmapSource *)fr, &zGUID_WICPixelFormat32bppRGBA,
