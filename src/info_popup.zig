@@ -13,17 +13,39 @@ const overlay_ui = @import("overlay_ui.zig");
 const decoder_mod = @import("decoder.zig");
 const gui_state_mod = @import("gui_state.zig");
 const GuiAppState = gui_state_mod.GuiAppState;
+const i18n = @import("i18n.zig");
 const has_video = @import("build_options").video;
 const info_fmt = @import("info_format.zig");
 const grouped = info_fmt.grouped;
 const decimal = info_fmt.decimal;
 const humanSize = info_fmt.humanSize;
+const dateTime = info_fmt.dateTime;
 const utf8Floor = info_fmt.utf8Floor;
 const ellipsize = info_fmt.ellipsize;
 
 const max_rows = 12;
 const label_cols = 13; // colonna delle etichette, in caratteri
 const value_cols = 40;
+
+// Verifica in compilazione che ogni etichetta in ogni lingua stia nella colonna.
+comptime {
+    const label_fields = [_]i18n.Field{
+        .info_lbl_type,     .info_lbl_resolution, .info_lbl_address,  .info_lbl_page,
+        .info_lbl_vertices, .info_lbl_faces,      .info_lbl_bounds,   .info_lbl_entries,
+        .info_lbl_rows,     .info_lbl_columns,    .info_lbl_sheets,   .info_lbl_incomplete,
+        .info_lbl_archive,  .info_lbl_size,       .info_lbl_modified, .info_lbl_folder,
+        .info_lbl_position, .info_lbl_duration,
+    };
+    for (@typeInfo(i18n.Lang).@"enum".field_values) |val| {
+        const l: i18n.Lang = @fromBackingInt(@intCast(val));
+        const t = i18n.table(l);
+        for (label_fields) |f| {
+            const s = @field(t, @tagName(f));
+            const cps = std.unicode.utf8CountCodepoints(s) catch @compileError("UTF-8 non valido");
+            if (cps >= label_cols) @compileError("etichetta scheda info troppo lunga: " ++ s);
+        }
+    }
+}
 
 /// Testo di una riga, in un buffer fisso: la scheda vive nello stato condiviso.
 const Buf = struct {
@@ -44,6 +66,15 @@ const Buf = struct {
         };
         self.len = out.len;
     }
+    fn setText(self: *Buf, txt: []const u8) void {
+        if (txt.len <= self.b.len) {
+            @memcpy(self.b[0..txt.len], txt);
+            self.len = txt.len;
+        } else {
+            @memcpy(&self.b, txt[0..self.b.len]);
+            self.len = utf8Floor(&self.b);
+        }
+    }
 };
 
 const Row = struct { label: []const u8, value: Buf = .{} };
@@ -61,11 +92,43 @@ pub const Card = struct {
         self.rows[self.n].value.set(fmt, args);
         self.n += 1;
     }
+
+    fn addText(self: *Card, label: []const u8, txt: []const u8) void {
+        if (self.n == max_rows) return;
+        self.rows[self.n] = .{ .label = label };
+        self.rows[self.n].value.setText(txt);
+        self.n += 1;
+    }
+
+    fn addTr(self: *Card, label: []const u8, comptime field: i18n.Field, args: anytype) void {
+        if (self.n == max_rows) return;
+        self.rows[self.n] = .{ .label = label };
+        switch (i18n.lang()) {
+            inline else => |cl| {
+                const fmt = comptime @field(i18n.table(cl), @tagName(field));
+                self.rows[self.n].value.set(fmt, args);
+            },
+        }
+        self.n += 1;
+    }
+
+    fn addPlural(self: *Card, label: []const u8, comptime field: i18n.Field, n: anytype, args: anytype) void {
+        if (self.n == max_rows) return;
+        self.rows[self.n] = .{ .label = label };
+        switch (i18n.lang()) {
+            inline else => |cl| {
+                const p: i18n.Plural = comptime @field(i18n.table(cl), @tagName(field));
+                if (n == 1) self.rows[self.n].value.set(p.one, args) else self.rows[self.n].value.set(p.other, args);
+            },
+        }
+        self.n += 1;
+    }
 };
 
 /// Ricostruisce `state.shared.info_card` per il contenuto corrente. Con
 /// `state.shared.mutex` acquisito (legge `decoded`, il player, la lista dei file).
 pub fn build(state: *GuiAppState) void {
+    const tr = i18n.tr();
     const card = &state.shared.info_card;
     card.* = .{ .seq = state.shared.load_seq };
     // Uno stream non ha un percorso: si descrive col titolo e col suo indirizzo.
@@ -91,99 +154,105 @@ pub fn build(state: *GuiAppState) void {
     if (comptime has_video) if (vs.isActive()) {
         const is_video = state.shared.av_has_video and !vs.audio_only;
         if (vs.midi != null) {
-            card.add("Tipo", "Audio MIDI", .{});
+            card.addText(tr.info_lbl_type, tr.info_val_midi);
         } else if (url) {
-            card.add("Tipo", "{s} in streaming", .{if (is_video) "Video" else "Audio"});
+            card.addText(tr.info_lbl_type, if (is_video) tr.info_val_video_stream else tr.info_val_audio_stream);
+        } else if (is_video) {
+            card.addTr(tr.info_lbl_type, .info_val_video_ext, .{ .ext = EXT });
         } else {
-            card.add("Tipo", "{s} {s}", .{ if (is_video) "Video" else "Audio", EXT });
+            card.addTr(tr.info_lbl_type, .info_val_audio_ext, .{ .ext = EXT });
         }
         if (vs.decoder) |d| if (d.src_w > 0 and d.src_h > 0)
-            card.add("Risoluzione", "{d} × {d}", .{ d.src_w, d.src_h });
+            card.add(tr.info_lbl_resolution, "{d} × {d}", .{ d.src_w, d.src_h });
         if (vs.dur_s > 0) addDuration(card, vs.dur_s);
-        if (url and path.len > 0) card.add("Indirizzo", "{s}", .{path});
+        if (url and path.len > 0) card.add(tr.info_lbl_address, "{s}", .{path});
         addFileRows(state, card, clean, in_archive, url);
         return;
     };
     // Al posto del contenuto c'è un messaggio d'errore (file illeggibile): niente
     // dettagli del contenuto, solo quelli del file.
     if (state.shared.source.isMessage()) {
-        card.add("Tipo", "Non leggibile ({s})", .{if (EXT.len > 0) EXT else "?"});
+        card.addTr(tr.info_lbl_type, .info_val_unreadable_ext, .{ .ext = if (EXT.len > 0) EXT else "?" });
         addFileRows(state, card, clean, in_archive, url);
         return;
     }
     switch (state.shared.decoded) {
         .image => |img| {
             if (gui_state_mod.isPdfPath(path)) {
-                card.add("Tipo", "Documento PDF", .{});
+                card.addText(tr.info_lbl_type, tr.info_val_pdf);
                 const page = target.pageNumber();
                 if (img.total_pages > 0) {
-                    card.add("Pagina", "{d} di {d}", .{ page, img.total_pages });
+                    card.addTr(tr.info_lbl_page, .info_val_page_of, .{ .page = page, .total = img.total_pages });
                 }
             } else {
-                card.add("Tipo", "Immagine {s}", .{EXT});
+                card.addTr(tr.info_lbl_type, .info_val_image_ext, .{ .ext = EXT });
                 const mp = @as(f64, @floatFromInt(img.width * img.height)) / 1e6;
                 var mp_buf: [16]u8 = undefined;
-                card.add("Risoluzione", "{d} × {d} px  ({s} MP)", .{ img.width, img.height, decimal(&mp_buf, mp) });
+                card.add(tr.info_lbl_resolution, "{d} × {d} px  ({s} MP)", .{ img.width, img.height, decimal(&mp_buf, mp) });
             }
         },
         .mesh => |m| {
-            card.add("Tipo", "Modello 3D {s}", .{EXT});
+            card.addTr(tr.info_lbl_type, .info_val_mesh_ext, .{ .ext = EXT });
             var b1: [32]u8 = undefined;
             var b2: [32]u8 = undefined;
-            card.add("Vertici", "{s}", .{grouped(&b1, m.num_vertices)});
-            card.add("Facce", "{s}", .{grouped(&b2, m.num_faces)});
+            card.add(tr.info_lbl_vertices, "{s}", .{grouped(&b1, m.num_vertices)});
+            card.add(tr.info_lbl_faces, "{s}", .{grouped(&b2, m.num_faces)});
             const sx = m.bbox_max[0] - m.bbox_min[0];
             const sy = m.bbox_max[1] - m.bbox_min[1];
             const sz = m.bbox_max[2] - m.bbox_min[2];
             var x1: [16]u8 = undefined;
             var x2: [16]u8 = undefined;
             var x3: [16]u8 = undefined;
-            card.add("Ingombro", "{s} × {s} × {s}", .{ decimal(&x1, sx), decimal(&x2, sy), decimal(&x3, sz) });
+            card.add(tr.info_lbl_bounds, "{s} × {s} × {s}", .{ decimal(&x1, sx), decimal(&x2, sy), decimal(&x3, sz) });
         },
         .csv => |c| {
             const archive = gui_state_mod.isArchiveListing(path);
-            card.add("Tipo", "{s} {s}", .{ if (archive) "Archivio" else "Tabella", EXT });
+            if (archive) {
+                card.addTr(tr.info_lbl_type, .info_val_archive_ext, .{ .ext = EXT });
+            } else {
+                card.addTr(tr.info_lbl_type, .info_val_table_ext, .{ .ext = EXT });
+            }
             var b1: [32]u8 = undefined;
             var b2: [32]u8 = undefined;
             if (archive) {
-                card.add("Voci", "{s}", .{grouped(&b1, c.rows.len)});
+                card.add(tr.info_lbl_entries, "{s}", .{grouped(&b1, c.rows.len)});
             } else {
-                card.add("Righe", "{s}", .{grouped(&b1, c.rows.len)});
-                card.add("Colonne", "{s}", .{grouped(&b2, c.headers.len)});
+                card.add(tr.info_lbl_rows, "{s}", .{grouped(&b1, c.rows.len)});
+                card.add(tr.info_lbl_columns, "{s}", .{grouped(&b2, c.headers.len)});
             }
         },
         .workbook => |wb| {
-            card.add("Tipo", "Foglio di calcolo {s}", .{EXT});
+            card.addTr(tr.info_lbl_type, .info_val_spreadsheet_ext, .{ .ext = EXT });
             const sh = wb.sheets[@min(wb.active, wb.sheets.len - 1)];
-            card.add("Fogli", "{d}  (aperto: {s})", .{ wb.sheets.len, sh.name });
+            card.addTr(tr.info_lbl_sheets, .info_val_sheets_open, .{ .count = wb.sheets.len, .name = sh.name });
             var b1: [32]u8 = undefined;
             var b2: [32]u8 = undefined;
-            card.add("Righe", "{s}", .{grouped(&b1, sh.data.rows.len)});
-            card.add("Colonne", "{s}", .{grouped(&b2, sh.data.headers.len)});
+            card.add(tr.info_lbl_rows, "{s}", .{grouped(&b1, sh.data.rows.len)});
+            card.add(tr.info_lbl_columns, "{s}", .{grouped(&b2, sh.data.headers.len)});
         },
         .markdown => |md| {
             if (isOffice(ext)) {
-                card.add("Tipo", "Documento {s}", .{EXT});
+                card.addTr(tr.info_lbl_type, .info_val_doc_ext, .{ .ext = EXT });
             } else {
-                card.add("Tipo", "Testo Markdown", .{});
+                card.addText(tr.info_lbl_type, tr.info_val_markdown);
                 addLines(card, md.content);
             }
         },
         .text, .text_partial => {
             const tc = state.shared.decoded.textSlice().?;
             if (isOffice(ext)) {
-                card.add("Tipo", "Documento {s}", .{EXT});
+                card.addTr(tr.info_lbl_type, .info_val_doc_ext, .{ .ext = EXT });
             } else if (ext.len > 0) {
-                card.add("Tipo", "Testo ({s})", .{EXT});
+                card.addTr(tr.info_lbl_type, .info_val_text_ext, .{ .ext = EXT });
             } else {
-                card.add("Tipo", "Testo", .{});
+                card.addText(tr.info_lbl_type, tr.info_val_text);
             }
             addLines(card, tc);
         },
-        .err => card.add("Tipo", "Non leggibile", .{}),
+        .err => card.addText(tr.info_lbl_type, tr.info_val_unreadable),
     }
     if (state.shared.truncation_reason.len > 0) {
-        card.add("Incompleto", "{s}", .{state.shared.truncation_reason});
+        card.add(tr.info_lbl_incomplete, "{s}", .{state.shared.truncation_reason});
     }
     addFileRows(state, card, clean, in_archive, url);
 }
@@ -196,31 +265,34 @@ fn streamLink(state: *GuiAppState, buf: []u8) []const u8 {
 
 /// Righe comuni: peso, data, cartella, posizione nella cartella.
 fn addFileRows(state: *GuiAppState, card: *Card, clean: []const u8, in_archive: bool, url: bool) void {
+    const tr = i18n.tr();
     if (url) return;
     if (in_archive) {
-        card.add("Archivio", "{s}", .{std.fs.path.basename(clean)});
+        card.add(tr.info_lbl_archive, "{s}", .{std.fs.path.basename(clean)});
     } else if (std.Io.Dir.cwd().statFile(state.io, clean, .{})) |st| {
         var b: [32]u8 = undefined;
         var g: [32]u8 = undefined;
         if (st.size >= 1000) {
-            card.add("Dimensione", "{s}  ({s} byte)", .{ humanSize(&b, st.size), grouped(&g, st.size) });
+            card.addTr(tr.info_lbl_size, .info_val_size_bytes, .{ .human = humanSize(&b, st.size), .bytes = grouped(&g, st.size) });
         } else {
-            card.add("Dimensione", "{d} byte", .{st.size});
+            card.addPlural(tr.info_lbl_size, .info_val_bytes_only, st.size, .{ .n = st.size });
         }
         const secs: i64 = @intCast(@divFloor(st.mtime.nanoseconds, std.time.ns_per_s));
         if (localTime(secs)) |tm| {
-            card.add("Modificato", "{d:0>2}/{d:0>2}/{d}  {d:0>2}:{d:0>2}", .{ @as(u32, @intCast(tm.mday)), @as(u32, @intCast(tm.mon + 1)), @as(u32, @intCast(tm.year + 1900)), @as(u32, @intCast(tm.hour)), @as(u32, @intCast(tm.min)) });
+            var dbuf: [48]u8 = undefined;
+            const dt = dateTime(&dbuf, @intCast(tm.year + 1900), @intCast(tm.mon + 1), @intCast(tm.mday), @intCast(tm.hour), @intCast(tm.min));
+            card.addText(tr.info_lbl_modified, dt);
         }
     } else |_| {}
     const dir = std.fs.path.dirname(clean) orelse ".";
     const home = homeDir();
     if (home.len > 1 and std.mem.startsWith(u8, dir, home) and (dir.len == home.len or dir[home.len] == '/')) {
-        card.add("Cartella", "~{s}", .{dir[home.len..]});
+        card.add(tr.info_lbl_folder, "~{s}", .{dir[home.len..]});
     } else {
-        card.add("Cartella", "{s}", .{dir});
+        card.add(tr.info_lbl_folder, "{s}", .{dir});
     }
     if (state.current_file_index) |i| if (state.file_list.items.len > 1)
-        card.add("Posizione", "{d} di {d} nella cartella", .{ i + 1, state.file_list.items.len });
+        card.addTr(tr.info_lbl_position, .info_val_pos_in_folder, .{ .pos = i + 1, .total = state.file_list.items.len });
 }
 
 fn homeDir() []const u8 {
@@ -229,11 +301,12 @@ fn homeDir() []const u8 {
 }
 
 fn addDuration(card: *Card, secs_f: f64) void {
+    const tr = i18n.tr();
     const s: u64 = @intFromFloat(@round(secs_f));
     if (s >= 3600) {
-        card.add("Durata", "{d}:{d:0>2}:{d:0>2}", .{ s / 3600, (s % 3600) / 60, s % 60 });
+        card.add(tr.info_lbl_duration, "{d}:{d:0>2}:{d:0>2}", .{ s / 3600, (s % 3600) / 60, s % 60 });
     } else {
-        card.add("Durata", "{d}:{d:0>2}", .{ s / 60, s % 60 });
+        card.add(tr.info_lbl_duration, "{d}:{d:0>2}", .{ s / 60, s % 60 });
     }
 }
 
@@ -241,7 +314,7 @@ fn addLines(card: *Card, text: []const u8) void {
     var n: usize = std.mem.count(u8, text, "\n");
     if (text.len > 0 and text[text.len - 1] != '\n') n += 1;
     var b: [32]u8 = undefined;
-    card.add("Righe", "{s}", .{grouped(&b, n)});
+    card.add(i18n.tr().info_lbl_rows, "{s}", .{grouped(&b, n)});
 }
 
 fn isOffice(ext: []const u8) bool {
@@ -325,6 +398,6 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, card: *const Card,
         y += line_h;
     }
     if (y + line_h <= y_end + 4) {
-        _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + @divTrunc(line_h, 2) + raster.ascent, "i  Esc  chiudi", th.faint, inner_w);
+        _ = overlay_ui.drawMonoText(buf, W, H, raster, x, y + @divTrunc(line_h, 2) + raster.ascent, i18n.tr().info_hint_close, th.faint, inner_w);
     }
 }

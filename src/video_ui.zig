@@ -11,6 +11,7 @@ const compose = @import("compose.zig");
 const zicro = @import("zicro");
 const paint = zicro.paint;
 const glyph = @import("glyph.zig");
+const i18n = @import("i18n.zig");
 const video = @import("video.zig");
 const VideoState = video.VideoState;
 
@@ -319,7 +320,7 @@ pub fn drawVideoControls(buf: []u8, W: u32, H: u32, vs: *VideoState, raster: ?*g
         drawText(buf, W, H, r, @intFromFloat(L.el_x), baseline, formatTime(vs.pos_s, &el_buf), a);
         if (vs.dur_s > 0) drawText(buf, W, H, r, @intFromFloat(L.dur_x), baseline, formatTime(vs.dur_s, &du_buf), a);
         if (vs.pitch != 0) {
-            var p_buf: [24]u8 = undefined;
+            var p_buf: [32]u8 = undefined;
             const label = pitchLabel(vs.pitch, &p_buf);
             const x = @as(i32, @intFromFloat(@as(f32, @floatFromInt(W)) - 18.0)) - @as(i32, @intCast(cpCount(label))) * r.advance;
             drawText(buf, W, H, r, x, baseline - 2 * (r.ascent - r.descent), label, a);
@@ -330,7 +331,7 @@ pub fn drawVideoControls(buf: []u8, W: u32, H: u32, vs: *VideoState, raster: ?*g
 fn pitchLabel(semis: i8, out: []u8) []const u8 {
     const n = @abs(semis);
     const sign = if (semis > 0) "+" else "−";
-    return std.fmt.bufPrint(out, "{s}{d} {s}", .{ sign, n, if (n == 1) "semitono" else "semitoni" }) catch out[0..0];
+    return i18n.bufPrintPlural(out, .video_pitch_semitones, n, .{ .sign = sign, .n = n }) catch out[0..0];
 }
 
 fn cpCount(s: []const u8) usize {

@@ -165,9 +165,10 @@ pub const HudOverlaySpec = struct {
 
         if (sh.page_jump_open and sh.decoded == .image and sh.decoded.image.total_pages > 1 and gui_state_mod.isPdfPath(sh.current_file_path)) {
             const digits = sh.page_jump_buf[0..sh.page_jump_len];
-            msg_txt = hud_mod.formatPdfJump(&disp_buf, digits, sh.decoded.image.total_pages);
+            const jp = hud_mod.formatPdfJump(&disp_buf, digits, sh.decoded.image.total_pages);
+            msg_txt = jp.text;
             s.has_caret = true;
-            s.caret_prefix_len = @intCast(@min("Pag. ".len + digits.len, msg_txt.len));
+            s.caret_prefix_len = jp.caret_prefix_len;
             s.is_pdf_clickable = true;
             s.is_jump_input = true;
             alpha_f = 1.0;

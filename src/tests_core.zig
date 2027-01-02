@@ -28,6 +28,7 @@ test {
     _ = @import("hwdec_caps.zig");
     _ = @import("i18n.zig");
     _ = @import("image_gpu.zig");
+    _ = @import("info_format.zig");
     _ = @import("md_layout.zig");
     _ = @import("md_link.zig");
     _ = @import("md_parse.zig");

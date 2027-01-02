@@ -5,6 +5,7 @@
 //! - rettangoli cliccabili atomici (etichetta file, badge incompleto, pagina PDF).
 
 const std = @import("std");
+const i18n = @import("i18n.zig");
 
 /// Durata della dissolvenza finale di un indicatore HUD (secondi).
 pub const fade_s: f32 = 0.5;
@@ -90,9 +91,9 @@ pub fn formatZoom(buf: []u8, zoom: f32) []const u8 {
 
 /// Formatta lo spostamento di tonalità audio (semitoni).
 pub fn formatPitch(buf: []u8, semitones: i8) []const u8 {
-    if (semitones == 0) return std.fmt.bufPrint(buf, "Tonalità originale", .{}) catch "";
-    if (semitones > 0) return std.fmt.bufPrint(buf, "Tonalità +{d} st", .{semitones}) catch "";
-    return std.fmt.bufPrint(buf, "Tonalità {d} st", .{semitones}) catch "";
+    if (semitones == 0) return i18n.tr().hud_pitch_orig;
+    if (semitones > 0) return i18n.bufPrint(buf, .hud_pitch_pos, .{ .n = semitones }) catch "";
+    return i18n.bufPrint(buf, .hud_pitch_neg, .{ .n = semitones }) catch "";
 }
 
 /// Formatta l'indicatore pagina PDF `N / Tot`.
@@ -100,9 +101,20 @@ pub fn formatPdfPage(buf: []u8, page: u32, total: u32) []const u8 {
     return std.fmt.bufPrint(buf, "{d} / {d}", .{ page, total }) catch "";
 }
 
-/// Formatta la pillola di salto pagina durante la digitazione.
-pub fn formatPdfJump(buf: []u8, digits: []const u8, total: u32) []const u8 {
-    return std.fmt.bufPrint(buf, "Pag. {s}  / {d}", .{ digits, total }) catch "";
+pub const PdfJumpText = struct {
+    text: []const u8,
+    caret_prefix_len: u16,
+};
+
+/// Formatta la pillola di salto pagina durante la digitazione e restituisce la
+/// posizione in byte del cursore (dopo prefisso + cifre digitate).
+pub fn formatPdfJump(buf: []u8, digits: []const u8, total: u32) PdfJumpText {
+    const prefix = i18n.tr().hud_page_prefix;
+    const text = std.fmt.bufPrint(buf, "{s}{s}  / {d}", .{ prefix, digits, total }) catch "";
+    return .{
+        .text = text,
+        .caret_prefix_len = @intCast(@min(prefix.len + digits.len, text.len)),
+    };
 }
 
 test "parseJumpPage: valido, clamp agli estremi, overflow e input vuoto" {
