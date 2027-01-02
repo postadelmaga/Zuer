@@ -17,6 +17,7 @@ const zicro = @import("zicro");
 const paint = zicro.paint;
 const android = zicro.android;
 const jni = @import("android_jni.zig");
+const android_io = @import("android_io.zig");
 const ui = @import("android_ui.zig");
 const dec = @import("android_decode.zig");
 const decoder = @import("decoder");
@@ -115,7 +116,8 @@ export fn android_main(app: *android.android_app) void {
     // UI sì: legge cartelle e file attraverso std.Io.
     var threaded: std.Io.Threaded = .init(gpa, .{});
     defer threaded.deinit();
-    const io = threaded.io();
+    var io_vtable: std.Io.VTable = undefined;
+    const io = android_io.wrap(threaded.io(), &io_vtable);
 
     const activity: *anyopaque = app.activity orelse return;
     // Questo thread chiama JNI (fullscreen, permesso, intent) e muore al ritorno di

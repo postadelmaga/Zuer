@@ -3,3 +3,4 @@
 #include "jni.h"
 #include "android/native_activity.h"
 #include "android/bitmap.h" // libjnigraphics: i pixel di un android.graphics.Bitmap
+#include <sys/stat.h> // android_io.zig: stat di bionic, al posto di statx
