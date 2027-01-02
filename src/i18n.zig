@@ -10,7 +10,6 @@
 
 const std = @import("std");
 const zicro = @import("zicro");
-const decoder_abi = @import("decoder_abi.zig");
 
 /// Lingue supportate dall'interfaccia. L'ordine corrisponde a `supported_tags`
 /// e al valore `lang` passato ai plugin (vedi `HostServices`).
@@ -233,9 +232,16 @@ pub fn fmtAllocPlural(comptime tableFn: anytype, l: Lang, allocator: std.mem.All
     };
 }
 
-pub fn fmtPluginError(comptime tableFn: anytype, l: Lang, allocator: std.mem.Allocator, comptime field: anytype, args: anytype) decoder_abi.Decoded {
+pub fn fmtPluginError(
+    comptime tableFn: anytype,
+    comptime pluginErrorFn: anytype,
+    l: Lang,
+    allocator: std.mem.Allocator,
+    comptime field: anytype,
+    args: anytype,
+) @TypeOf(pluginErrorFn(allocator, "", .{})) {
     return switch (l) {
-        inline else => |cl| decoder_abi.pluginError(allocator, @field(comptime tableFn(cl), @tagName(field)), args),
+        inline else => |cl| pluginErrorFn(allocator, @field(comptime tableFn(cl), @tagName(field)), args),
     };
 }
 
@@ -271,12 +277,23 @@ pub fn allocPrintPluralLang(l: Lang, allocator: std.mem.Allocator, comptime fiel
     return fmtAllocPlural(table, l, allocator, field, n, args);
 }
 
-pub fn pluginError(allocator: std.mem.Allocator, comptime field: Field, args: anytype) decoder_abi.Decoded {
-    return fmtPluginError(table, current_lang, allocator, field, args);
+pub fn pluginError(
+    comptime pluginErrorFn: anytype,
+    allocator: std.mem.Allocator,
+    comptime field: Field,
+    args: anytype,
+) @TypeOf(pluginErrorFn(allocator, "", .{})) {
+    return fmtPluginError(table, pluginErrorFn, current_lang, allocator, field, args);
 }
 
-pub fn pluginErrorLang(l: Lang, allocator: std.mem.Allocator, comptime field: Field, args: anytype) decoder_abi.Decoded {
-    return fmtPluginError(table, l, allocator, field, args);
+pub fn pluginErrorLang(
+    comptime pluginErrorFn: anytype,
+    l: Lang,
+    allocator: std.mem.Allocator,
+    comptime field: Field,
+    args: anytype,
+) @TypeOf(pluginErrorFn(allocator, "", .{})) {
+    return fmtPluginError(table, pluginErrorFn, l, allocator, field, args);
 }
 
 // ── Test unitari ────────────────────────────────────────────────────────────
@@ -344,7 +361,13 @@ test "helper di formattazione con inline else, segnaposto con nome e plurali" {
     defer alloc.free(s);
     try std.testing.expectEqualStrings("a.txt: 1/4", s);
 
-    var dec_err = fmtPluginError(demoTable, .en, alloc, .err_msg, .{"x.bin"});
-    defer dec_err.deinit(alloc);
+    const FakeDecoded = struct { err: []const u8 };
+    const fakePluginError = struct {
+        fn make(a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) FakeDecoded {
+            return .{ .err = std.fmt.allocPrint(a, fmt, args) catch "" };
+        }
+    }.make;
+    const dec_err = fmtPluginError(demoTable, fakePluginError, .en, alloc, .err_msg, .{"x.bin"});
+    defer alloc.free(dec_err.err);
     try std.testing.expectEqualStrings("Cannot open x.bin", dec_err.err);
 }
