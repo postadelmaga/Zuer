@@ -401,6 +401,7 @@ pub const Ui = struct {
 
     /// Da un file a dei pixel RGBA, chiunque li sappia produrre. L'ordine non è casuale:
     ///
+    ///   * **nanosvg** per gli SVG, che Android non sa aprire da solo;
     ///   * **stb_image** per le immagini che conosce — è dentro la .so, non costa una
     ///     chiamata JNI e non alloca nulla in Java;
     ///   * **BitmapFactory** per le altre (HEIC, AVIF, WEBP recenti): il telefono le
@@ -415,6 +416,7 @@ pub const Ui = struct {
         const activity = self.activity;
         switch (kind) {
             .image => {
+                if (dec.isSvg(path)) return self.rasterizeSvg(path, max_px);
                 if (self.rasterizeStb(path)) |r| return r;
                 if (activity) |a| if (jni.decodeImageFile(a, self.gpa, path)) |img|
                     return .{ .pixels = img.pixels, .w = img.w, .h = img.h };
@@ -438,6 +440,23 @@ pub const Ui = struct {
             },
             else => return null,
         }
+    }
+
+    /// Un SVG di solito non ha sfondo e disegna in scuro: sul nero del visualizzatore
+    /// sparirebbe, quindi si appoggia sul bianco.
+    fn rasterizeSvg(self: *Ui, path: []const u8, max_px: u32) ?Raster {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, std.Io.Limit.limited(64 << 20)) catch return null;
+        defer self.gpa.free(bytes);
+        var img = dec.svg(self.gpa, bytes, if (max_px == 0) 2048 else max_px) catch return null;
+        defer img.deinit(self.gpa);
+        const px = self.gpa.alloc(u8, img.pixels.len) catch return null;
+        var i: usize = 0;
+        while (i + 4 <= px.len) : (i += 4) {
+            const a: u32 = img.pixels[i + 3];
+            for (0..3) |c| px[i + c] = @intCast((@as(u32, img.pixels[i + c]) * a + 255 * (255 - a) + 127) / 255);
+            px[i + 3] = 255;
+        }
+        return .{ .pixels = px, .w = @intCast(img.width), .h = @intCast(img.height) };
     }
 
     fn rasterizeStb(self: *Ui, path: []const u8) ?Raster {

@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const decoder = @import("decoder");
+const image = @import("decoders/image.zig");
 
 pub const Decoded = decoder.Decoded;
 pub const CsvData = decoder.CsvData;
@@ -26,7 +27,7 @@ const linked = [_]decoder.LinkedPlugin{
     decoder.linkedPlugin(@import("decoders/archive.zig")),
     decoder.linkedPlugin(@import("decoders/csv.zig")),
     decoder.linkedPlugin(@import("decoders/glb.zig")),
-    decoder.linkedPlugin(@import("decoders/image.zig")),
+    decoder.linkedPlugin(image),
     decoder.linkedPlugin(@import("decoders/markdown.zig")),
     decoder.linkedPlugin(@import("decoders/mesh.zig")),
     decoder.linkedPlugin(@import("decoders/tar.zig")),
@@ -57,6 +58,17 @@ fn isLinked(name: []const u8) bool {
         if (std.mem.eql(u8, lp.name, name)) return true;
     }
     return false;
+}
+
+pub fn isSvg(path: []const u8) bool {
+    return image.hasSvgExtension(path);
+}
+
+/// Un SVG (anche `.svgz`) in pixel RGBA col lato lungo `max_px`, senza passare dall'host:
+/// `decoder.decode` sceglie da sé la dimensione, qui la miniatura e la vista la vogliono
+/// diversa. Il chiamante libera il risultato.
+pub fn svg(gpa: std.mem.Allocator, bytes: []const u8, max_px: usize) !decoder.ImageData {
+    return image.decodeSvgNano(bytes, "", max_px, gpa);
 }
 
 /// Il formato di `path` dai suoi primi byte (`detect.zig`), per i file il cui nome non

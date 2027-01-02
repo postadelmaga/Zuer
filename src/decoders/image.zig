@@ -203,7 +203,7 @@ fn errResult(allocator: std.mem.Allocator, err: anyerror, im_err: ?anyerror) Dec
     return .{ .err = msg };
 }
 
-fn hasSvgExtension(filename: []const u8) bool {
+pub fn hasSvgExtension(filename: []const u8) bool {
     inline for (.{ ".svg", ".svgz" }) |ext| {
         if (filename.len >= ext.len) {
             const tail = filename[filename.len - ext.len ..];
@@ -315,7 +315,7 @@ fn decodeWebp(file_bytes: []const u8, filename: []const u8, max_dim: usize, allo
 
 /// nanosvg: il parser lavora sul posto, quindi su una copia terminata da NUL.
 /// `.svgz` (gzip) viene prima decompresso con la flate della std.
-fn decodeSvgNano(file_bytes: []const u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
+pub fn decodeSvgNano(file_bytes: []const u8, filename: []const u8, max_dim: usize, allocator: std.mem.Allocator) !ImageData {
     const max_svg_bytes = 64 * 1024 * 1024;
     var text: []u8 = undefined;
     if (file_bytes.len >= 2 and file_bytes[0] == 0x1f and file_bytes[1] == 0x8b) {
