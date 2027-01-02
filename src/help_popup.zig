@@ -14,6 +14,7 @@ const glyph = @import("glyph.zig");
 const ui_theme = @import("ui_theme.zig");
 const overlay_ui = @import("overlay_ui.zig");
 const update_popup = @import("update_popup.zig");
+const i18n = @import("i18n.zig");
 
 const Entry = struct { k: []const u8, d: []const u8 };
 const Section = struct { title: []const u8, entries: []const Entry };
@@ -21,52 +22,62 @@ const Section = struct { title: []const u8, entries: []const Entry };
 /// Il modificatore delle scorciatoie come lo chiama il sistema: Cmd su macOS.
 const mod = if (builtin.os.tag == .macos) "⌘" else "Ctrl+";
 
-pub const sections = [_]Section{
-    .{ .title = "Ovunque", .entries = &.{
-        .{ .k = "↑ ↓", .d = "file precedente / successivo" },
-        .{ .k = "← →", .d = "file (nei PDF: pagina)" },
-        .{ .k = "Home  Fine", .d = "inizio / fine" },
-        .{ .k = "+ -  rotella", .d = "zoom" },
-        .{ .k = "0", .d = "adatta / pixel reali" },
-        .{ .k = "r   f", .d = "ruota / schermo intero" },
-        .{ .k = "t", .d = "tema chiaro / scuro" },
-        .{ .k = "i   h", .d = "informazioni / questa guida" },
-        .{ .k = "e   y", .d = "esplora file / cerca su YouTube" },
-        .{ .k = mod ++ "C  " ++ mod ++ "P", .d = "copia testo/PNG / stampa" },
-        .{ .k = "clic sul nome", .d = "mostra nella cartella" },
-        .{ .k = "destro", .d = "menu (trascina: sposta)" },
-        .{ .k = "Esc", .d = "chiudi" },
-    } },
-    .{ .title = "Video e audio", .entries = &.{
-        .{ .k = "Spazio", .d = "play / pausa (anche animazioni)" },
-        .{ .k = "← →", .d = "∓5 s (con Maiusc ∓30 s)" },
-        .{ .k = "+ -", .d = "tonalità ± 1 semitono" },
-        .{ .k = "0", .d = "tonalità originale" },
-        .{ .k = "v", .d = "solo audio / video" },
-        .{ .k = "c  n  o", .d = "YouTube: sottotitoli, coda, web" },
-    } },
-    .{ .title = "Immagini, testo, PDF, 3D", .entries = &.{
-        .{ .k = "PagSu PagGiù", .d = "scorri / pagina" },
-        .{ .k = "clic su pagina PDF", .d = "salta a una pagina" },
-        .{ .k = mod ++ "F", .d = "cerca nel documento" },
-        .{ .k = "Invio  Maiusc+Invio", .d = "occorrenza succ. / prec." },
-        .{ .k = mod ++ "A", .d = "seleziona tutto il testo" },
-        .{ .k = "Backspace", .d = "Markdown: torna indietro" },
-        .{ .k = "v", .d = "sfondo trasparente / voxel 3D" },
-        .{ .k = "Invio  Esc", .d = "archivi: apri voce / elenco" },
-    } },
-    .{ .title = "Ricerca YouTube", .entries = &.{
-        .{ .k = "frecce  PagSu PagGiù", .d = "scegli il video (↑: al campo)" },
-        .{ .k = "Invio", .d = "cerca / apri" },
-        .{ .k = mod ++ "Invio  destro", .d = "aggiungi / togli dalla coda" },
-        .{ .k = mod ++ "O", .d = "apri nel browser" },
-    } },
-    .{ .title = "Esplora file", .entries = &.{
-        .{ .k = "frecce  Invio", .d = "scegli / apri" },
-        .{ .k = mod ++ "F  /", .d = "filtra per nome" },
-        .{ .k = "Backspace", .d = "cartella superiore" },
-    } },
-};
+/// Costruisce a comptime le sezioni della guida nella lingua `l`.
+pub fn sectionsFor(comptime l: i18n.Lang) [5]Section {
+    const s = i18n.table(l);
+    return .{
+        .{ .title = s.help_sec_everywhere, .entries = &.{
+            .{ .k = "↑ ↓", .d = s.help_desc_prev_next_file },
+            .{ .k = "← →", .d = s.help_desc_file_or_pdf_page },
+            .{ .k = s.help_key_home_end, .d = s.help_desc_start_end },
+            .{ .k = s.help_key_zoom, .d = s.help_desc_zoom },
+            .{ .k = "0", .d = s.help_desc_fit_actual },
+            .{ .k = "r   f", .d = s.help_desc_rotate_fullscreen },
+            .{ .k = "t", .d = s.help_desc_theme },
+            .{ .k = "i   h", .d = s.help_desc_info_help },
+            .{ .k = "e   y", .d = s.help_desc_explorer_youtube },
+            .{ .k = mod ++ "C  " ++ mod ++ "P", .d = s.help_desc_copy_print },
+            .{ .k = s.help_key_click_name, .d = s.help_desc_reveal },
+            .{ .k = s.help_key_right_click, .d = s.help_desc_menu_drag },
+            .{ .k = "Esc", .d = s.help_desc_close },
+        } },
+        .{ .title = s.help_sec_media, .entries = &.{
+            .{ .k = s.help_key_space, .d = s.help_desc_play_pause },
+            .{ .k = "← →", .d = s.help_desc_seek },
+            .{ .k = "+ -", .d = s.help_desc_pitch_step },
+            .{ .k = "0", .d = s.help_desc_pitch_reset },
+            .{ .k = "v", .d = s.help_desc_audio_video },
+            .{ .k = "c  n  o", .d = s.help_desc_yt_sub_queue_web },
+        } },
+        .{ .title = s.help_sec_docs, .entries = &.{
+            .{ .k = s.help_key_page_up_down, .d = s.help_desc_scroll_page },
+            .{ .k = s.help_key_click_pdf_page, .d = s.help_desc_jump_pdf_page },
+            .{ .k = mod ++ "F", .d = s.help_desc_find },
+            .{ .k = s.help_key_enter_shift_enter, .d = s.help_desc_next_prev_match },
+            .{ .k = mod ++ "A", .d = s.help_desc_select_all },
+            .{ .k = "Backspace", .d = s.help_desc_md_back },
+            .{ .k = "v", .d = s.help_desc_alpha_voxel },
+            .{ .k = s.help_key_enter_esc, .d = s.help_desc_archive_open_list },
+        } },
+        .{ .title = s.help_sec_youtube, .entries = &.{
+            .{ .k = s.help_key_arrows_pg, .d = s.help_desc_yt_pick },
+            .{ .k = s.help_key_enter, .d = s.help_desc_yt_search_open },
+            .{ .k = mod ++ s.help_key_enter_right, .d = s.help_desc_yt_queue_toggle },
+            .{ .k = mod ++ "O", .d = s.help_desc_open_browser },
+        } },
+        .{ .title = s.help_sec_explorer, .entries = &.{
+            .{ .k = s.help_key_arrows_enter, .d = s.help_desc_explorer_pick },
+            .{ .k = mod ++ "F  /", .d = s.help_desc_explorer_filter },
+            .{ .k = "Backspace", .d = s.help_desc_parent_dir },
+        } },
+    };
+}
+
+fn activeSections() []const Section {
+    return switch (i18n.lang()) {
+        inline else => |l| &comptime sectionsFor(l),
+    };
+}
 
 const key_cols = 21; // larghezza della colonna tasti, in caratteri
 const desc_cols = 31;
@@ -89,6 +100,7 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, th: *const ui_them
     const wi: i32 = @intCast(W);
     const hi: i32 = @intCast(H);
 
+    const sections = activeSections();
     var total: usize = 0;
     for (sections) |s| total += sectionRows(s);
     const two = 2 * col_w + 3 * pad <= wi - 32;
@@ -147,12 +159,13 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, th: *const ui_them
     const vtxt = std.fmt.bufPrint(&vbuf, "Zuer {s}", .{build_options.version}) catch "Zuer";
     _ = overlay_ui.drawMonoText(buf, W, H, raster, px + pad, foot_y + raster.ascent, vtxt, th.dim, inner_w);
 
+    const tr = i18n.tr();
     const toggle_txt: []const u8 = if (upd.env_disabled)
-        "Controllo aggiornamenti: spento"
+        tr.help_updates_off
     else if (upd.auto_enabled)
-        "Controllo aggiornamenti: sì"
+        tr.help_updates_yes
     else
-        "Controllo aggiornamenti: no";
+        tr.help_updates_no;
     const t_cols: i32 = @intCast(std.unicode.utf8CountCodepoints(toggle_txt) catch toggle_txt.len);
     const tw: i32 = t_cols * adv + 14;
     const th_box: i32 = line_h + 2;
@@ -171,11 +184,17 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, th: *const ui_them
     }
 }
 
-// Ogni voce sta nelle sue colonne (controllato in compilazione).
+// Ogni voce sta nelle sue colonne in TUTTE le lingue (controllato in compilazione).
 comptime {
-    @setEvalBranchQuota(100_000);
-    for (sections) |s| for (s.entries) |e| {
-        if ((std.unicode.utf8CountCodepoints(e.k) catch unreachable) >= key_cols) @compileError("tasto troppo lungo: " ++ e.k);
-        if ((std.unicode.utf8CountCodepoints(e.d) catch unreachable) > desc_cols) @compileError("descrizione troppo lunga: " ++ e.d);
-    };
+    @setEvalBranchQuota(200_000);
+    const info = @typeInfo(i18n.Lang).@"enum";
+    for (info.field_names, info.field_values) |name, val| {
+        const l: i18n.Lang = @fromBackingInt(@intCast(val));
+        for (sectionsFor(l)) |s| for (s.entries) |e| {
+            if ((std.unicode.utf8CountCodepoints(e.k) catch unreachable) >= key_cols)
+                @compileError("tasto troppo lungo (" ++ name ++ "): " ++ e.k);
+            if ((std.unicode.utf8CountCodepoints(e.d) catch unreachable) > desc_cols)
+                @compileError("descrizione troppo lunga (" ++ name ++ "): " ++ e.d);
+        };
+    }
 }

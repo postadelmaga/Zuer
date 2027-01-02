@@ -12,6 +12,7 @@ const paint = zicro.paint;
 const glyph = @import("glyph.zig");
 const ui_theme = @import("ui_theme.zig");
 const overlay_ui = @import("overlay_ui.zig");
+const i18n = @import("i18n.zig");
 
 pub const Action = enum { copy, select_all, find, minimize, maximize, fullscreen, close };
 pub const max_items = @typeInfo(Action).@"enum".field_names.len;
@@ -19,9 +20,12 @@ pub const max_items = @typeInfo(Action).@"enum".field_names.len;
 /// Su macOS zicro non ha il comando: lì c'è lo schermo intero.
 pub const has_maximize = builtin.os.tag != .macos;
 
+/// Quale voce di copia mostrare in cima al menu, in base al contenuto aperto.
+pub const CopyKind = enum { copy, copy_all, copy_link, copy_page, copy_image, copy_path };
+
 /// Cosa c'è sotto il puntatore: decide le voci e i loro nomi.
 pub const Target = struct {
-    copy_label: []const u8,
+    copy_kind: CopyKind = .copy_path,
     select_all: bool = false,
     find: bool = false,
     maximized: bool = false,
@@ -48,7 +52,7 @@ pub const Ui = struct {
     x: i32 = 0,
     y: i32 = 0,
     hover: ?u8 = null,
-    target: Target = .{ .copy_label = "" },
+    target: Target = .{},
     items: [max_items]Action = undefined,
     n: u8 = 0,
     /// Prima voce della finestra: sopra va la riga di separazione.
@@ -191,18 +195,19 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, ui: *Ui, th: *cons
     canvas.fillRoundedRect(@floatFromInt(x), @floatFromInt(y), @floatFromInt(w), @floatFromInt(h), 8.0, th.panel_bg);
     const sy = y + ui.itemY(ui.win_from) - @divTrunc(sep_h, 2) - 1;
     canvas.fillRoundedRect(@floatFromInt(x + pad + 4), @floatFromInt(sy), @floatFromInt(w - 2 * pad - 8), 1.0, 0, th.divider);
+    const s = i18n.tr();
     for (ui.items[0..ui.n], 0..) |it, i| {
         const iy = y + ui.itemY(i);
         const hot = ui.hover != null and ui.hover.? == i;
         if (hot) canvas.fillRoundedRect(@floatFromInt(x + pad), @floatFromInt(iy), @floatFromInt(w - 2 * pad), @floatFromInt(ui.item_h), 5.0, th.surface_hi);
         const label: []const u8 = switch (it) {
-            .copy => ui.target.copy_label,
-            .select_all => "Seleziona tutto",
-            .find => "Cerca",
-            .minimize => "Riduci a icona",
-            .maximize => if (ui.target.maximized) "Ripristina" else "Ingrandisci",
-            .fullscreen => if (ui.target.fullscreen) "Esci da schermo intero" else "Schermo intero",
-            .close => "Chiudi",
+            .copy => copyLabel(s, ui.target.copy_kind),
+            .select_all => s.menu_select_all,
+            .find => s.menu_find,
+            .minimize => s.menu_minimize,
+            .maximize => if (ui.target.maximized) s.menu_restore else s.menu_maximize,
+            .fullscreen => if (ui.target.fullscreen) s.menu_exit_fullscreen else s.menu_fullscreen,
+            .close => s.menu_close,
         };
         const keys: []const u8 = switch (it) {
             .copy => mod ++ "C",
@@ -217,5 +222,36 @@ pub fn draw(buf: []u8, W: u32, H: u32, raster: *glyph.Raster, ui: *Ui, th: *cons
         const kw = @as(i32, @intCast(std.unicode.utf8CountCodepoints(keys) catch keys.len)) * adv;
         _ = overlay_ui.drawMonoText(buf, W, H, raster, tx, base, label, if (hot) th.accent_rgb else th.fg, w - 2 * pad - 16);
         _ = overlay_ui.drawMonoText(buf, W, H, raster, x + w - pad - 8 - kw, base, keys, th.dim, kw + adv);
+    }
+}
+
+fn copyLabel(s: *const i18n.Strings, kind: CopyKind) []const u8 {
+    return switch (kind) {
+        .copy => s.menu_copy,
+        .copy_all => s.menu_copy_all,
+        .copy_link => s.menu_copy_link,
+        .copy_page => s.menu_copy_page,
+        .copy_image => s.menu_copy_image,
+        .copy_path => s.menu_copy_path,
+    };
+}
+
+// Verifica in compilazione che ogni voce + scorciatoia entri in `cols` per tutte le lingue.
+comptime {
+    @setEvalBranchQuota(50_000);
+    const short_max = (std.unicode.utf8CountCodepoints(mod ++ "C") catch unreachable) + 2;
+    const info = @typeInfo(i18n.Lang).@"enum";
+    for (info.field_names, info.field_values) |name, val| {
+        const s = i18n.table(@fromBackingInt(@intCast(val)));
+        const labels = [_][]const u8{
+            s.menu_copy,            s.menu_copy_all,  s.menu_copy_link,  s.menu_copy_page,
+            s.menu_copy_image,      s.menu_copy_path, s.menu_select_all, s.menu_find,
+            s.menu_minimize,        s.menu_maximize,  s.menu_restore,    s.menu_fullscreen,
+            s.menu_exit_fullscreen, s.menu_close,
+        };
+        for (labels) |lbl| {
+            const len = std.unicode.utf8CountCodepoints(lbl) catch unreachable;
+            if (len + short_max > cols) @compileError("voce menu troppo lunga (" ++ name ++ "): " ++ lbl);
+        }
     }
 }

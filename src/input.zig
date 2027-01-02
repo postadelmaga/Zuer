@@ -1356,14 +1356,14 @@ fn rightPressMouse(app_state: *GuiAppState, win: *zrame.Window, event: zrame.Mou
             const video = app_state.video.isActive();
             sh.menu.show(at[0], at[1], .{
                 // Gli stessi casi di `copyContent`.
-                .copy_label = if (is_sel_text)
-                    (if (sel) "Copia" else "Copia tutto")
+                .copy_kind = if (is_sel_text)
+                    (if (sel) .copy else .copy_all)
                 else if (sh.source.streamTitle().len > 0)
-                    "Copia link"
+                    .copy_link
                 else if (sh.decoded == .image and !video and !sh.source.isMessage())
-                    (if (isPdfPath(sh.current_file_path)) "Copia pagina" else "Copia immagine")
+                    (if (isPdfPath(sh.current_file_path)) .copy_page else .copy_image)
                 else
-                    "Copia percorso",
+                    .copy_path,
                 .select_all = is_sel_text,
                 .find = search_bar.isSearchableLocked(app_state),
                 .maximized = win.maximized,
