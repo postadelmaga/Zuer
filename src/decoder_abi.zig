@@ -10,6 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const formats = @import("formats.zig");
 const proc = @import("proc.zig");
+pub const i18n_core = @import("i18n_core");
 
 pub const TextData = struct {
     content: []const u8,

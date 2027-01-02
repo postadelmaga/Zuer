@@ -8,6 +8,7 @@
 
 const std = @import("std");
 pub const abi = @import("decoder_abi.zig");
+pub const i18n_core = abi.i18n_core;
 pub const detect = @import("detect.zig");
 pub const formats = @import("formats.zig");
 pub const diskcache = @import("diskcache.zig");

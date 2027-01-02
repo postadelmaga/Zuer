@@ -15,6 +15,7 @@ const scheduler = @import("scheduler.zig");
 /// Il contratto con i plugin (tipi, layout C, convertitori, colla): decoder_abi.zig.
 /// Riesportato qui nome per nome, così chi importa `decoder` non cambia.
 pub const abi = @import("decoder_abi.zig");
+pub const i18n_core = abi.i18n_core;
 pub const TextData = abi.TextData;
 pub const CsvData = abi.CsvData;
 pub const Sheet = abi.Sheet;

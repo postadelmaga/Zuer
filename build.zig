@@ -126,6 +126,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Nucleo i18n senza dipendenze (Lang, Plural, fmt*): modulo dedicato così
+    // vive in un solo modulo su desktop, plugin (`decoder`) e Android senza mai
+    // violare la regola di appartenenza unica dei file Zig.
+    const i18n_core_mod = b.createModule(.{
+        .root_source_file = b.path("src/i18n_core.zig"),
+    });
+
     // I quattro eseguibili con pipeline Vulkan importano lo stesso set di shader
     // SPIR-V: raccolti in una struct con un helper, per non ripetere gli import.
     const ShaderSpv = struct {
@@ -218,6 +225,7 @@ pub fn build(b: *std.Build) void {
 
     // Add Zicro module import
     exe.root_module.addImport("zicro", dep_zicro.module("zicro"));
+    exe.root_module.addImport("i18n_core", i18n_core_mod);
     {
         const vopts = b.addOptions();
         vopts.addOption([]const u8, "version", version);
@@ -250,6 +258,7 @@ pub fn build(b: *std.Build) void {
     // un'istanza sola (protocol.c di xdg-shell compilato una volta, tipi identici).
     gui_exe.root_module.addImport("zicro", dep_zicro.module("zicro"));
     gui_exe.root_module.addImport("zrame", dep_zicro.module("zrame"));
+    gui_exe.root_module.addImport("i18n_core", i18n_core_mod);
     gui_exe.root_module.addOptions("build_options", build_opts);
     shaders.addTo(gui_exe.root_module);
     addWebpAnim(b, gui_exe.root_module);
@@ -327,6 +336,7 @@ pub fn build(b: *std.Build) void {
         });
         vbench.root_module.addImport("zicro", dep_zicro.module("zicro"));
         vbench.root_module.addImport("zrame", dep_zicro.module("zrame"));
+        vbench.root_module.addImport("i18n_core", i18n_core_mod);
         vbench.root_module.addOptions("build_options", build_opts);
         LinkAv.headersOnly(b, vbench.root_module, target);
         vbench.root_module.linkSystemLibrary("wayland-client", .{});
@@ -358,6 +368,7 @@ pub fn build(b: *std.Build) void {
     // senza questo import lo step non compila — era già così prima di 0.17, lo step
     // semplicemente non veniva mai costruito.
     raster_dbg.root_module.addImport("zicro", dep_zicro.module("zicro"));
+    raster_dbg.root_module.addImport("i18n_core", i18n_core_mod);
     // Solo gli header: l'implementazione di stb_truetype la porta già zicro, e
     // compilarla due volte duplica i simboli (stesso motivo di zuer-gui/zrame).
     addStbTruetypeHeaders(b, raster_dbg.root_module);
@@ -378,6 +389,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     print_dbg.root_module.addImport("zicro", dep_zicro.module("zicro"));
+    print_dbg.root_module.addImport("i18n_core", i18n_core_mod);
     addStbTruetypeHeaders(b, print_dbg.root_module);
     // Lo step lo installa anche in zig-out/bin (fuori dall'install normale, non
     // finisce nei pacchetti): lanciato da lì trova i plugin e apre anche le
@@ -400,6 +412,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     gpu_selftest.root_module.addImport("zicro", dep_zicro.module("zicro"));
+    gpu_selftest.root_module.addImport("i18n_core", i18n_core_mod);
     shaders.addTo(gpu_selftest.root_module);
     const gpu_selftest_run = b.addRunArtifact(gpu_selftest);
     b.step("gpu-selftest", "Render headless di un cubo per validare la pipeline mesh").dependOn(&gpu_selftest_run.step);
@@ -416,6 +429,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     gpu_shot.root_module.addImport("zicro", dep_zicro.module("zicro"));
+    gpu_shot.root_module.addImport("i18n_core", i18n_core_mod);
     shaders.addTo(gpu_shot.root_module);
     // Niente installArtifact: è un tool di sviluppo, lo step `gpu-shot` lo
     // compila già on demand senza pesare su ogni `zig build`.
@@ -437,6 +451,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     probe.root_module.addImport("zicro", dep_zicro.module("zicro"));
+    probe.root_module.addImport("i18n_core", i18n_core_mod);
     probe.root_module.addOptions("build_options", build_opts);
     shaders.addTo(probe.root_module);
     if (ffmpeg_enabled) LinkAv.headersOnly(b, probe.root_module, target);
@@ -467,11 +482,13 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/plugin_sdk.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "i18n_core", .module = i18n_core_mod }},
     });
     const decoder_mod = b.createModule(.{
         .root_source_file = b.path("src/decoder.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "i18n_core", .module = i18n_core_mod }},
     });
 
     // Compile decoders as shared library plugins
@@ -551,6 +568,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         t.root_module.addImport("zicro", dep_zicro.module("zicro"));
+        t.root_module.addImport("i18n_core", i18n_core_mod);
         t.root_module.addOptions("build_options", build_opts);
         addStbTruetypeHeaders(b, t.root_module);
         test_step.dependOn(&b.addRunArtifact(t).step);
@@ -617,6 +635,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = &.{.{ .name = "i18n_core", .module = i18n_core_mod }},
         }),
     });
     const bench_run = b.addRunArtifact(bench_dbg);
@@ -635,6 +654,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     bench_th.root_module.addImport("zicro", dep_zicro.module("zicro")); // thumbs → card_grid
+    bench_th.root_module.addImport("i18n_core", i18n_core_mod);
     const bench_th_run = b.addRunArtifact(bench_th);
     bench_th_run.addPassthruArgs();
     b.step("bench-thumbnails", "Pipeline miniature headless, uno scenario per processo").dependOn(&bench_th_run.step);
@@ -651,6 +671,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = &.{.{ .name = "i18n_core", .module = i18n_core_mod }},
         }),
     });
     const decode_run = b.addRunArtifact(decode_dbg);
@@ -797,8 +818,10 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/decoder.zig"),
                 .target = android_target,
                 .optimize = .ReleaseFast,
+                .imports = &.{.{ .name = "i18n_core", .module = i18n_core_mod }},
             });
             lib.root_module.addImport("decoder", decoder_android);
+            lib.root_module.addImport("i18n_core", i18n_core_mod);
 
             const zicro_android = dep_zicro.module("zicro_android");
             zicro_android.addIncludePath(arch_inc);
