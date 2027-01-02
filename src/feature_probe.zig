@@ -37,7 +37,9 @@
 //!                                       (rettangoli normalizzati 0..1 alto-sinistra)
 //!   feature-probe decode-bench <file> <coarse|full> [giri]
 //!                                       misura tempo mediano e picco RSS di decode
-//!                                       immagine via plugin (`full` imposta ZUER_GUI=1)
+//!                                       immagine via plugin (`full` imposta ZUER_GUI=1);
+//!                                       `peak_first_mb` è il picco dopo il primo giro: se
+//!                                       quello finale è molto più alto, si accumula memoria
 //!
 //! Va lanciato dove zuer-gui troverebbe plugin e librerie: accanto all'eseguibile
 //! del bundle (Contents/MacOS) o nella cartella dell'installazione Windows.
@@ -588,6 +590,7 @@ fn probeDecodeBench(io: std.Io, gpa: std.mem.Allocator, path: []const u8, mode: 
     var height: usize = 0;
     var orig_width: u32 = 0;
     var orig_height: u32 = 0;
+    var peak_first: u64 = 0;
 
     for (0..runs) |i| {
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
@@ -609,6 +612,7 @@ fn probeDecodeBench(io: std.Io, gpa: std.mem.Allocator, path: []const u8, mode: 
             else => return report(false, "decode-bench {s}: non è un'immagine", .{base}),
         }
         times[i] = @intCast(@max(dt_ns, 0));
+        if (i == 0) peak_first = peakRssBytes();
     }
 
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
@@ -622,7 +626,7 @@ fn probeDecodeBench(io: std.Io, gpa: std.mem.Allocator, path: []const u8, mode: 
     var buf: [1024]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &buf);
     out.interface.print(
-        "file={s} mode={s} runs={d} median_ms={d:.1} min_ms={d:.1} max_ms={d:.1} peak_rss_kb={d} peak_rss_mb={d:.1} width={d} height={d} orig_width={d} orig_height={d}\n",
+        "file={s} mode={s} runs={d} median_ms={d:.1} min_ms={d:.1} max_ms={d:.1} peak_first_mb={d:.1} peak_rss_kb={d} peak_rss_mb={d:.1} width={d} height={d} orig_width={d} orig_height={d}\n",
         .{
             base,
             mode,
@@ -630,6 +634,7 @@ fn probeDecodeBench(io: std.Io, gpa: std.mem.Allocator, path: []const u8, mode: 
             @as(f64, @floatFromInt(median_ns)) / 1e6,
             @as(f64, @floatFromInt(min_ns)) / 1e6,
             @as(f64, @floatFromInt(max_ns)) / 1e6,
+            @as(f64, @floatFromInt(peak_first)) / (1024.0 * 1024.0),
             peak_kb,
             peak_mb,
             width,

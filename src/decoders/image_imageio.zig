@@ -92,7 +92,30 @@ const Srgb = struct {
     kCGColorSpaceSRGB: *const CFTypeRef,
 };
 
-const Api = struct { core: Core, thumb: ?Thumb, props: ?Props, srgb: ?Srgb };
+/// Pool di autorelease del runtime Objective-C. ImageIO e CoreGraphics vi lasciano
+/// oggetti temporanei (anche i pixel della miniatura) che si liberano solo allo
+/// svuotamento: i thread che decodificano non hanno un run loop che lo faccia, e
+/// senza un pool nostro la memoria crescerebbe a ogni immagine.
+const Pool = struct {
+    objc_autoreleasePoolPush: *const fn () callconv(.c) ?*anyopaque,
+    objc_autoreleasePoolPop: *const fn (?*anyopaque) callconv(.c) void,
+};
+
+const Api = struct { core: Core, thumb: ?Thumb, props: ?Props, srgb: ?Srgb, pool: ?Pool };
+
+const PoolScope = struct {
+    pool: ?*const Pool,
+    token: ?*anyopaque,
+
+    fn begin(a: *const Api) PoolScope {
+        const p = if (a.pool) |*x| x else return .{ .pool = null, .token = null };
+        return .{ .pool = p, .token = p.objc_autoreleasePoolPush() };
+    }
+
+    fn end(self: PoolScope) void {
+        if (self.pool) |p| p.objc_autoreleasePoolPop(self.token);
+    }
+};
 
 const kCFNumberSInt64Type: isize = 4;
 const kCFNumberFloat64Type: isize = 6;
@@ -120,6 +143,7 @@ fn getApi() !*const Api {
         .thumb = lookupAll(Thumb, &handles),
         .props = lookupAll(Props, &handles),
         .srgb = lookupAll(Srgb, &handles),
+        .pool = lookupPool(),
     };
     api_failed = false;
     return &api.?;
@@ -140,6 +164,14 @@ fn lookupAll(comptime S: type, handles: *[libs.len]std.DynLib) ?S {
         @field(out, name) = lib.lookup(T, name) orelse return null;
     }
     return out;
+}
+
+fn lookupPool() ?Pool {
+    var lib = std.DynLib.open("/usr/lib/libobjc.A.dylib") catch return null;
+    return .{
+        .objc_autoreleasePoolPush = lib.lookup(@FieldType(Pool, "objc_autoreleasePoolPush"), "objc_autoreleasePoolPush") orelse return null,
+        .objc_autoreleasePoolPop = lib.lookup(@FieldType(Pool, "objc_autoreleasePoolPop"), "objc_autoreleasePoolPop") orelse return null,
+    };
 }
 
 const SourceProps = struct {
@@ -244,6 +276,8 @@ fn drawImage(gpa: std.mem.Allocator, a: *const Core, img: CFTypeRef, w: usize, h
 /// e comunque prima di allocare il buffer RGBA.
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, max_dim: usize, max_pixels: usize) !Raster {
     const api_ = try getApi();
+    const pool = PoolScope.begin(api_);
+    defer pool.end(); // per ultimo, dopo i CFRelease qui sotto
     const a = &api_.core;
     const data = a.CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.OutOfMemory;
     defer a.CFRelease(data);
@@ -291,6 +325,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, max_dim: usize, max_pix
 /// ritorna `null` così `image.zig` ripiega su stb_image.
 pub fn decodeScaledJpeg(gpa: std.mem.Allocator, bytes: []const u8, max_dim: usize, max_pixels: usize) error{ ImageTooLarge, OutOfMemory }!?Raster {
     const api_ = getApi() catch return null;
+    const pool = PoolScope.begin(api_);
+    defer pool.end(); // per ultimo, dopo i CFRelease qui sotto
     const a = &api_.core;
     const t = if (api_.thumb) |*th| th else return null;
     const srgb = if (api_.srgb) |*sr| sr else return null;

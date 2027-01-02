@@ -422,6 +422,14 @@ OUT_NOSCALE="$(ZUER_IMAGE_SCALED=0 "$PROBE" decode-bench "$(W "$TMP/grande4k.jpg
 RC_NOSCALE=$?; echo "$OUT_NOSCALE"
 [[ $RC_NOSCALE == 0 ]] && grep -q "width=4096 height=2048 orig_width=8192 orig_height=4096" <<<"$OUT_NOSCALE" || { echo "FALLITO: ZUER_IMAGE_SCALED=0"; FAIL=1; }
 
+# Aprire tante foto non deve accumulare memoria: ogni immagine ridotta pesa 32 MB, quindi
+# trattenerne una a giro darebbe quasi 300 MB in più fra il primo e il decimo.
+OUT="$(run decode-bench "$(W "$TMP/grande4k.jpg")" full 10)"; echo "$OUT"
+"$PY" -c '
+import re, sys
+kv = dict(re.findall(r"(\w+)=(\S+)", sys.argv[1]))
+sys.exit(float(kv["peak_rss_mb"]) - float(kv["peak_first_mb"]) > 120)' "$OUT" || { echo "FALLITO: la memoria cresce a ogni immagine aperta"; FAIL=1; }
+
 # Orientamento EXIF 6 (90° orario): dimensioni e originali scambiati, angoli ruotati una sola volta.
 check_bench "$TMP/grande4k-o6.jpg" full   "width=2048 height=4096 orig_width=4096 orig_height=8192"
 check_bench "$TMP/grande4k-o6.jpg" coarse "width=256 height=512 orig_width=4096 orig_height=8192"
