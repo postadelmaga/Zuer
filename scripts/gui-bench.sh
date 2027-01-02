@@ -12,6 +12,8 @@
 # Requisiti: sway, wayland-scanner, cc, pkg-config (wayland-client, xkbcommon), python3.
 # Isolato: HOME finta, niente D-Bus/PipeWire reali, xdg-open finto, lavoro in zig-out/tmp.
 set -euo pipefail
+# Lingua fissa: le prove confrontano testi.
+export ZUER_LANG=it
 export ZUER_NO_UPDATE_CHECK=1
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"

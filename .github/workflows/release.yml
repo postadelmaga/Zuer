@@ -371,6 +371,8 @@ jobs:
           ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=30 -t 4 -c:v hevc_videotoolbox -tag:v hvc1 "$D/clip-hevc.mp4" || rm -f "$D/clip-hevc.mp4" # niente encoder HEVC (VM Intel): nessuna clip, non una clip troncata
           cd "$T"
           # feature-probe scrive su stderr: ogni `| tee` va con 2>&1.
+          "$P" lang # quella del runner
+          ZUER_LANG=it "$P" lang it
           "$P" doc "$D"/prova.pdf "$D"/prova.docx "$D"/prova.xlsx "$D"/prova.pptx "$D"/prova.odt "$D"/prova.ods "$D"/cubo.obj "$D"/prova.txt "$D"/clip.mp4
           "$P" page "$D/prova.pdf" 2 2>&1 | tee page2.log
           grep -q 'immagine 1650x1275' page2.log || { echo "::error::pagina ruotata di 90° non resa in orizzontale"; exit 1; }
@@ -824,6 +826,8 @@ jobs:
           # Prove headless dalla cartella installata (plugin e DLL FFmpeg del pacchetto).
           cp "$RUNNER_TEMP/probe/bin/feature-probe.exe" "$UDIR/"
           W() { cygpath -w "$1"; }
+          "$UDIR/feature-probe.exe" lang # quella del runner
+          ZUER_LANG=it "$UDIR/feature-probe.exe" lang it
           "$UDIR/feature-probe.exe" doc "$(W "$D/prova.docx")" "$(W "$D/prova.xlsx")" "$(W "$D/prova.pptx")" "$(W "$D/prova.odt")" "$(W "$D/prova.ods")" "$(W "$D/cubo.obj")" "$(W "$D/prova.txt")" "$(W "$D/clip.mp4")"
           # PDF (PDFium) e immagini (stb, libwebp, nanosvg, WIC): le stesse prove di Linux e macOS.
           bash "$GITHUB_WORKSPACE/Zuer/scripts/pdf-check.sh" "$UDIR/feature-probe.exe" "$D"

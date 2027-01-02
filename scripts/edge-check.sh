@@ -9,6 +9,8 @@
 #
 #   scripts/edge-check.sh
 set -uo pipefail
+# Lingua fissa: le prove confrontano testi.
+export ZUER_LANG=it
 export ZUER_NO_UPDATE_CHECK=1
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 Z=$ROOT/zig-out/bin/zuer
@@ -44,6 +46,13 @@ json() { (cd / && timeout 30 "$Z" --json "$W/$1"); }
 check "empty.txt è testo vuoto, non un errore" "json empty.txt | grep -q '\"type\":\"text\"'"
 check "fifo.txt rifiutata come file non regolare" "json fifo.txt | grep -q 'Non è un file regolare'"
 check "plugin trovati lanciando da /" "json bad.csv | grep -q '\"type\":\"csv\"'"
+# La lingua: dal sistema, da ZUER_LANG, e fino ai plugin (l'errore viene da decoder_glb).
+echo "non è un modello" > testo.glb
+lang() { (cd / && env -u ZUER_LANG -u LC_ALL -u LC_MESSAGES -u LANGUAGE "$@" timeout 30 "$Z" --json "$W/testo.glb"); }
+check "LANG=it_IT → plugin in italiano" "lang LANG=it_IT.UTF-8 | grep -q 'non valido'"
+check "LANG=en_US → plugin in inglese" "lang LANG=en_US.UTF-8 | grep -q 'Invalid'"
+check "LANG=de_DE → ripiego inglese" "lang LANG=de_DE.UTF-8 | grep -q 'Invalid'"
+check "ZUER_LANG=it vince sul sistema" "lang LANG=en_US.UTF-8 ZUER_LANG=it | grep -q 'non valido'"
 if command -v sway >/dev/null; then
     mkdir -p "$W/sway-run" && chmod 700 "$W/sway-run"
     printf 'output HEADLESS-1 mode 1000x700\ndefault_border none\n' > "$W/sway.conf"

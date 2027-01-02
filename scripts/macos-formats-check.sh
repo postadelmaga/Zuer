@@ -11,6 +11,8 @@
 #
 #   scripts/macos-formats-check.sh <feature-probe> <cartella-di-lavoro>
 set -uo pipefail
+# Lingua fissa: le prove confrontano testi.
+export ZUER_LANG=it
 PROBE="$1"
 D="$2"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

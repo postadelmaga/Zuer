@@ -13,6 +13,8 @@
 # Nessuna finestra sul desktop dell'utente, nessun audio, nessuna modifica agli
 # appunti o al file manager reali (xdg-open, wl-copy e D-Bus sono isolati).
 set -euo pipefail
+# Lingua fissa, qualunque sia quella del sistema; le prove passano anche con ZUER_LANG=en.
+export ZUER_LANG="${ZUER_LANG:-it}"
 export ZUER_NO_UPDATE_CHECK=1
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"

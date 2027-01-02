@@ -6,6 +6,8 @@
 #
 #   scripts/office-check.sh <feature-probe> [cartella-office]
 set -uo pipefail
+# Lingua fissa: le prove confrontano testi.
+export ZUER_LANG=it
 PROBE="$1"
 O="${2:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../tests/office" && pwd)}"
 case "$(uname -s)" in

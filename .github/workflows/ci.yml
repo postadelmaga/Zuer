@@ -84,6 +84,9 @@ jobs:
       - name: Formattazione
         working-directory: Zuer
         run: zig fmt --check src build.zig
+      - name: Testi italiani fuori dalle traduzioni
+        working-directory: Zuer
+        run: python3 scripts/i18n-scan.py
       - name: Test unitari
         working-directory: Zuer
         run: zig build test --summary all

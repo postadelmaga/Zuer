@@ -8,6 +8,8 @@
 #
 # Esce 1 al primo gruppo di prove fallito; stampa ogni esito.
 set -uo pipefail
+# Lingua fissa: le prove confrontano testi.
+export ZUER_LANG=it
 PROBE="$1"
 IMG="${2:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../tests/images" && pwd)}"
 TMP="$(mktemp -d)"

@@ -5,6 +5,8 @@
 #
 #   scripts/pdf-check.sh <feature-probe> <cartella-documenti>
 set -uo pipefail
+# Lingua fissa: le prove confrontano testi.
+export ZUER_LANG=it
 PROBE="$1"
 D="$2"
 case "$(uname -s)" in

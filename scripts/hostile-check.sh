@@ -6,6 +6,8 @@
 #
 #   scripts/hostile-check.sh
 set -uo pipefail
+# Lingua fissa: le prove confrontano testi.
+export ZUER_LANG=it
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 Z=$ROOT/zig-out/bin/zuer
 W=$(mktemp -d)

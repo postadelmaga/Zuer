@@ -12,6 +12,8 @@
 #
 #   scripts/net-check.sh [cartella-lavoro]
 set -euo pipefail
+# Lingua fissa: le prove confrontano testi.
+export ZUER_LANG=it
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${1:-$(mktemp -d)}
