@@ -40,7 +40,7 @@ pub const strings: Strings = .{
     .help_key_enter_esc = "Enter  Esc",
     .help_key_arrows_pg = "arrows  PgUp PgDn",
     .help_key_enter = "Enter",
-    .help_key_enter_right = "Enter  right",
+    .help_key_enter_right = "Enter  r-click",
     .help_key_arrows_enter = "arrows  Enter",
 
     // Guida dei tasti: descrizioni
@@ -69,13 +69,13 @@ pub const strings: Strings = .{
     .help_desc_next_prev_match = "next / previous match",
     .help_desc_select_all = "select all text",
     .help_desc_md_back = "Markdown: go back",
-    .help_desc_alpha_voxel = "alpha backdrop / 3D voxels",
+    .help_desc_alpha_voxel = "transparency / 3D voxels",
     .help_desc_archive_open_list = "archives: open entry / list",
-    .help_desc_yt_pick = "pick video (↑: to search box)",
+    .help_desc_yt_pick = "choose video (↑: search box)",
     .help_desc_yt_search_open = "search / open",
     .help_desc_yt_queue_toggle = "add / remove from queue",
     .help_desc_open_browser = "open in browser",
-    .help_desc_explorer_pick = "pick / open",
+    .help_desc_explorer_pick = "choose / open",
     .help_desc_explorer_filter = "filter by name",
     .help_desc_parent_dir = "parent folder",
 
