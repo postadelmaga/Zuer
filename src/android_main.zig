@@ -21,6 +21,7 @@ const android_io = @import("android_io.zig");
 const ui = @import("android_ui.zig");
 const dec = @import("android_decode.zig");
 const decoder = @import("decoder");
+const i18n = @import("i18n.zig");
 
 /// Codice del tasto "indietro" di Android, l'unico tasto hardware che conta su un
 /// telefono: risale di un livello, e alla radice lascia uscire l'app.
@@ -109,6 +110,8 @@ fn onKey(win: *zicro.window.Window, key: u32, state: u32, user: ?*anyopaque) voi
 /// glue lo risolve per nome nel .so caricato da NativeActivity.
 export fn android_main(app: *android.android_app) void {
     log("android_main: entrata");
+    zicro.locale.setAndroidConfig(app.config);
+    i18n.init();
     var gpa_state: std.heap.DebugAllocator(.{}) = .init;
     const gpa = gpa_state.allocator();
 

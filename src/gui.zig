@@ -38,6 +38,7 @@ const home_mod = @import("home.zig");
 const recent_mod = @import("recent.zig");
 const search_bar = @import("search_bar.zig");
 const unicode_path = @import("unicode_path.zig");
+const i18n = @import("i18n.zig");
 const crash_log = @import("crash_log.zig");
 const crash_report = @import("crash_report.zig");
 const updater = @import("updater.zig");
@@ -238,6 +239,9 @@ pub fn main(init: std.process.Init) !void {
         };
         std.posix.sigaction(.PIPE, &act, null);
     }
+
+    // Lingua dell'interfaccia decisa UNA volta all'avvio, prima di thread e finestra.
+    i18n.init();
 
     // Comunica ai plugin decoder che siamo in modalità GUI (quindi vogliamo la massima risoluzione possibile)
     setEnvVar("ZUER_GUI", "1");

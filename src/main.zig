@@ -13,8 +13,10 @@ const tui_mod = @import("tui.zig");
 const TuiSink = tui_mod.TuiSink;
 const input_mod = @import("input_source.zig");
 const InputModule = input_mod.InputModule;
+const i18n = @import("i18n.zig");
 
 pub fn main(init: std.process.Init) !void {
+    i18n.init();
     const gpa = init.gpa;
     var threaded: std.Io.Threaded = .init(gpa, .{});
     defer threaded.deinit();
